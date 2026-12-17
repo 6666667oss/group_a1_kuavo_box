@@ -145,6 +145,7 @@ class TaskStateMachine:
         self.carrying_box: bool = False
         self.contact_lost_since_s: Optional[float] = None
         self.retreat_done_time_s: Optional[float] = None
+        self._release_arms_done: bool = False
         self.safe_posture_reached_time_s: Optional[float] = None
         self.assist_enable_requested: bool = False
         self.assist_release_requested: bool = False
@@ -178,6 +179,7 @@ class TaskStateMachine:
         self.carrying_box = False
         self.contact_lost_since_s = None
         self.retreat_done_time_s = None
+        self._release_arms_done = False
         self.safe_posture_reached_time_s = None
         self.assist_enable_requested = False
         self.assist_release_requested = False
@@ -234,6 +236,8 @@ class TaskStateMachine:
         self.state = next_state
         self.state_enter_time_s = now_s
         self.contact_lost_since_s = None
+        if next_state != TaskState.RELEASE_RETREAT:
+            self._release_arms_done = False
         self.visited_states.append(next_state)
         self.transition_log.append(
             {
@@ -439,8 +443,13 @@ class TaskStateMachine:
                 return self.state
             if self._advance_waypoints(base_status):
                 assert self.latest_detection is not None
+                wb_target_center = [
+                    self.stand_planner.wb_pos[0],
+                    self.stand_planner.wb_pos[1],
+                    self.stand_planner.wb_surface_height_m,
+                ]
                 self.current_arm_targets = self.grasp_generator.make_align_place_targets(
-                    target_center_world=self.stand_planner.wb_pos,
+                    target_center_world=wb_target_center,
                     target_yaw_world=self.stand_planner.wb_facing_yaw,
                     box_size=self.latest_detection.box_size,
                 )
@@ -465,7 +474,8 @@ class TaskStateMachine:
 
         if self.state == TaskState.LOWER_BOX:
             if grasp_feedback is not None:
-                support_ok = bool(grasp_feedback.extra.get("table_support_confirmed", False)) if grasp_feedback.extra else False
+                raw_support = bool(grasp_feedback.extra.get("table_support_confirmed", False)) if grasp_feedback.extra else False
+                support_ok = raw_support and ((now_s - self.state_enter_time_s) >= 0.4)
                 if grasp_feedback.targets_reached or support_ok:
                     if grasp_feedback.assistance_active:
                         self.assist_release_requested = True
@@ -487,8 +497,14 @@ class TaskStateMachine:
                 self.assist_release_requested = True
                 return self.state
             self.assist_release_requested = False
-            arms_done = grasp_feedback is not None and grasp_feedback.targets_reached
-            base_done = self._advance_waypoints(base_status) or (self.waypoint_idx >= len(self.waypoints))
+            arms_done = self._release_arms_done or (grasp_feedback is not None and grasp_feedback.targets_reached)
+            if arms_done and not self._release_arms_done:
+                self._release_arms_done = True
+            base_done = (
+                self._advance_waypoints(base_status) or (self.waypoint_idx >= len(self.waypoints))
+                if self._release_arms_done
+                else False
+            )
             if arms_done and base_done:
                 if self.retreat_done_time_s is None:
                     self.retreat_done_time_s = now_s
@@ -559,7 +575,11 @@ class TaskStateMachine:
             base_target = self._active_waypoint()
 
         stop_base = self.contact_lost_since_s is not None or base_target is None
-        hold_mode = self.state in (TaskState.CLEAR_RACK, TaskState.TRANSPORT)
+        if self.state == TaskState.RELEASE_RETREAT and not self._release_arms_done:
+            stop_base = True
+        hold_mode = self.state in (TaskState.CLEAR_RACK, TaskState.TRANSPORT, TaskState.RETURN_HOME) or (
+            self.state == TaskState.RELEASE_RETREAT and self._release_arms_done
+        )
 
         return FSMCommand(
             state=self.state,

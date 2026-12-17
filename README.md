@@ -28,7 +28,7 @@ group_a1_kuavo_box/
 │   ├── scene_config.yaml        # 料架、蓝箱、工作台、目标区与相机参数
 │   └── control_config.yaml      # IK 阻尼、插值时长、抬升高度、接触与超时阈值
 ├── robots/
-│   ├── kuavo/                   # 乐聚 Kuavo 官方 MJCF/XML 及 mesh 文件（待 Day 2 放入）
+│   ├── kuavo/                   # 乐聚 Kuavo 官方 MIT 开源 biped_s45 MJCF/STL 及 3-DOF 平面改写版
 │   └── MODEL_SOURCES.md         # 模型来源、许可证与本组修改记录
 ├── scene/                       # [M1] 产线 MJCF 场景与 MuJoCo 环境封装
 ├── perception/                  # [M2] 蓝色分割、深度反投影、位姿估计与放置核验
@@ -80,15 +80,19 @@ conda create -p D:\conda-envs\kuavo_a1 python=3.10 -y
 # 2. 安装精确锁定的依赖版本
 pip install -r requirements.txt
 
-# 3. 运行全量契约、规划、控制与 MuJoCo 仿真闭环测试
+# 3. 运行全量契约、M1–M4 单元与真实 Kuavo 纯视觉纯物理全链路闭环测试
 pytest -v
 
-# 4. 单次完整任务演示（开发调试可加 --debug-gt，正式验收必须使用相机视觉）
-python -m experiments.run_single_demo --config configs/scene_config.yaml
+# 4. 固定基准位单次完整任务演示与画中画录屏（输出 demo.mp4 / events.json / frames）
+python -m experiments.run_single_demo --fixed-baseline --record-video --output-dir experiments/results/fixed_demo
 
-# 5. 10 次随机扰动批跑与结果统计
-python -m experiments.run_batch_trials --seeds configs/eval_seeds.yaml
-python -m experiments.analyze_results --input experiments/results/formal_trials.csv
+# 5. 开发扰动集（10 个边界/组合种子）试跑与自动汇总出图
+python -m experiments.run_batch_trials --seeds configs/dev_seeds.yaml --output experiments/results/dev_trials.csv --evidence-root experiments/results/dev_trials_evidence --overwrite
+python -m experiments.analyze_results --input experiments/results/dev_trials.csv --out-dir experiments/results/dev_report
+
+# 6. 正式 10 次独立扰动批跑（须在确认 configs/eval_seeds.yaml 与 A2 不重叠并锁定后执行）
+python -m experiments.run_batch_trials --seeds configs/eval_seeds.yaml --output experiments/results/formal_trials.csv --evidence-root experiments/results/formal_trials_evidence
+python -m experiments.analyze_results --input experiments/results/formal_trials.csv --out-dir experiments/results/formal_report
 ```
 
 ### 复位方法
@@ -99,8 +103,10 @@ python -m experiments.analyze_results --input experiments/results/formal_trials.
 ## 5. 合规披露（正式提交前必须据实填写）
 
 - **数据隔离与真值用途**：正式模式（`formal_mode=True`）严禁规划器与控制器读取任何箱体真值；`debug_gt` 仅允许用于早期开发联调，评测真值仅在回合结束后用于离线误差核验。
-- **第三方模型与开源资源来源**：详见 [robots/MODEL_SOURCES.md](robots/MODEL_SOURCES.md)。
+- **第三方模型与开源资源来源**：详见 [robots/MODEL_SOURCES.md](robots/MODEL_SOURCES.md)（乐聚官方 MIT 开源 Kuavo `biped_s45`，commit `a022a9c`）。
 - **抓取辅助与移动简化披露**：
-  - 当前默认抓取模式：`assistance_mode: none`（纯物理抱取优先，预留 `gated_weld` 门控兜底）。
+  - 当前默认抓取模式：`assistance_mode: none`（纯物理抱取优先；在 `zarm_l7_link` / `zarm_r7_link` 装配 `condim="6"` 防滑掌垫碰撞体，预留 `gated_weld` 门控兜底）。
   - 当前默认移动模式：`planar_3dof_base`（依据课程总计划书 §3.3/§4.1 允许的整体移动简化，保留人形外观、真实站位规划、头部相机与双臂完整自由度）。
-- **已知限制**：待第 2–3 周联调与 10 次批跑后如实汇总。
+- **已知限制与当前实测状态**：
+  - 仿真阶段全链路（M1–M5）已在固定基准位（纯相机视觉 + 纯物理无辅助）与开发扰动集 `configs/dev_seeds.yaml`（10/10 自主成功，平均耗时 `27.29 s ± 0.31 s`）完成验证；
+  - 正式 10 种子集 `configs/eval_seeds.yaml`（需与教师和 A2 组核对互不重叠后 `locked: true`）与 1 号 Yhand Mini 20 次实物实验尚待线下课堂排期执行。

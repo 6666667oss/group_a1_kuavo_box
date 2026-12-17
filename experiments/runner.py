@@ -1,0 +1,697 @@
+"""M5：A1 组 Kuavo 搬运周转箱全链路闭环仿真执行器（严格视觉与真值隔离）。"""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import subprocess
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import cv2
+import numpy as np
+import yaml
+
+from control.base_controller import BaseController
+from control.dual_arm_ik import DualArmIK
+from control.grasp_controller import GraspController
+from control.trajectory import DualArmTrajectory
+from interfaces import BoxDetection, GraspFeedback, StandPose, TrialRecord
+from perception.box_detector import BoxDetector
+from perception.camera_utils import compute_intrinsics_from_fovy, project_world_to_pixel
+from perception.place_checker import PlaceChecker
+from planning.stand_planner import check_box_in_target_zone, wrap_angle_rad
+from planning.state_machine import PlaceCheckInput, TaskState, TaskStateMachine
+from scene.env import FactoryEnv
+
+
+@dataclass
+class EpisodeConfig:
+    """单回合仿真配置。"""
+
+    trial_id: int = 1
+    seed: int = 0
+    run_set: str = "dev"
+    fixed_baseline: bool = False
+    debug_gt: bool = False
+    assistance_mode: Optional[str] = None
+    record_video: bool = False
+    evidence_dir: Optional[Path] = None
+    max_sim_time_s: float = 95.0
+
+
+@dataclass
+class EpisodeOutcome:
+    """单回合仿真结构化输出与离线复核结果。"""
+
+    record: TrialRecord
+    final_state: TaskState
+    offline_checks: Dict[str, Any]
+    perception_errors_m: List[float]
+    events_path: Optional[Path]
+    video_path: Optional[Path]
+
+
+def get_git_commit_short(repo_root: Path) -> str:
+    """获取当前仓库短提交号，失败时返回 unknown。"""
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _copy_dict(d: Dict[str, Any]) -> Dict[str, Any]:
+    return yaml.safe_load(yaml.safe_dump(d))
+
+
+def _annotate_video_frame(
+    third_rgb: np.ndarray,
+    head_rgb: np.ndarray,
+    state_name: str,
+    sim_time_s: float,
+    mode_label: str,
+    extra_text: str = "",
+) -> np.ndarray:
+    """合成旁观主视图 + 右上角 head_cam 画中画 + 底部状态栏（返回 BGR 帧）。"""
+    canvas = cv2.cvtColor(third_rgb, cv2.COLOR_RGB2BGR)
+    h, w = canvas.shape[:2]
+
+    # 右上角叠加 head_cam 实时第一视角缩略图
+    pip_w, pip_h = 200, 150
+    head_bgr = cv2.cvtColor(cv2.resize(head_rgb, (pip_w, pip_h)), cv2.COLOR_RGB2BGR)
+    x0, y0 = w - pip_w - 10, 10
+    cv2.rectangle(canvas, (x0 - 2, y0 - 2), (x0 + pip_w + 2, y0 + pip_h + 2), (240, 240, 240), 2)
+    canvas[y0 : y0 + pip_h, x0 : x0 + pip_w] = head_bgr
+    cv2.putText(canvas, "head_cam", (x0 + 6, y0 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+
+    # 底部半透明状态条
+    overlay = canvas.copy()
+    cv2.rectangle(overlay, (0, h - 46), (w, h), (20, 24, 30), -1)
+    cv2.addWeighted(overlay, 0.72, canvas, 0.28, 0.0, canvas)
+    status_str = f"State: {state_name} | t={sim_time_s:5.2f}s | {mode_label}"
+    cv2.putText(canvas, status_str, (12, h - 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+    if extra_text:
+        cv2.putText(canvas, extra_text, (12, h - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 230, 180), 1)
+    return canvas
+
+
+def run_episode(
+    scene_config: Dict[str, Any],
+    control_config: Dict[str, Any],
+    episode_cfg: EpisodeConfig,
+    repo_root: Optional[Path] = None,
+) -> EpisodeOutcome:
+    """运行单次完整搬运闭环并落盘原始帧、轨迹、状态转移与离线评测核验。"""
+    root = repo_root or Path(__file__).resolve().parent.parent
+    scene_cfg = _copy_dict(scene_config)
+    ctrl_cfg = _copy_dict(control_config)
+    if episode_cfg.assistance_mode is not None:
+        ctrl_cfg.setdefault("control", {})["assistance_mode"] = str(episode_cfg.assistance_mode)
+
+    assistance_mode = str(ctrl_cfg.get("control", {}).get("assistance_mode", "none"))
+    formal_mode = not episode_cfg.debug_gt
+    obs_source = "debug_gt" if episode_cfg.debug_gt else "camera_vision"
+
+    xml_rel = scene_cfg.get("robot_model", {}).get("xml_path", "scene/factory_scene.xml")
+    xml_path = root / xml_rel
+    env = FactoryEnv(xml_path=xml_path, scene_config=scene_cfg, control_config=ctrl_cfg)
+
+    evidence_dir = episode_cfg.evidence_dir
+    frames_dir = (evidence_dir / "frames") if evidence_dir is not None else None
+    if evidence_dir is not None:
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        assert frames_dir is not None
+        frames_dir.mkdir(parents=True, exist_ok=True)
+
+    git_commit = get_git_commit_short(root)
+    version_str = f"{git_commit}|{scene_cfg.get('version_tag', 'v0')}|{ctrl_cfg.get('version_tag', 'v0')}"
+
+    env.load()
+    video_writer: Optional[cv2.VideoWriter] = None
+    video_path: Optional[Path] = None
+
+    try:
+        reset_info = env.reset(
+            seed=episode_cfg.seed,
+            run_set=episode_cfg.run_set,
+            fixed_baseline=episode_cfg.fixed_baseline,
+        )
+        init_box_pose = list(reset_info["init_box_pose"])
+        home_pose: StandPose = reset_info["home_pose"]
+        init_box_z_m = float(init_box_pose[2])
+
+        rm_cfg = scene_cfg.get("robot_model", {})
+        left_joints = tuple(rm_cfg.get("left_arm_joints", []))
+        right_joints = tuple(rm_cfg.get("right_arm_joints", []))
+        left_palm_geoms = tuple(rm_cfg.get("left_palm_geoms", ("left_palm_geom",)))
+        right_palm_geoms = tuple(rm_cfg.get("right_palm_geoms", ("right_palm_geom",)))
+        box_geoms = tuple(rm_cfg.get("box_geoms", ("blue_box_geom",)))
+        workbench_geoms = tuple(rm_cfg.get("workbench_geoms", ("workbench_top_geom",)))
+
+        fsm = TaskStateMachine(control_config=ctrl_cfg, formal_mode=formal_mode, scene_config=scene_cfg)
+        fsm.reset(now_s=0.0, home_pose=home_pose)
+
+        base_ctrl = BaseController(
+            mode=str(ctrl_cfg.get("control", {}).get("base_mode", "planar_3dof_base")),
+            control_config=ctrl_cfg,
+        )
+        base_ctrl.reset(current_pose=home_pose)
+
+        ik = DualArmIK(control_config=ctrl_cfg, left_joint_names=left_joints, right_joint_names=right_joints)
+        gc = GraspController(control_config=ctrl_cfg)
+        gc.reset()
+
+        detector = BoxDetector(control_config=ctrl_cfg, scene_config=scene_cfg)
+        checker = PlaceChecker(scene_config=scene_cfg, control_config=ctrl_cfg)
+
+        dt_s = float(ctrl_cfg.get("simulation", {}).get("control_dt_s", 0.01))
+        gaze_cfg = ctrl_cfg.get("head_gaze", {})
+        perceive_pitch = float(gaze_cfg.get("perceive_pitch_rad", 0.05))
+        recheck_pitch = float(gaze_cfg.get("recheck_pitch_rad", 0.40))
+        verify_pitch = float(gaze_cfg.get("verify_pitch_rad", 0.28))
+
+        rack_fwd = np.array(
+            [
+                math.cos(float(scene_cfg["rack"]["facing_yaw_rad"])),
+                math.sin(float(scene_cfg["rack"]["facing_yaw_rad"])),
+                0.0,
+            ],
+            dtype=np.float64,
+        )
+
+        if episode_cfg.record_video and evidence_dir is not None:
+            video_path = evidence_dir / "demo.mp4"
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            video_writer = cv2.VideoWriter(str(video_path), fourcc, 25.0, (640, 480))
+
+        traj_rows: List[List[Any]] = []
+        perception_errors_m: List[float] = []
+        perception_records: List[Dict[str, Any]] = []
+        offline_lift_heights: List[float] = []
+        offline_transport_min_z: Optional[float] = None
+        offline_transport_max_tilt_deg: float = 0.0
+
+        active_traj: Optional[DualArmTrajectory] = None
+        last_traj_arm_ref: Optional[tuple[np.ndarray, np.ndarray]] = None
+        last_state: Optional[TaskState] = None
+        last_waypoint: Optional[StandPose] = None
+        last_release_hold_latched = False
+        perceive_settled_since: Optional[float] = None
+        last_perceive_attempt_time: float = -1.0
+        verify_done_sent: bool = False
+        last_head_rgb: Optional[np.ndarray] = None
+
+        max_ticks = int(episode_cfg.max_sim_time_s / dt_s)
+        assert env.model is not None and env.data is not None
+
+        for tick in range(max_ticks):
+            rstate = env.get_robot_state()
+            now_s = float(rstate["sim_time_s"])
+            cur_base: StandPose = rstate["base_pose"]
+            cmd = fsm.get_command()
+
+            # 1. 头部主动注视俯仰角设置
+            target_pitch = perceive_pitch
+            if fsm.state == TaskState.RECHECK:
+                target_pitch = recheck_pitch
+            elif fsm.state == TaskState.VERIFY_RESULT:
+                target_pitch = verify_pitch
+            env.set_head_ctrl(yaw=0.0, pitch=target_pitch)
+
+            # 2. 底座非阻塞控制与状态反馈
+            if cmd.stop_base or cmd.base_target is None:
+                base_ctrl.stop(current_pose=cur_base)
+                last_waypoint = None
+            else:
+                carrying_now = fsm.state in (TaskState.CLEAR_RACK, TaskState.TRANSPORT, TaskState.ALIGN_PLACE)
+                if last_waypoint is None or (
+                    math.hypot(last_waypoint.x - cmd.base_target.x, last_waypoint.y - cmd.base_target.y) > 1e-4
+                    or abs(wrap_angle_rad(last_waypoint.yaw - cmd.base_target.yaw)) > 1e-4
+                ):
+                    base_ctrl.set_target(cmd.base_target, carrying=carrying_now)
+                    last_waypoint = cmd.base_target
+                step_base = base_ctrl.compute_step_ctrl(cur_base, dt_s)
+                env.set_base_ctrl(step_base[0], step_base[1], step_base[2])
+
+            base_status = None
+            if cmd.base_target is not None:
+                if cmd.stop_base or last_waypoint is None:
+                    base_status = base_ctrl.get_status(
+                        current_pose=cur_base,
+                        elapsed_s=(now_s - fsm.state_enter_time_s),
+                        collision_detected=bool(rstate["collision_detected"]),
+                    )
+                else:
+                    base_status = base_ctrl.get_status(
+                        current_pose=cur_base,
+                        elapsed_s=(now_s - fsm.state_enter_time_s),
+                        collision_detected=bool(rstate["collision_detected"]),
+                    )
+                    # 防止刚切换路点时 target 尚未对齐而误报 reached
+                    if (
+                        math.hypot(last_waypoint.x - cmd.base_target.x, last_waypoint.y - cmd.base_target.y) > 1e-4
+                        or abs(wrap_angle_rad(last_waypoint.yaw - cmd.base_target.yaw)) > 1e-4
+                    ):
+                        base_status.reached = False
+
+            # 3. 视觉感知 / 放置核验（仅在头部稳态后按需触发，严禁向正式在线通道泄漏真值）
+            det: Optional[BoxDetection] = None
+            place_input: Optional[PlaceCheckInput] = None
+            head_ready = abs(float(rstate["head_q"][1]) - target_pitch) <= 0.04
+
+            if cmd.request_perception:
+                if head_ready:
+                    if perceive_settled_since is None:
+                        perceive_settled_since = now_s
+                    if (now_s - perceive_settled_since) >= 0.25 and (now_s - last_perceive_attempt_time) >= 0.20:
+                        last_perceive_attempt_time = now_s
+                        if episode_cfg.debug_gt:
+                            gt_now = env.get_ground_truth_for_eval()
+                            det = BoxDetection(
+                                valid=True,
+                                center_world=gt_now["center_world"].copy(),
+                                yaw_world=float(gt_now["yaw_world"]),
+                                box_size=np.array(scene_cfg["blue_box"]["size_m"], dtype=np.float64),
+                                confidence=1.0,
+                                source="debug_gt",
+                                frame_time_s=now_s,
+                                camera_id="debug_gt",
+                            )
+                        else:
+                            cam_id = "aux_rack_cam" if (fsm.state == TaskState.PERCEIVE_BOX and fsm.perceive_retry_count >= 1) else "head_cam"
+                            rgb, depth_m, ext = env.get_camera(cam_id)
+                            last_head_rgb = rgb if cam_id == "head_cam" else last_head_rgb
+                            intr = compute_intrinsics_from_fovy(ext["width"], ext["height"], ext["fovy_deg"])
+                            det = detector.detect(
+                                rgb=rgb,
+                                depth_m=depth_m,
+                                intrinsics=intr,
+                                R_world_cam=ext["R_world_cam"],
+                                t_world_cam=ext["t_world_cam"],
+                                frame_time_s=now_s,
+                                camera_id=cam_id,
+                                rack_forward_world=rack_fwd,
+                            )
+                            # 离线独立记录视觉偏差并保存原始帧与叠图（绝不回传给在线识别）
+                            gt_eval = env.get_ground_truth_for_eval()
+                            err_m = float(np.linalg.norm(det.center_world - gt_eval["center_world"])) if det.valid else float("nan")
+                            if det.valid:
+                                perception_errors_m.append(err_m)
+                            perception_records.append(
+                                {
+                                    "state": fsm.state.value,
+                                    "time_s": round(now_s, 3),
+                                    "camera_id": cam_id,
+                                    "valid": det.valid,
+                                    "center_err_m": None if not det.valid else round(err_m, 5),
+                                    "yaw_err_deg": None
+                                    if not det.valid
+                                    else round(abs(math.degrees(wrap_angle_rad(det.yaw_world - gt_eval["yaw_world"]))), 3),
+                                }
+                            )
+                            if frames_dir is not None:
+                                tag = f"{fsm.state.value.lower()}_r{fsm.perceive_retry_count}"
+                                cv2.imwrite(str(frames_dir / f"{tag}_raw.png"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                                pred_uv = project_world_to_pixel(det.center_world, intr, ext["R_world_cam"], ext["t_world_cam"]) if det.valid else None
+                                gt_uv = project_world_to_pixel(gt_eval["center_world"], intr, ext["R_world_cam"], ext["t_world_cam"])
+                                PlaceChecker.save_debug_overlay(
+                                    rgb=rgb,
+                                    output_path=frames_dir / f"{tag}_overlay.png",
+                                    pred_center_uv=pred_uv,
+                                    gt_center_uv=gt_uv,
+                                    text_lines=[f"{fsm.state.value} valid={det.valid} err={err_m*1000:.1f}mm"],
+                                )
+            else:
+                perceive_settled_since = None
+
+            if cmd.request_place_verify and not verify_done_sent and head_ready and (now_s - fsm.state_enter_time_s) >= 0.25:
+                verify_done_sent = True
+                if episode_cfg.debug_gt:
+                    gt_wb = env.get_ground_truth_for_eval()
+                    wb_pos = scene_cfg["workbench"]["position_world"][:2]
+                    wb_yaw = float(scene_cfg["workbench"]["facing_yaw_rad"])
+                    tz_raw = [float(v) for v in scene_cfg["workbench"]["target_zone_size_m"]]
+                    b_lwh = [float(v) for v in scene_cfg["blue_box"]["size_m"]]
+                    inside, over_m = check_box_in_target_zone(
+                        gt_wb["center_world"][:2],
+                        gt_wb["yaw_world"],
+                        [b_lwh[1], b_lwh[0]],
+                        wb_pos,
+                        wb_yaw,
+                        [min(tz_raw), max(tz_raw)],
+                    )
+                    max_tilt = float(ctrl_cfg["planning"]["place_max_tilt_deg"])
+                    place_input = PlaceCheckInput(
+                        passed=inside and gt_wb["tilt_deg"] < max_tilt,
+                        tilt_deg=gt_wb["tilt_deg"],
+                        out_of_bounds_m=over_m,
+                        reason="debug_gt_check",
+                    )
+                else:
+                    rgb, depth_m, ext = env.get_camera("head_cam")
+                    last_head_rgb = rgb
+                    intr = compute_intrinsics_from_fovy(ext["width"], ext["height"], ext["fovy_deg"])
+                    vres = checker.verify_placement(rgb, depth_m, ext["R_world_cam"], ext["t_world_cam"], intrinsics=intr)
+                    place_input = PlaceCheckInput(
+                        passed=vres.passed,
+                        tilt_deg=vres.tilt_deg,
+                        out_of_bounds_m=vres.out_of_bounds_m,
+                        reason=vres.reason,
+                    )
+                    if frames_dir is not None:
+                        gt_wb = env.get_ground_truth_for_eval()
+                        cv2.imwrite(str(frames_dir / "verify_raw.png"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                        pred_uv = (
+                            project_world_to_pixel(vres.estimated_center_world, intr, ext["R_world_cam"], ext["t_world_cam"])
+                            if vres.estimated_center_world is not None
+                            else None
+                        )
+                        gt_uv = project_world_to_pixel(gt_wb["center_world"], intr, ext["R_world_cam"], ext["t_world_cam"])
+                        PlaceChecker.save_debug_overlay(
+                            rgb=rgb,
+                            output_path=frames_dir / "verify_overlay.png",
+                            pred_center_uv=pred_uv,
+                            gt_center_uv=gt_uv,
+                            text_lines=[f"VERIFY passed={vres.passed} tilt={vres.tilt_deg:.2f}deg oob={vres.out_of_bounds_m:.3f}m"],
+                        )
+            elif not cmd.request_place_verify:
+                verify_done_sent = False
+
+            # 4. 双臂参考轨迹与持箱随动控制（严禁在底座移动中丢失双臂随动更新）
+            traj_finished = False
+            ik_converged = True
+            l_err = 0.0
+            r_err = 0.0
+
+            if cmd.hold_mode and gc.T_base_left_hold is not None and gc.T_base_right_hold is not None:
+                Tl_ref, Tr_ref = gc.compute_hold_targets(rstate["T_world_base"])
+                traj_finished = True
+            elif cmd.arm_targets is not None:
+                if last_state != fsm.state or active_traj is None:
+                    if last_traj_arm_ref is not None and fsm.state in (
+                        TaskState.GRASP_CLOSE,
+                        TaskState.LIFT_BOX,
+                        TaskState.ALIGN_PLACE,
+                        TaskState.LOWER_BOX,
+                        TaskState.RELEASE_RETREAT,
+                        TaskState.SAFE_POSTURE,
+                    ):
+                        Tl_start, Tr_start = last_traj_arm_ref
+                    else:
+                        Tl_start = rstate["T_world_ee_left"].copy()
+                        Tr_start = rstate["T_world_ee_right"].copy()
+                    active_traj = DualArmTrajectory(
+                        T_left_start=Tl_start,
+                        T_right_start=Tr_start,
+                        T_left_end=cmd.arm_targets.T_frame_left,
+                        T_right_end=cmd.arm_targets.T_frame_right,
+                        start_time_s=now_s,
+                        duration_s=cmd.arm_targets.duration_s,
+                        profile="quintic",
+                    )
+                Tl_ref, Tr_ref, traj_finished = active_traj.sample(now_s)
+            else:
+                Tl_ref, Tr_ref = None, None
+
+            if cmd.arm_targets is not None or cmd.hold_mode:
+                assert Tl_ref is not None and Tr_ref is not None
+                last_traj_arm_ref = (Tl_ref.copy(), Tr_ref.copy())
+                ik_res = ik.solve(env.model, env.data, Tl_ref, Tr_ref)
+                ik_converged = ik_res.converged
+                l_err = ik_res.left_pos_err_m
+                r_err = ik_res.right_pos_err_m
+                env.set_arm_ctrl(ik_res.q_left, ik_res.q_right)
+
+            # 5. 在线接触与状态反馈（正式模式禁止写入离线箱高真值）
+            grasp_fb: GraspFeedback = gc.update_feedback(
+                model=env.model,
+                data=env.data,
+                now_s=now_s,
+                targets_reached=traj_finished,
+                ik_converged=ik_converged,
+                left_tracking_error_m=l_err,
+                right_tracking_error_m=r_err,
+                left_hand_geoms=left_palm_geoms,
+                right_hand_geoms=right_palm_geoms,
+                box_geoms=box_geoms,
+                workbench_geoms=workbench_geoms,
+                box_body_name=str(rm_cfg.get("box_body", "blue_box")),
+                rack_box_init_z_m=None,
+            )
+
+            # 持箱途中在线异常监测：若左右掌间距意外闭合至 <= 0.20 m（滑脱压扁），记为滑脱
+            if fsm.carrying_box and not grasp_fb.assistance_active:
+                hand_gap = float(np.linalg.norm(rstate["T_world_ee_left"][:3, 3] - rstate["T_world_ee_right"][:3, 3]))
+                if hand_gap < 0.20 and fsm.state in (TaskState.CLEAR_RACK, TaskState.TRANSPORT):
+                    grasp_fb.box_slip_detected = True
+
+            # 在 GRASP_CLOSE 阶段要求双侧接触稳定保持 >= min_contact_hold_s
+            if fsm.state == TaskState.GRASP_CLOSE and traj_finished and not grasp_fb.both_contact_stable:
+                grasp_fb.targets_reached = False
+
+            # 6. 门控抓取辅助管理（仅在 assistance_mode=="gated_weld" 且状态机请求时触发）
+            if cmd.request_assist_enable:
+                gc.try_enable_assistance(
+                    model=env.model,
+                    data=env.data,
+                    now_s=now_s,
+                    feedback=grasp_fb,
+                    anchor_body_name=str(rm_cfg.get("base_body", "base_link")),
+                    box_body_name=str(rm_cfg.get("box_body", "blue_box")),
+                )
+                grasp_fb.assistance_active = gc._assistance_active
+            if cmd.request_assist_release:
+                gc.release_assistance(env.model, env.data, now_s=now_s)
+                grasp_fb.assistance_active = gc._assistance_active
+
+            # 7. 推进状态机
+            prev_state = fsm.state
+            fsm.step(
+                now_s=now_s,
+                detection=det,
+                base_status=base_status,
+                grasp_feedback=grasp_fb,
+                place_check=place_input,
+            )
+            last_state = prev_state
+
+            # 在状态转移瞬间锁存后续随动阶段的目标相对位姿
+            if fsm.state != prev_state:
+                active_traj = None
+                last_release_hold_latched = False
+                if fsm.state == TaskState.CLEAR_RACK and last_traj_arm_ref is not None:
+                    gc.latch_hold_poses(rstate["T_world_base"], last_traj_arm_ref[0], last_traj_arm_ref[1])
+                elif fsm.state == TaskState.RETURN_HOME and fsm.current_arm_targets is not None:
+                    gc.latch_hold_poses(
+                        rstate["T_world_base"],
+                        fsm.current_arm_targets.T_frame_left,
+                        fsm.current_arm_targets.T_frame_right,
+                    )
+
+            if fsm.state == TaskState.RELEASE_RETREAT and fsm._release_arms_done and not last_release_hold_latched:
+                if last_traj_arm_ref is not None:
+                    gc.latch_hold_poses(rstate["T_world_base"], last_traj_arm_ref[0], last_traj_arm_ref[1])
+                    last_release_hold_latched = True
+
+            # 8. 离线评测轨迹与视频帧采集
+            gt_step = env.get_ground_truth_for_eval()
+            if prev_state == TaskState.LIFT_BOX:
+                offline_lift_heights.append(float(gt_step["lift_height_m"]))
+            if fsm.state in (TaskState.CLEAR_RACK, TaskState.TRANSPORT):
+                bz = float(gt_step["center_world"][2])
+                offline_transport_min_z = bz if offline_transport_min_z is None else min(offline_transport_min_z, bz)
+                offline_transport_max_tilt_deg = max(offline_transport_max_tilt_deg, float(gt_step["tilt_deg"]))
+
+            if tick % 5 == 0:
+                traj_rows.append(
+                    [
+                        round(now_s, 3),
+                        fsm.state.value,
+                        round(cur_base.x, 4),
+                        round(cur_base.y, 4),
+                        round(cur_base.yaw, 4),
+                        round(l_err, 5),
+                        round(r_err, 5),
+                        round(float(grasp_fb.extra.get("left_force_n", 0.0)), 2),
+                        round(float(grasp_fb.extra.get("right_force_n", 0.0)), 2),
+                        round(float(gt_step["center_world"][0]), 4),
+                        round(float(gt_step["center_world"][1]), 4),
+                        round(float(gt_step["center_world"][2]), 4),
+                        round(float(gt_step["tilt_deg"]), 2),
+                    ]
+                )
+
+            if video_writer is not None and (tick % 4 == 0 or fsm.state in (TaskState.DONE, TaskState.FAIL_SAFE)):
+                third_rgb = env.render_free_view()
+                if last_head_rgb is None or tick % 8 == 0:
+                    last_head_rgb, _, _ = env.get_camera("head_cam")
+                frame_bgr = _annotate_video_frame(
+                    third_rgb=third_rgb,
+                    head_rgb=last_head_rgb,
+                    state_name=fsm.state.value,
+                    sim_time_s=now_s,
+                    mode_label=f"{obs_source} | assist={assistance_mode}",
+                    extra_text=fsm.fail_reason if fsm.state == TaskState.FAIL_SAFE else "",
+                )
+                video_writer.write(frame_bgr)
+
+            if fsm.state in (TaskState.DONE, TaskState.FAIL_SAFE):
+                break
+
+            env.step()
+        else:
+            fsm.trigger_fail_safe("超过最大仿真总时长上限", env.sim_time_s)
+
+        if fsm.state == TaskState.FAIL_SAFE and frames_dir is not None:
+            rgb_fail, _, _ = env.get_camera("head_cam")
+            cv2.imwrite(str(frames_dir / "fail_frame.png"), cv2.cvtColor(rgb_fail, cv2.COLOR_RGB2BGR))
+
+        # 9. 回合结束后独立离线评测核验（任务书 §3.5 A：如实核对离线物理真值）
+        gt_final = env.get_ground_truth_for_eval()
+        rstate_final = env.get_robot_state()
+        stages = fsm.to_stage_results()
+        fail_stage = fsm.fail_stage
+        note_parts: List[str] = [fsm.fail_reason] if fsm.fail_reason else ["completed"]
+
+        # 核验实际抬升离架高度
+        max_lift_m = max(offline_lift_heights) if offline_lift_heights else float(gt_final["lift_height_m"])
+        lift_min_req = float(ctrl_cfg["planning"]["lift_verify_range_m"][0])
+        if stages["grasp"] == "SUCCESS" and max_lift_m < lift_min_req:
+            stages["grasp"] = "FAILED"
+            stages["transport"] = "NOT_EXECUTED"
+            stages["place"] = "NOT_EXECUTED"
+            stages["return_home"] = "NOT_EXECUTED"
+            fail_stage = TaskState.LIFT_BOX.value
+            note_parts.append(f"离线复核只抬手未抬箱或离架不足: {max_lift_m:.3f}m < {lift_min_req:.3f}m")
+
+        # 核验工作台最终放置真值（四角入框 + 倾角 < 10° + 台面高度）
+        wb_pos = scene_cfg["workbench"]["position_world"][:2]
+        wb_yaw = float(scene_cfg["workbench"]["facing_yaw_rad"])
+        wb_h = float(scene_cfg["workbench"]["surface_height_m"])
+        tz_raw = [float(v) for v in scene_cfg["workbench"]["target_zone_size_m"]]
+        b_lwh = [float(v) for v in scene_cfg["blue_box"]["size_m"]]
+        box_inside_gt, box_oob_gt = check_box_in_target_zone(
+            gt_final["center_world"][:2],
+            gt_final["yaw_world"],
+            [b_lwh[1], b_lwh[0]],
+            wb_pos,
+            wb_yaw,
+            [min(tz_raw), max(tz_raw)],
+        )
+        max_tilt = float(ctrl_cfg["planning"]["place_max_tilt_deg"])
+        expected_box_z = wb_h + 0.5 * b_lwh[2]
+        place_gt_ok = (
+            box_inside_gt
+            and gt_final["tilt_deg"] < max_tilt
+            and abs(float(gt_final["center_world"][2]) - expected_box_z) <= 0.035
+        )
+        if stages["place"] == "SUCCESS" and not place_gt_ok:
+            stages["place"] = "FAILED"
+            stages["return_home"] = "NOT_EXECUTED"
+            fail_stage = TaskState.VERIFY_RESULT.value
+            note_parts.append(
+                f"离线复核放置未达标: inside={box_inside_gt}, oob={box_oob_gt:.4f}m, tilt={gt_final['tilt_deg']:.2f}deg"
+            )
+
+        return_pos_err = math.hypot(rstate_final["base_pose"].x - home_pose.x, rstate_final["base_pose"].y - home_pose.y)
+        return_yaw_err_deg = abs(math.degrees(wrap_angle_rad(rstate_final["base_pose"].yaw - home_pose.yaw)))
+
+        actual_assist = assistance_mode if len(gc.assist_events) > 0 else "none"
+        record = TrialRecord(
+            trial_id=int(episode_cfg.trial_id),
+            seed=int(episode_cfg.seed),
+            init_box_pose=[float(v) for v in init_box_pose],
+            run_set=episode_cfg.run_set,  # type: ignore[arg-type]
+            version=version_str,
+            perception=stages["perception"],
+            grasp=stages["grasp"],
+            transport=stages["transport"],
+            place=stages["place"],
+            return_home=stages["return_home"],
+            duration_s=round(float(env.sim_time_s), 3),
+            human_intervention=0,
+            fail_stage=fail_stage,
+            note="; ".join(p for p in note_parts if p),
+            assistance=actual_assist,
+            evidence_dir=str(evidence_dir) if evidence_dir is not None else "",
+            observation_source=obs_source,
+        )
+
+        offline_checks = {
+            "reset_info": {
+                "seed": reset_info["seed"],
+                "resample_count": reset_info["resample_count"],
+                "settled": reset_info["settled"],
+                "init_box_pose": init_box_pose,
+            },
+            "max_lift_height_m": round(max_lift_m, 4),
+            "transport_min_box_z_m": None if offline_transport_min_z is None else round(offline_transport_min_z, 4),
+            "transport_max_tilt_deg": round(offline_transport_max_tilt_deg, 2),
+            "place_gt_inside": box_inside_gt,
+            "place_gt_oob_m": round(box_oob_gt, 5),
+            "place_gt_tilt_deg": round(float(gt_final["tilt_deg"]), 3),
+            "place_gt_center": [round(float(v), 4) for v in gt_final["center_world"]],
+            "return_pos_err_m": round(return_pos_err, 4),
+            "return_yaw_err_deg": round(return_yaw_err_deg, 3),
+            "perception_errors_m": [round(e, 5) for e in perception_errors_m],
+        }
+
+        events_path: Optional[Path] = None
+        if evidence_dir is not None:
+            traj_csv = evidence_dir / "trajectory.csv"
+            with traj_csv.open("w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                w.writerow(
+                    [
+                        "time_s",
+                        "state",
+                        "base_x",
+                        "base_y",
+                        "base_yaw",
+                        "left_ik_err_m",
+                        "right_ik_err_m",
+                        "left_force_n",
+                        "right_force_n",
+                        "gt_box_x",
+                        "gt_box_y",
+                        "gt_box_z",
+                        "gt_box_tilt_deg",
+                    ]
+                )
+                w.writerows(traj_rows)
+
+            events_path = evidence_dir / "events.json"
+            payload = {
+                "record": asdict(record),
+                "final_state": fsm.state.value,
+                "offline_checks": offline_checks,
+                "perception_records": perception_records,
+                "assist_events": [asdict(ev) for ev in gc.assist_events],
+                "transition_log": fsm.transition_log,
+            }
+            events_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        return EpisodeOutcome(
+            record=record,
+            final_state=fsm.state,
+            offline_checks=offline_checks,
+            perception_errors_m=perception_errors_m,
+            events_path=events_path,
+            video_path=video_path,
+        )
+    finally:
+        if video_writer is not None:
+            video_writer.release()
+        env.close()

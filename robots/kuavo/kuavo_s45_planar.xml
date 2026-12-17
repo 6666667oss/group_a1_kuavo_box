@@ -16,8 +16,8 @@
       <geom type="mesh" contype="0" conaffinity="0" group="1" density="0"/>
     </default>
     <default class="kuavo_palm">
-      <geom type="box" contype="1" conaffinity="1" group="3"
-            friction="1.6 0.03 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001"/>
+      <geom type="box" contype="1" conaffinity="1" condim="6" group="3"
+            friction="1.8 0.25 0.05" solref="0.01 1.0" solimp="0.95 0.99 0.001"/>
     </default>
   </default>
 
@@ -134,7 +134,7 @@
                     <joint class="kuavo_arm_joint" name="zarm_l7_joint" pos="0 0 0" axis="0 1 0" range="-0.698132 0.698132"/>
                     <geom class="kuavo_visual" rgba="0.20 0.22 0.25 1" mesh="l_hand_pitch"/>
                     <!-- 左手防滑掌面碰撞体：内侧面在 y=-0.025 m，ee_left 位于内侧面中心 -->
-                    <geom name="left_palm_geom" class="kuavo_palm" pos="0 0 -0.158" size="0.045 0.025 0.065" rgba="0.9 0.45 0.2 0.25"/>
+                    <geom name="left_palm_geom" class="kuavo_palm" pos="0 0 -0.158" size="0.065 0.025 0.055" rgba="0.9 0.45 0.2 0.25"/>
                     <site name="ee_left" pos="0 -0.025 -0.158" quat="0.7071068 0 0.7071068 0" size="0.012" rgba="0 1 0 0.8"/>
                   </body>
                 </body>
@@ -174,7 +174,7 @@
                     <joint class="kuavo_arm_joint" name="zarm_r7_joint" pos="0 0 0" axis="0 1 0" range="-0.698132 0.698132"/>
                     <geom class="kuavo_visual" rgba="0.20 0.22 0.25 1" mesh="r_hand_pitch"/>
                     <!-- 右手防滑掌面碰撞体：内侧面在 y=+0.025 m，ee_right 位于内侧面中心 -->
-                    <geom name="right_palm_geom" class="kuavo_palm" pos="0 0 -0.158" size="0.045 0.025 0.065" rgba="0.9 0.45 0.2 0.25"/>
+                    <geom name="right_palm_geom" class="kuavo_palm" pos="0 0 -0.158" size="0.065 0.025 0.055" rgba="0.9 0.45 0.2 0.25"/>
                     <site name="ee_right" pos="0 0.025 -0.158" quat="0.7071068 0 0.7071068 0" size="0.012" rgba="0 1 0 0.8"/>
                   </body>
                 </body>
@@ -210,17 +210,17 @@
     <position name="act_zarm_l2_joint" joint="zarm_l2_joint" kp="350" kv="35" forcerange="-75 75"/>
     <position name="act_zarm_l3_joint" joint="zarm_l3_joint" kp="250" kv="25" forcerange="-57 57"/>
     <position name="act_zarm_l4_joint" joint="zarm_l4_joint" kp="350" kv="35" forcerange="-75 75"/>
-    <position name="act_zarm_l5_joint" joint="zarm_l5_joint" kp="140" kv="14" forcerange="-14.1 14.1"/>
-    <position name="act_zarm_l6_joint" joint="zarm_l6_joint" kp="140" kv="14" forcerange="-14.1 14.1"/>
-    <position name="act_zarm_l7_joint" joint="zarm_l7_joint" kp="140" kv="14" forcerange="-14.1 14.1"/>
+    <position name="act_zarm_l5_joint" joint="zarm_l5_joint" kp="220" kv="22" forcerange="-14.1 14.1"/>
+    <position name="act_zarm_l6_joint" joint="zarm_l6_joint" kp="220" kv="22" forcerange="-14.1 14.1"/>
+    <position name="act_zarm_l7_joint" joint="zarm_l7_joint" kp="220" kv="22" forcerange="-14.1 14.1"/>
 
     <position name="act_zarm_r1_joint" joint="zarm_r1_joint" kp="350" kv="35" forcerange="-66.67 66.67"/>
     <position name="act_zarm_r2_joint" joint="zarm_r2_joint" kp="350" kv="35" forcerange="-75 75"/>
     <position name="act_zarm_r3_joint" joint="zarm_r3_joint" kp="250" kv="25" forcerange="-57 57"/>
     <position name="act_zarm_r4_joint" joint="zarm_r4_joint" kp="350" kv="35" forcerange="-75 75"/>
-    <position name="act_zarm_r5_joint" joint="zarm_r5_joint" kp="140" kv="14" forcerange="-14.1 14.1"/>
-    <position name="act_zarm_r6_joint" joint="zarm_r6_joint" kp="140" kv="14" forcerange="-14.1 14.1"/>
-    <position name="act_zarm_r7_joint" joint="zarm_r7_joint" kp="140" kv="14" forcerange="-14.1 14.1"/>
+    <position name="act_zarm_r5_joint" joint="zarm_r5_joint" kp="220" kv="22" forcerange="-14.1 14.1"/>
+    <position name="act_zarm_r6_joint" joint="zarm_r6_joint" kp="220" kv="22" forcerange="-14.1 14.1"/>
+    <position name="act_zarm_r7_joint" joint="zarm_r7_joint" kp="220" kv="22" forcerange="-14.1 14.1"/>
 
     <position name="act_zhead_1_joint" joint="zhead_1_joint" kp="40" kv="6" forcerange="-3 3"/>
     <position name="act_zhead_2_joint" joint="zhead_2_joint" kp="40" kv="6" forcerange="-14.1 14.1"/>
