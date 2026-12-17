@@ -1,6 +1,6 @@
-# 场景与相机参数配置（已锁定局部坐标系契约，几何位置可按实际 Kuavo XML 微调）
+# 场景与相机参数配置（已接入乐聚官方 MIT 开源 Kuavo biped_s45 模型并锁定局部坐标系契约）
 frozen: false
-version_tag: "v0.2-locked-conventions"
+version_tag: "v0.3-kuavo-s45-m1"
 
 units:
   length: "m"
@@ -13,48 +13,90 @@ frame_conventions:
   ee_right_palm_normal: "+Y_ee (X前指尖, Z向上, 右手系)"
   grasp_span_axis: "L"                 # 默认沿长边 L=0.34 m 方向夹持两侧面（支持 "L" 或 "W"）
 
+robot_model:
+  xml_path: "scene/factory_scene.xml"
+  base_body: "base_link"
+  base_joints: ["base_x", "base_y", "base_yaw"]
+  base_actuators: ["act_base_x", "act_base_y", "act_base_yaw"]
+  left_arm_joints:
+    - "zarm_l1_joint"
+    - "zarm_l2_joint"
+    - "zarm_l3_joint"
+    - "zarm_l4_joint"
+    - "zarm_l5_joint"
+    - "zarm_l6_joint"
+    - "zarm_l7_joint"
+  right_arm_joints:
+    - "zarm_r1_joint"
+    - "zarm_r2_joint"
+    - "zarm_r3_joint"
+    - "zarm_r4_joint"
+    - "zarm_r5_joint"
+    - "zarm_r6_joint"
+    - "zarm_r7_joint"
+  head_joints: ["zhead_1_joint", "zhead_2_joint"]
+  head_actuators: ["act_zhead_1_joint", "act_zhead_2_joint"]
+  left_ee_site: "ee_left"
+  right_ee_site: "ee_right"
+  left_palm_geoms: ["left_palm_geom"]
+  right_palm_geoms: ["right_palm_geom"]
+  box_body: "blue_box"
+  box_joint: "blue_box_freejoint"
+  box_geoms: ["blue_box_geom"]
+  workbench_geoms: ["workbench_top_geom"]
+  obstacle_geoms:
+    - "rack_post_fl"
+    - "rack_post_fr"
+    - "rack_post_bl"
+    - "rack_post_br"
+    - "rack_lower_shelf"
+    - "rack_pick_shelf"
+    - "workbench_top_geom"
+  arm_init_q_left: [-0.55, 0.20, 0.0, -1.10, 0.0, 0.0, 0.0]
+  arm_init_q_right: [-0.55, -0.20, 0.0, -1.10, 0.0, 0.0, 0.0]
+
 rack:
   position_world: [1.20, 0.0, 0.0]     # m
   facing_yaw_rad: 0.0                  # 机器人面向料架的朝向（+X 方向）
-  front_edge_x_m: 0.95                 # 料架前缘 X 坐标（总深 0.50 m，中心 1.20 - 半深 0.25）
+  front_edge_x_m: 1.00                 # 料架前缘 X 坐标（总深 0.40 m，中心 1.20 - 半深 0.20）
   half_width_y_m: 0.50                 # 料架半宽（用于立柱/通道碰撞筛查）
   pillar_margin_m: 0.08                # 立柱额外安全边距
   clear_rack_dist_m: 0.38              # 抬箱后沿料架法向直退安全距离
-  pick_shelf_height_m: 0.80            # 约 0.75–0.85 m，匹配 Kuavo 腰胸高度
+  pick_shelf_height_m: 0.82            # 匹配 Kuavo 舒适双臂工作高度（z=0.82 m）
   num_levels: 2
 
 blue_box:
   size_m: [0.34, 0.24, 0.18]           # [长 L, 宽 W, 高 H]
-  mass_kg: 1.0                         # 建议 0.8–1.2 kg
-  rgba: [0.10, 0.35, 0.85, 1.0]        # 高饱和度纯蓝，便于 HSV 分割
-  friction: [1.2, 0.02, 0.01]          # MuJoCo 滑移/扭转/滚动摩擦
+  mass_kg: 1.0                         # 1.0 kg
+  rgba: [0.08, 0.32, 0.92, 1.0]        # 高饱和度纯蓝，便于 HSV 分割
+  friction: [1.6, 0.03, 0.01]          # MuJoCo 滑移/扭转/滚动摩擦
 
 workbench:
   position_world: [0.0, -1.50, 0.0]    # m（相对料架保留无遮挡宽敞转运通道）
   facing_yaw_rad: -1.5707963267948966  # 机器人面向工作台的朝向（-Y 方向，-pi/2）
   stand_dist_m: 0.48                   # 工作台前标准站位距离
   retreat_dist_m: 0.25                 # 放箱撤臂后基座后退距离
-  surface_height_m: 0.78               # 约 0.75–0.80 m
+  surface_height_m: 0.80               # 工作台顶面高度 z=0.80 m
   target_zone_size_m: [0.46, 0.36]     # 醒目放置框尺寸（长 × 宽）
 
 robot_workspace:
   home_pose: [0.0, 0.0, 0.0]           # 起点 [x, y, yaw]
-  min_torso_rack_clearance_m: 0.20     # 机器人中心到料架前缘最小净空（留出胸厚与间隙）
-  shoulder_half_width_m: 0.22          # 双肩/双肘半宽（用于防碰筛查）
-  reach_x_range_m: [0.22, 0.65]        # base 局部系前方可达 X 范围
+  min_torso_rack_clearance_m: 0.18     # 机器人中心到料架前缘最小净空（留出胸厚与间隙）
+  shoulder_half_width_m: 0.29          # Kuavo 双肩半宽约 0.2927 m
+  reach_x_range_m: [0.22, 0.58]        # base 局部系前方可达 X 范围
   reach_y_abs_max_m: 0.48              # base 局部系横向最大可达 |Y|
-  reach_z_range_m: [0.55, 1.25]        # 世界系 Z 向双臂可达高度范围
+  reach_z_range_m: [0.55, 1.30]        # 世界系 Z 向双臂可达高度范围
 
 cameras:
   head_cam:
     name: "head_cam"
     width: 640
     height: 480
-    fovy_deg: 58.0                     # 待 M1 接入 Kuavo MJCF 后核对锁定
-    pitch_down_deg: 30.0               # 约 25°–35° 俯角
+    fovy_deg: 58.0                     # 已在 Kuavo biped_s45 XML 中锁定
+    pitch_down_deg: 32.0               # 基础俯角 32°，叠加颈部 pitch 可达 62°
   aux_rack_cam:
     name: "aux_rack_cam"
-    enabled: true                      # 默认仅在料架斜上方保留一台辅助相机
+    enabled: true                      # 料架斜上方辅助相机（与 head_cam 共两台）
     width: 640
     height: 480
     fovy_deg: 58.0

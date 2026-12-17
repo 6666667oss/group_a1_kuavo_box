@@ -1,43 +1,75 @@
-<mujoco model="factory_scene_placeholder">
+<mujoco model="factory_scene">
   <!--
-    A1 组产线主场景占位文件（Day 2 由 M1 接入教师锁定版 Kuavo 模型与完整两层料架）
+    A1 组产线主场景（Kuavo biped_s45 + 两层原料架 + 蓝色周转箱 + 带目标区工作台 + 辅助相机）
     单位：米 (m)、千克 (kg)、弧度 (rad)
   -->
-  <compiler angle="radian" autolimits="true"/>
-  <option timestep="0.002" gravity="0 0 -9.81"/>
+  <compiler angle="radian" autolimits="true" meshdir="../robots/kuavo/meshes/"/>
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" solver="Newton" iterations="60"/>
+
+  <include file="../robots/kuavo/kuavo_s45_planar.xml"/>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.88 0.91 0.96" rgb2="0.65 0.72 0.80" width="256" height="256"/>
+    <texture name="floor_tex" type="2d" builtin="checker" rgb1="0.86 0.87 0.89" rgb2="0.78 0.80 0.83" width="256" height="256"/>
+    <material name="floor_mat" texture="floor_tex" texrepeat="12 12" reflectance="0.05"/>
+  </asset>
 
   <worldbody>
-    <light pos="0 0 3.0" dir="0 0 -1" diffuse="0.9 0.9 0.9"/>
-    <geom name="floor" type="plane" size="5 5 0.1" rgba="0.85 0.85 0.85 1"/>
+    <light pos="0.5 -0.5 3.5" dir="0 0 -1" diffuse="0.95 0.95 0.95" specular="0.2 0.2 0.2"/>
+    <light pos="-1.0 0.5 2.4" dir="0.6 -0.2 -0.8" diffuse="0.55 0.55 0.55" castshadow="false"/>
+    <geom name="floor" type="plane" size="6 6 0.1" material="floor_mat" contype="2" conaffinity="2"/>
 
-    <!-- 两层原料架与工作台将在 Day 2–3 按 configs/scene_config.yaml 精确建模 -->
-    <body name="rack_placeholder" pos="1.20 0.0 0.40">
-      <geom name="rack_table" type="box" size="0.30 0.50 0.40" rgba="0.45 0.45 0.48 1"/>
+    <!-- 两层原料架：中心 (1.20, 0.0, 0.0)，深 0.40 m (x∈[1.00, 1.40])，宽 1.00 m (y∈[-0.50, 0.50]) -->
+    <body name="rack" pos="1.20 0.0 0.0">
+      <!-- 4 根立柱：高 0.82 m（取箱层上方开放，无遮挡） -->
+      <geom name="rack_post_fl" type="box" pos="-0.18 0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_post_fr" type="box" pos="-0.18 -0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_post_bl" type="box" pos="0.18 0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_post_br" type="box" pos="0.18 -0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <!-- 第 1 层存储层板：顶面 z=0.35 m -->
+      <geom name="rack_lower_shelf" type="box" pos="0.0 0.0 0.33" size="0.20 0.50 0.02" rgba="0.48 0.50 0.54 1"/>
+      <!-- 第 2 层取箱层板：顶面 z=0.82 m -->
+      <geom name="rack_pick_shelf" type="box" pos="0.0 0.0 0.80" size="0.20 0.50 0.02"
+            friction="1.0 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.56 0.58 0.62 1"/>
     </body>
 
-    <!-- 蓝色周转箱占位：0.34 x 0.24 x 0.18 m, mass=1.0 kg -->
-    <body name="blue_box" pos="1.20 0.0 0.89">
+    <!-- 蓝色周转箱：+X 短边 0.24 m (half 0.12), +Y 长边 0.34 m (half 0.17), +Z 高 0.18 m (half 0.09), 1.0 kg -->
+    <body name="blue_box" pos="1.20 0.0 0.91">
       <freejoint name="blue_box_freejoint"/>
       <geom name="blue_box_geom"
             type="box"
-            size="0.17 0.12 0.09"
+            size="0.12 0.17 0.09"
             mass="1.0"
-            friction="1.2 0.02 0.01"
-            rgba="0.10 0.35 0.85 1"/>
+            friction="1.6 0.03 0.01"
+            solref="0.01 1.0"
+            solimp="0.95 0.99 0.001"
+            rgba="0.08 0.32 0.92 1.0"/>
     </body>
 
-    <body name="workbench_placeholder" pos="0.0 -1.50 0.39">
-      <geom name="workbench_top" type="box" size="0.40 0.40 0.39" rgba="0.55 0.50 0.45 1"/>
+    <!-- 目标工作台：中心 (0.0, -1.50, 0.0)，顶面 z=0.80 m，宽 0.90 m (X)，深 0.60 m (Y∈[-1.80, -1.20]) -->
+    <body name="workbench" pos="0.0 -1.50 0.0">
+      <geom name="workbench_top_geom" type="box" pos="0.0 0.0 0.78" size="0.45 0.30 0.02"
+            friction="1.2 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.58 0.52 0.45 1"/>
+      <geom name="wb_leg_fl" type="box" pos="-0.40 0.25 0.38" size="0.025 0.025 0.38" rgba="0.35 0.35 0.38 1"/>
+      <geom name="wb_leg_fr" type="box" pos="0.40 0.25 0.38" size="0.025 0.025 0.38" rgba="0.35 0.35 0.38 1"/>
+      <geom name="wb_leg_bl" type="box" pos="-0.40 -0.25 0.38" size="0.025 0.025 0.38" rgba="0.35 0.35 0.38 1"/>
+      <geom name="wb_leg_br" type="box" pos="0.40 -0.25 0.38" size="0.025 0.025 0.38" rgba="0.35 0.35 0.38 1"/>
+      <!-- 醒目黄色目标放置框（0.46 m × 0.36 m）：对应目标朝向 -pi/2（Y_box=0.34 沿 X_world, X_box=0.24 沿 Y_world） -->
       <geom name="target_zone_marker"
             type="box"
-            pos="0 0 0.391"
+            pos="0.0 0.0 0.801"
             size="0.23 0.18 0.001"
             contype="0"
             conaffinity="0"
-            rgba="0.95 0.75 0.10 1"/>
+            rgba="0.95 0.78 0.10 0.95"/>
     </body>
 
-    <!-- 料架斜上方辅助相机占位 -->
-    <camera name="aux_rack_cam" pos="0.35 -0.45 1.45" xyaxes="0.78 0.62 0 -0.35 0.44 0.82" fovy="58"/>
+    <!-- 料架斜上方辅助相机（按任务书 §3.1 默认共保留 head_cam + aux_rack_cam 两台） -->
+    <camera name="aux_rack_cam" pos="0.40 -0.65 1.55" xyaxes="0.6307 -0.7760 0 0.4093 0.3327 0.8495" fovy="58"/>
   </worldbody>
+
+  <equality>
+    <!-- 默认关闭，仅在启用 gated_weld 且满足双侧接触稳定条件时动态写入相对位姿后开启 -->
+    <weld name="box_grasp_weld" body1="base_link" body2="blue_box" active="false" solref="0.01 1" solimp="0.95 0.99 0.001"/>
+  </equality>
 </mujoco>
