@@ -12,6 +12,9 @@
     <default class="kuavo_arm_joint">
       <joint limited="true" armature="0.05" damping="1.5" frictionloss="0.05"/>
     </default>
+    <default class="kuavo_leg_joint">
+      <joint limited="true" armature="0.08" damping="2.0" frictionloss="0.05"/>
+    </default>
     <default class="kuavo_visual">
       <geom type="mesh" contype="0" conaffinity="0" group="1" density="0"/>
     </default>
@@ -64,19 +67,32 @@
       <inertial pos="-0.00761 0.00182 0.21995" quat="0.998529 4.54328e-05 0.0542216 0.000512508" mass="27.7472" diaginertia="0.938886 0.825905 0.269012"/>
       <geom class="kuavo_visual" rgba="0.94 0.95 0.97 1" mesh="torso"/>
 
-      <!-- 固定微屈膝左腿外观（不设可动关节，与地面保留微间隙避免滑动摩擦干扰） -->
+      <!-- 完整 12-DOF 官方可动左腿（沿用 biped_s45 几何、惯量、轴向与限位，视觉无摩擦防抖） -->
       <body name="leg_l1_link" pos="-0.0024999 0.087 -0.066">
+        <inertial pos="-0.00430148 -2.708e-05 -0.00851195" quat="-0.000746146 0.721814 -0.00298446 0.69208" mass="1.71093" diaginertia="0.00371121 0.00277272 0.00205799"/>
+        <joint class="kuavo_leg_joint" name="leg_l1_joint" pos="0 0 0" axis="1 0 0" range="-0.314159 0.663225"/>
         <geom class="kuavo_visual" rgba="0.28 0.30 0.34 1" mesh="l_leg_roll"/>
         <body name="leg_l2_link">
+          <inertial pos="0 -0.00231118 -0.0906254" quat="0.696411 0.717644 -1.38707e-05 1.34603e-05" mass="0.580292" diaginertia="0.00223984 0.00146412 0.00123154"/>
+          <joint class="kuavo_leg_joint" name="leg_l2_joint" pos="0 0 0" axis="0 0 1" range="-0.872665 0.785398"/>
           <geom class="kuavo_visual" rgba="0.88 0.90 0.93 1" mesh="l_leg_yaw"/>
-          <body name="leg_l3_link" pos="0.000500355 -0.001 -0.1287" euler="0 -0.30 0">
+          <body name="leg_l3_link" pos="0.000500355 -0.001 -0.1287">
+            <inertial pos="0.00150537 0.0119961 -0.0841162" quat="0.783717 0.018124 -0.0364866 0.619781" mass="4.50393" diaginertia="0.0396246 0.0389355 0.00980214"/>
+            <joint class="kuavo_leg_joint" name="leg_l3_joint" pos="0 0 0" axis="0 1 0" range="-2.00713 1.5708"/>
             <geom class="kuavo_visual" rgba="0.28 0.30 0.34 1" mesh="l_leg_pitch"/>
-            <body name="leg_l4_link" pos="-6.87185e-05 0 -0.284" euler="0 0.60 0">
+            <body name="leg_l4_link" pos="-6.87185e-05 0 -0.284">
+              <inertial pos="0.00696242 5.314e-05 -0.115499" quat="0.99996 -0.00125674 -0.00257659 -0.00848361" mass="1.62777" diaginertia="0.0124395 0.0122957 0.000978994"/>
+              <joint class="kuavo_leg_joint" name="leg_l4_joint" pos="0 0 0" axis="0 1 0" range="0 2.53073"/>
               <geom class="kuavo_visual" rgba="0.88 0.90 0.93 1" mesh="l_knee"/>
-              <body name="leg_l5_link" pos="-0.000431636 0 -0.346" euler="0 -0.30 0">
+              <body name="leg_l5_link" pos="-0.000431636 0 -0.346">
+                <inertial pos="0 0 0" quat="0.5 0.5 -0.5 0.5" mass="0.0719352" diaginertia="1.218e-05 6.92e-06 6.92e-06"/>
+                <joint class="kuavo_leg_joint" name="leg_l5_joint" pos="0 0 0" axis="0 1 0" range="-0.872665 0.349066"/>
                 <geom class="kuavo_visual" rgba="0.28 0.30 0.34 1" mesh="l_foot_pitch"/>
                 <body name="leg_l6_link">
+                  <inertial pos="0.0373996 -2.2061e-06 -0.0389691" quat="1.14784e-05 0.71913 -5.49597e-06 0.694876" mass="0.501754" diaginertia="0.00177936 0.00163509 0.000396929"/>
+                  <joint class="kuavo_leg_joint" name="leg_l6_joint" pos="0 0 0" axis="1 0 0" range="-0.261799 0.261799"/>
                   <geom class="kuavo_visual" rgba="0.20 0.22 0.25 1" mesh="l_foot_roll"/>
+                  <site name="l_foot_sole" pos="0.03 0 -0.062" size="0.01" rgba="0.2 0.8 1 0.5"/>
                 </body>
               </body>
             </body>
@@ -84,19 +100,32 @@
         </body>
       </body>
 
-      <!-- 固定微屈膝右腿外观 -->
+      <!-- 完整 12-DOF 官方可动右腿 -->
       <body name="leg_r1_link" pos="-0.0024999 -0.087 -0.066">
+        <inertial pos="-0.00430146 2.709e-05 -0.00851195" quat="0.000746146 0.721814 0.00298446 0.69208" mass="1.71093" diaginertia="0.00371121 0.00277272 0.00205799"/>
+        <joint class="kuavo_leg_joint" name="leg_r1_joint" pos="0 0 0" axis="1 0 0" range="-0.663225 0.314159"/>
         <geom class="kuavo_visual" rgba="0.28 0.30 0.34 1" mesh="r_leg_roll"/>
         <body name="leg_r2_link">
+          <inertial pos="0 0.00231118 -0.0906254" quat="0.717644 0.696411 1.34603e-05 -1.38707e-05" mass="0.580292" diaginertia="0.00223984 0.00146412 0.00123154"/>
+          <joint class="kuavo_leg_joint" name="leg_r2_joint" pos="0 0 0" axis="0 0 1" range="-0.785398 0.872665"/>
           <geom class="kuavo_visual" rgba="0.88 0.90 0.93 1" mesh="r_leg_yaw"/>
-          <body name="leg_r3_link" pos="-4.88007e-05 0 -0.1287" euler="0 -0.30 0">
+          <body name="leg_r3_link" pos="-4.88007e-05 0 -0.1287">
+            <inertial pos="0.00208315 -0.0119964 -0.0841138" quat="0.619803 -0.0366218 0.0180205 0.783696" mass="4.50386" diaginertia="0.0396237 0.0389344 0.00980197"/>
+            <joint class="kuavo_leg_joint" name="leg_r3_joint" pos="0 0 0" axis="0 1 0" range="-2.00713 1.5708"/>
             <geom class="kuavo_visual" rgba="0.28 0.30 0.34 1" mesh="r_leg_pitch"/>
-            <body name="leg_r4_link" pos="0.000147139 0 -0.284" euler="0 0.60 0">
+            <body name="leg_r4_link" pos="0.000147139 0 -0.284">
+              <inertial pos="0.00743231 -5.343e-05 -0.115587" quat="0.999959 0.0012612 -0.00276098 0.00849144" mass="1.62656" diaginertia="0.012413 0.0122692 0.00097885"/>
+              <joint class="kuavo_leg_joint" name="leg_r4_joint" pos="0 0 0" axis="0 1 0" range="0 2.53073"/>
               <geom class="kuavo_visual" rgba="0.88 0.90 0.93 1" mesh="r_knee"/>
-              <body name="leg_r5_link" pos="0.000119806 0 -0.346" euler="0 -0.30 0">
+              <body name="leg_r5_link" pos="0.000119806 0 -0.346">
+                <inertial pos="0 0 0" quat="0.5 0.5 -0.5 0.5" mass="0.0719352" diaginertia="1.218e-05 6.92e-06 6.92e-06"/>
+                <joint class="kuavo_leg_joint" name="leg_r5_joint" pos="0 0 0" axis="0 1 0" range="-0.872665 0.349066"/>
                 <geom class="kuavo_visual" rgba="0.28 0.30 0.34 1" mesh="r_foot_pitch"/>
                 <body name="leg_r6_link">
+                  <inertial pos="0.037413 -2.2061e-06 -0.0389563" quat="1.14537e-05 0.719014 -5.52258e-06 0.694996" mass="0.501754" diaginertia="0.00177936 0.00163509 0.000396923"/>
+                  <joint class="kuavo_leg_joint" name="leg_r6_joint" pos="0 0 0" axis="1 0 0" range="-0.261799 0.261799"/>
                   <geom class="kuavo_visual" rgba="0.20 0.22 0.25 1" mesh="r_foot_roll"/>
+                  <site name="r_foot_sole" pos="0.03 0 -0.062" size="0.01" rgba="0.2 0.8 1 0.5"/>
                 </body>
               </body>
             </body>
@@ -202,9 +231,25 @@
   </worldbody>
 
   <actuator>
-    <position name="act_base_x" joint="base_x" kp="800" kv="120" ctrllimited="true" ctrlrange="-3.5 3.5"/>
-    <position name="act_base_y" joint="base_y" kp="800" kv="120" ctrllimited="true" ctrlrange="-3.5 3.5"/>
-    <position name="act_base_yaw" joint="base_yaw" kp="500" kv="80" ctrllimited="true" ctrlrange="-6.2832 6.2832"/>
+    <position name="act_base_x" joint="base_x" kp="2500" kv="260" ctrllimited="true" ctrlrange="-3.5 3.5"/>
+    <position name="act_base_y" joint="base_y" kp="2500" kv="260" ctrllimited="true" ctrlrange="-3.5 3.5"/>
+    <position name="act_base_yaw" joint="base_yaw" kp="1500" kv="160" ctrllimited="true" ctrlrange="-6.2832 6.2832"/>
+
+    <!-- 左腿 6-DOF 伺服执行器（沿用官方 biped_s45 力矩限幅） -->
+    <position name="act_leg_l1_joint" joint="leg_l1_joint" kp="400" kv="40" forcerange="-127 127"/>
+    <position name="act_leg_l2_joint" joint="leg_l2_joint" kp="250" kv="25" forcerange="-22.2 22.2"/>
+    <position name="act_leg_l3_joint" joint="leg_l3_joint" kp="450" kv="45" forcerange="-72 72"/>
+    <position name="act_leg_l4_joint" joint="leg_l4_joint" kp="500" kv="50" forcerange="-135 135"/>
+    <position name="act_leg_l5_joint" joint="leg_l5_joint" kp="300" kv="30" forcerange="-46 46"/>
+    <position name="act_leg_l6_joint" joint="leg_l6_joint" kp="250" kv="25" forcerange="-30 30"/>
+
+    <!-- 右腿 6-DOF 伺服执行器 -->
+    <position name="act_leg_r1_joint" joint="leg_r1_joint" kp="400" kv="40" forcerange="-127 127"/>
+    <position name="act_leg_r2_joint" joint="leg_r2_joint" kp="250" kv="25" forcerange="-22.2 22.2"/>
+    <position name="act_leg_r3_joint" joint="leg_r3_joint" kp="450" kv="45" forcerange="-72 72"/>
+    <position name="act_leg_r4_joint" joint="leg_r4_joint" kp="500" kv="50" forcerange="-135 135"/>
+    <position name="act_leg_r5_joint" joint="leg_r5_joint" kp="300" kv="30" forcerange="-46 46"/>
+    <position name="act_leg_r6_joint" joint="leg_r6_joint" kp="250" kv="25" forcerange="-30 30"/>
 
     <position name="act_zarm_l1_joint" joint="zarm_l1_joint" kp="350" kv="35" forcerange="-66.67 66.67"/>
     <position name="act_zarm_l2_joint" joint="zarm_l2_joint" kp="350" kv="35" forcerange="-75 75"/>

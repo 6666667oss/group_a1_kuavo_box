@@ -1,6 +1,6 @@
 # 任务规划、双臂控制与状态机参数
 frozen: false
-version_tag: "v0.3-kuavo-s45-m1"
+version_tag: "v0.4-kuavo-s45-biped-gait"
 
 simulation:
   control_dt_s: 0.01                   # 100 Hz 上层控制周期（每 5 个 0.002 s 物理步运行一次）
@@ -66,6 +66,17 @@ head_gaze:
   perceive_pitch_rad: 0.05             # 起点远距巡检俯角（叠加相机 32° 基础倾角）
   recheck_pitch_rad: 0.40              # 料架前近距复测低头俯角
   verify_pitch_rad: 0.28               # 工作台复核低头俯角
+
+gait:
+  enabled: true                        # 启用 12-DOF 下肢无打滑交替步态与 6-DOF 腿部 IK 伺服
+  nominal_step_period_s: 0.72          # 空手行走完整双步周期 (s)
+  carrying_step_period_s: 0.80         # 持箱行走完整双步周期 (s)
+  max_stride_x_m: 0.13                 # 单半步最大前后步幅 (m)
+  max_stride_y_m: 0.06                 # 单半步最大侧移步幅 (m)
+  max_stride_yaw_rad: 0.26             # 单半步最大脚掌旋髋角度 (rad)
+  min_swing_lift_m: 0.045              # 摆动脚最小离地抬高 (m)
+  max_swing_lift_m: 0.085              # 摆动脚最大离地抬高 (m)
+  speed_deadband: 0.015                # 低于该等效速率自动停稳归正站立
 
 control:
   # 按课程总计划书 §3.3/§4.1 自建 3-DOF 平面整体移动底座，隔离双臂控制；兼容切换 official_gait

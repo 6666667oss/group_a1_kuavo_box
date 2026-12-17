@@ -33,7 +33,7 @@ group_a1_kuavo_box/
 ├── scene/                       # [M1] 产线 MJCF 场景与 MuJoCo 环境封装
 ├── perception/                  # [M2] 蓝色分割、深度反投影、位姿估计与放置核验
 ├── planning/                    # [M3] 站位规划、抓点生成与 18 状态 FSM
-├── control/                     # [M1+M4] 本体移动封装、DLS-IK、轨迹插值与双臂抱取控制
+├── control/                     # [M1+M4] 本体移动封装、12-DOF 下肢步态/6-DOF腿部IK、双臂DLS-IK与抓取控制
 │   ├── analyze_results.py       # [M5] 表 B.1 自动汇总、感知/控制曲线与报告导出
 │   ├── analyze_yhand.py         # [M5] 1 号 Yhand Mini 表 C.1 统计与对照出图
 │   ├── run_boundary_stress.py   # [M5] 9 项纯物理极限边界 + 1 项 gated_weld 压测
@@ -48,7 +48,7 @@ group_a1_kuavo_box/
 │   ├── presentation_outline.md  # 16 页结课答辩 PPT 大纲与 Demo Day 10 分钟脚本
 │   ├── repro_checklist.md       # Day 19 异机复现核查表与个人分工签字模板
 │   └── figures/                 # 精选实测诊断曲线与视觉叠加图
-├── tests/                       # 27 项模块契约、几何、物理、压测工具与全链路端到端测试
+├── tests/                       # 30 项模块契约、几何、双足步态IK、物理、压测与全链路端到端测试
 ├── requirements.txt             # Python 依赖（Day 2 核对教师版本后精确锁定）
 └── README.md
 ```
@@ -91,7 +91,7 @@ conda create -p D:\conda-envs\kuavo_a1 python=3.10 -y
 # 2. 安装精确锁定的依赖版本
 pip install -r requirements.txt
 
-# 3. 运行全量契约、M1–M5 单元与双模式全链路闭环测试（预期 27 passed）
+# 3. 运行全量契约、M1–M5 单元、双足步态 IK 与全链路闭环测试（预期 30 passed）
 pytest -v
 
 # 4. 固定基准位单次完整任务演示与画中画录屏（自动输出 demo.mp4 / control_curves.png / events.json / frames）
@@ -129,7 +129,7 @@ python -m experiments.analyze_yhand --input yhand_exp/yhand_trials.csv --out-dir
 - **第三方模型与开源资源来源**：详见 [robots/MODEL_SOURCES.md](robots/MODEL_SOURCES.md)（乐聚官方 MIT 开源 Kuavo `biped_s45`，commit `a022a9c`）。
 - **抓取辅助与移动简化披露**：
   - 当前默认抓取模式：`assistance_mode: none`（纯物理抱取优先；在 `zarm_l7_link` / `zarm_r7_link` 装配 `condim="6"` 防滑掌垫碰撞体，预留 `gated_weld` 门控兜底）。
-  - 当前默认移动模式：`planar_3dof_base`（依据课程总计划书 §3.3/§4.1 允许的整体移动简化，保留人形外观、真实站位规划、头部相机与双臂完整自由度）。
+  - 当前默认移动与下肢方案：`planar_3dof_base + 12-DOF 双足步态 IK`（保留完整官方 **12-DOF 真实下肢关节与力矩执行器**，行进、倒退离架与转弯期间由 `control/gait_controller.py` 解析求解 6-DOF 腿部 IK 并实时驱动双腿无打滑交替迈步与抬脚跨步；躯干防倾倒平衡仍由 3-DOF 平面引导约束保障，未启用无约束自由浮动底座 ZMP 自平衡步态）。
 - **已知限制与当前实测状态**：
-  - 仿真阶段全链路（M1–M5）已在固定基准位（`27.18 s`, 离架 `0.1408 m`）、开发扰动集 `configs/dev_seeds.yaml`（`10/10` 自主成功，`27.285 s ± 0.305 s`，远距视觉均值 `7.51 mm`/近距 `2.21 mm`）以及确定性极限边界 `run_boundary_stress.py`（`B01–B09` 纯物理 `9/9` + `B10 gated_weld` 抬升 `0.1441 m` 闭环验证）完成实测，详见 [结课项目报告](docs/project_report.md)；
+  - 仿真阶段全链路（M1–M5，含 12-DOF 真实双足迈步）已在固定基准位（`26.41 s`, 离架 `0.1410 m`）、开发扰动集 `configs/dev_seeds.yaml`（`10/10` 自主成功，`26.528 s ± 0.307 s`，远距视觉均值 `8.60 mm`/近距 `2.41 mm`）以及确定性极限边界 `run_boundary_stress.py`（`B01–B09` 纯物理 `9/9` + `B10 gated_weld` 抬升 `0.1443 m` 闭环验证）完成实测，详见 [结课项目报告](docs/project_report.md)；
   - 正式 10 种子集 `configs/eval_seeds.yaml`（已添加 `validate_seed_config` 锁定门禁，待与教师和 A2 组核对互不重叠后 `locked: true` 运行）与 1 号 Yhand Mini 20 次实物实验尚待线下课堂排期执行。

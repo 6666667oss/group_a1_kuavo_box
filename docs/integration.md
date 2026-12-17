@@ -10,7 +10,7 @@
 |---|---|---|---|---|---|
 | 运行环境与依赖 | 全员 | Python 3.10 + `mujoco==3.2.7` + `numpy==1.26.4` + `opencv-python==4.10.0.84` + `PyYAML==6.0.2` + `matplotlib==3.9.2` + `pytest==8.3.4` | M5 | `[x]` | 已写入 `requirements.txt` |
 | Kuavo 官方模型拉取 | M1 | 从 `LejuRobotics/kuavo-ros-opensource`（MIT, `a022a9c`）导入 `biped_s45` 30 个 STL 与 XML 至 `robots/kuavo/` | M1 | `[x]` | 保留双臂 7-DOF×2、头部 2-DOF、`head_cam` 与 `ee_left/right` |
-| 移动与双臂隔离方案 | M1、M4 | 采用 **3-DOF 平面整体移动底座**（`planar_3dof_base`：`base_x`, `base_y`, `base_yaw`），与双臂执行器天然隔离 | M1/M4 | `[x]` | 符合总计划书 §3.3/§4.1 允许的整体移动简化 |
+| 移动、步态与双臂隔离 | M1、M4 | 保留官方 **12-DOF 腿部可动关节与执行器**，由 `control/gait_controller.py` 求解 6-DOF 腿部 IK 实时驱动双腿无打滑迈步；防倾倒平衡采用 `planar_3dof_base` 引导约束与双臂天然隔离 | M1/M4 | `[x]` | 兼顾真实下肢交替迈步与零摔倒搬箱稳定性 |
 | 抓取辅助兜底策略 | M4 | **纯物理抱取优先**（`assistance_mode: "none"`），预留**门控 `weld`**（`gated_weld`，须先满足双侧稳定接触且落台承重后解除） | M4 | `[x]` | 符合总计划书 §3.3 辅助披露规范 |
 | 两组协调 | M5 | 确认 A1/A2 正式 10 种子不重叠；预约 1 号 Yhand Mini 时段 | M5 | `[ ]` | 待与 A2 组对齐 |
 
@@ -20,7 +20,8 @@
 
 | 控制对象 | 所属模块 | 允许写入的执行器 / 关节 | 禁止写入方 |
 |---|---|---|---|
-| 平面整体移动底座 | M1 (`control/base_controller.py`) | `base_x`, `base_y`, `base_yaw`（下肢保持站立锁定姿态） | M4 严禁写入 |
+| 平面整体移动底座 | M1 (`control/base_controller.py`) | `base_x`, `base_y`, `base_yaw`（防倾倒引导） | M4 严禁写入 |
+| 下肢双足步态 | M1 / M4 (`control/gait_controller.py`) | `leg_l1..6_joint` & `leg_r1..6_joint`（12-DOF 腿部执行器） | 双臂模块严禁写入 |
 | 左臂与左掌末端 | M4 (`control/dual_arm_ik.py` + `grasp_controller.py`) | `left_arm_*`（7-DOF 或实际 MJCF 左臂关节） | M1 严禁覆盖 |
 | 右臂与右掌末端 | M4 (`control/dual_arm_ik.py` + `grasp_controller.py`) | `right_arm_*`（7-DOF 或实际 MJCF 右臂关节） | M1 严禁覆盖 |
 
@@ -69,4 +70,4 @@
 | Day 1 | 全员 | 建仓、分工确认、5 个模块分支初始化 | 仓库骨架与远端分支已就绪 | 锁定运行环境并启动 M3/M4 模块实现 |
 | Day 1+ | M3 / M4 / M5 | 锁定 `Python 3.10 + MuJoCo 3.2.7`、局部坐标系契约、完成 M3 规划状态机与 M4 双臂 DLS-IK/抓持控制并跑通 MuJoCo 抱抬闭环测试 | 契约、M3、M4 及联调闭环测试已通过 | M1 拉取 Kuavo 官方模型接入 `scene/`，M2 推进视觉感知实现 |
 | 2026-12-17 | M1 / M2 / M5 | 接入 Kuavo `biped_s45` 场景与 `FactoryEnv`/`BaseController`，完成 `BoxDetector`/`PlaceChecker` 与 M5 全链路闭环执行器；实测 `head_cam` 远距中心误差均值 `7.38 mm`、近距 `2.51 mm`；固定基准位纯视觉纯物理全 18 状态 `DONE`（耗时 `27.18 s`，离架 `0.141 m`）；开发扰动集 `dev_seeds.yaml` 10/10 自主成功（耗时 `27.29 s ± 0.31 s`）；`pytest -v` 22/22 全过 | 仿真全链路（M1–M5）已彻底打通并锁定基线 | 待 M5 与教师/A2 组核对正式 10 种子后解锁批跑，并按课堂排期完成 1 号 Yhand Mini 20 次实物抓放实验 |
-| 2026-12-17 (Phase 6) | M1–M5 | 增强离线全阶段复核（搬运/返程）、视觉掩膜与左右抓点投影证据、控制轨迹绘图与 `analyze_yhand.py`；通过边界压测揪出并将 `box_grasp_weld` 锚点从 `base_link` 修复至 `zarm_l7_link`；冻结基线 `4f170e3` 复跑固定位（`27.18 s`）、开发集（`10/10`, 远距均值 `7.51 mm`/近距 `2.21 mm`）与极限边界 `B01–B09`（`9/9`）+ `B10 gated_weld`（`lift=0.1441 m`）；完成结课报告、16 页 PPT 提纲与复现清单；`pytest -v` `27/27` 全过 | 工程加固、边界压测与结课文档包全部就绪 | 线下完成三项待办：成员填名、确认锁定 `eval_seeds.yaml` 后正式批跑、完成 1 号 Yhand Mini 20 次实物实验并跑 `analyze_yhand.py` |
+| 2026-12-17 (Biped Gait) | M1 / M4 / M5 | 恢复官方 **12-DOF 下肢可动关节与力矩执行器**，新增 `control/gait_controller.py` 实现 6-DOF 腿部解析 IK 与无打滑交替双足步态规划（commit `b4a2845`）；新增 `test_gait_control.py` 并通过全量 `30 passed`；回归实测固定位（`26.41 s`, `lift=0.1410 m`）、开发集（`10/10`, `26.528±0.307 s`, 远距 `8.60 mm`/近距 `2.41 mm`）与极限边界 `B01–B09`（`9/9`）+ `B10 gated_weld`（`lift=0.1443 m`） | 视觉+双臂+双腿12-DOF协调全链路已验证 | 线下继续完成成员填名、确认锁定正式 10 种子与 1 号 Yhand Mini 20 次实物实验 |

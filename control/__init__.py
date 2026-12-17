@@ -1,5 +1,6 @@
-"""M1 + M4 运动与双臂控制模块。"""
+"""M1 + M4 运动与双臂/双足控制模块。"""
 
+from control.gait_controller import BipedalGaitController, solve_leg_ik_6dof
 from control.trajectory import (
     DualArmTrajectory,
     cosine_interp,
@@ -12,6 +13,8 @@ from control.trajectory import (
 )
 
 __all__ = [
+    "BipedalGaitController",
+    "solve_leg_ik_6dof",
     "DualArmTrajectory",
     "cosine_interp",
     "quintic_interp",

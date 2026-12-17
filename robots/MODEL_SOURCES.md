@@ -19,7 +19,7 @@
 | 日期 | 修改文件 | 修改内容 | 修改原因 | 修改人 | 验证结果 |
 |---|---|---|---|---|---|
 | 2026-12-17 | `robots/kuavo/biped_s45_upstream.xml` & `meshes/*.STL` | 从官方仓库直接拉取原版 XML 与 30 个 STL 网格 | 作为上肢几何、惯量、关节限位与外观的官方基线 | M1 | 文件校验完整（32 个文件非空） |
-| 2026-12-17 | `robots/kuavo/kuavo_s45_planar.xml` | 1. `base_link` 高度设为 `0.85 m`，将 `<freejoint/>` 替换为 `base_x`, `base_y`, `base_yaw` 3-DOF 平面关节；<br>2. 下肢 12 连杆保留全部官方 STL 外观并固定为微屈膝平稳站姿；<br>3. 在 `zarm_l7_link` / `zarm_r7_link` 增加防滑手掌碰撞体 `left_palm_geom` / `right_palm_geom` 及内侧掌心 `ee_left` / `ee_right` site；<br>4. 在 `zhead_2_link` 挂载机载 RGB-D 相机 `head_cam`（`fovy=58°`, 基础俯角 `32°`）；<br>5. 配置位置伺服执行器 `act_*` | 按课程计划书 §3.3/§4.1 实现稳态移动、双臂权限隔离、视觉出图与纯物理抱箱 | M1 / M4 | MuJoCo 加载、DLS-IK 与相机出图通过 |
+| 2026-12-17 | `robots/kuavo/kuavo_s45_planar.xml` | 1. `base_link` 高度设为 `0.85 m`，采用 `base_x`, `base_y`, `base_yaw` 3-DOF 平面平衡引导防倾倒；<br>2. 恢复官方完整 **12-DOF 下肢可动关节、惯量、限位与力矩执行器**（`leg_l1..6_joint` / `leg_r1..6_joint`），增设脚底 `l_foot_sole` / `r_foot_sole` site，由 `control/gait_controller.py` 解析求解 6-DOF 腿部 IK 并实时伺服双足迈步；<br>3. 在 `zarm_l7_link` / `zarm_r7_link` 增加防滑手掌碰撞体 `left_palm_geom` / `right_palm_geom` 及内侧掌心 `ee_left` / `ee_right` site；<br>4. 在 `zhead_2_link` 挂载机载 RGB-D 相机 `head_cam`（`fovy=58°`, 基础俯角 `32°`）；<br>5. 配置位置伺服执行器 `act_*` | 实现视觉-双臂-双足交替迈步全身协调与防倾倒平衡隔离 | M1 / M4 | MuJoCo 加载、6-DOF 腿部 IK 正解、双足迈步与全链路通过 |
 
 ## 3. 场景资产与算法实现来源
 
@@ -29,4 +29,4 @@
 | 非阻塞底座移动控制 | 本组自建（`control/base_controller.py`） | `本组实现` | 支持空手/持箱速度限幅与权限隔离 |
 | 任务规划与 18 状态 FSM | 本组自建（`planning/`） | `本组实现` | 含站位筛查、抓点变换、超时与数据隔离 |
 | 双臂 DLS-IK 与 SE(3) 插值控制 | 本组自建（`control/`） | `本组实现` | 基于 `mujoco.mj_jacSite` 原生雅可比实现 |
-| 3-DOF 平面移动 / 门控 `weld` 兜底 | 依据课程计划书 §3.3、§4.1 允许的工程简化 | `本组实现` | 3-DOF 平面移动为当前底座默认路线；默认纯物理抓取（`assistance_mode: "none"`），`box_grasp_weld` 仅作可选门控兜底并在报告中披露 |
+| 底座防倾倒引导 / 门控 `weld` 兜底 | 依据课程计划书 §3.3、§4.1 允许的教学简化 | `本组实现` | 保留完整 12-DOF 双足步态 IK 控制，仅以 3-DOF 平面引导替代无约束自由浮动 ZMP 平衡；默认纯物理抓取（`assistance_mode: "none"`），`box_grasp_weld` 仅作可选门控兜底 |
