@@ -12,17 +12,17 @@
 | 2 | 产线视频拆解与任务边界 | 视频六步拆解（巡检→精对准→抱抬→转运→落台→返程）｜A→B 接口约定与仿真差异对照表 | 视频动作标注截图 |
 | 3 | 整体系统架构与数据隔离 | 五模块数据流图｜**核心红线**：正式模式仅接收 `camera_vision`，`gt` 严禁回传在线系统 | `project_report.md` Mermaid 架构图 |
 | 4 | [M1] Kuavo 模型与产线场景 | 官方 `biped_s45`（MIT, `a022a9c`）导入｜两层料架/蓝箱/目标区/双相机布局与 `reset(seed)` | `factory_scene.xml` 渲染全景 |
-| 5 | [M1/M4] 移动简化与关节权限 | `planar_3dof_base` 简化说明（总计划书 §3.3/§4.1）｜底盘 vs 双臂执行器严格隔离表 | `docs/integration.md` 权限表 |
+| 5 | [M1/M4] 12-DOF 步态与平衡引导 | 官方 **12-DOF 腿部关节+6-DOF 解析 IK** 无打滑迈步｜防倾倒平面引导与双臂/双腿权限隔离表 | `docs/integration.md` 权限表 |
 | 6 | [M2] 纯视觉定位与坐标对齐 | HSV+开闭运算掩膜 → 深度反投影 → `diag(1,-1,-1)` 转换 → 顶面最小外接矩形去 180° 歧义 | `docs/figures/fixed_recheck_overlay.png` |
-| 7 | [M2] 远近双段测距误差与放置核验 | 远距均值 `7.51 mm`→近距 `2.21 mm`；`PlaceChecker` SVD 顶面倾角 + 高度 + 四角入框校验 | `docs/figures/dev_perception_errors.png` + `fixed_verify_overlay.png` |
+| 7 | [M2] 远近双段测距误差与放置核验 | 远距均值 `8.60 mm`→近距 `2.41 mm`；`PlaceChecker` SVD 顶面倾角 + 高度 + 四角入框校验 | `docs/figures/dev_perception_errors.png` + `fixed_verify_overlay.png` |
 | 8 | [M3] 站位筛查与 18 状态 FSM | 料架净空/臂展筛查、18 状态 FSM、有限重试（`perceive≤2`, `replan≤1`）与 `FAIL_SAFE` | 18 状态转移图 |
 | 9 | [M4] 双臂 DLS-IK 与纯物理抓持 | `mj_jacSite` 阻尼最小二乘 IK + 五次多项式插值 + 水平参考系持箱 + `condim=6` 对称夹持 | `docs/figures/fixed_control_curves.png` |
 | 10 | [M4] 门控辅助排错案例（真实联调） | 展示 `gated_weld` 锚点由 `base_link` 改为 `zarm_l7_link` 的排错前后对比（离线复核抓出虚抬） | 离线复核事件日志对比 |
-| 11 | [M5] 固定基准位与开发集 10 次结果 | 固定位 `27.18 s`（`0.1408 m`）；开发集 `10/10 (100.0%)` 耗时 `27.29±0.31 s`，零越界零倾角 | `docs/figures/dev_stage_rates.png` + `dev_duration_hist.png` |
+| 11 | [M5] 固定基准位与开发集 10 次结果 | 固定位 `26.41 s`（`0.1410 m`）；开发集 `10/10 (100.0%)` 耗时 `26.53±0.31 s`，零越界零倾角 | `docs/figures/dev_stage_rates.png` + `dev_duration_hist.png` |
 | 12 | [M5] 极限边界压测与正式 10 种子 | 纯物理 9 极限工况（`dx=±6cm`, `dy=±12cm`, `dyaw=±20°`, 组合角点）`9/9` 通过 + 正式 10 种子 **[待填入]** | 边界压测对比表 |
 | 13 | [M5+全员] 1 号 Yhand Mini 实物实验 | 3 类物体×5 次 + 纸盒三指捏取对照×5 次（表 C.1 实测结果与媒体索引 **[待填入]**） | `yhand_comparison.png` + 工位实拍 |
 | 14 | 工程简化披露与系统局限性 | 如实说明 3-DOF 底座、防滑掌垫、纯蓝 HSV 对光照/背景的局限及后续视觉/避障升级路径 | 合规披露汇总表 |
-| 15 | 团队协作、测试与异机复现 | Git 五人分支并行经验、`27 passed` 自动化测试覆盖与 Day 19 异机复现结果 | `pytest -v` 通过截图 + 分工表 |
+| 15 | 团队协作、测试与异机复现 | Git 五人分支并行经验、`30 passed` 自动化测试覆盖与 Day 19 异机复现结果 | `pytest -v` 通过截图 + 分工表 |
 | 16 | 总结与答谢 | 关键技术收获与 A→B 产线衔接展望 | — |
 
 ---
