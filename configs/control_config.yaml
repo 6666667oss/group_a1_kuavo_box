@@ -1,0 +1,56 @@
+# 任务规划、双臂控制与状态机参数（初始设计值，联调定型后锁定）
+frozen: false
+version_tag: "draft-v0.1"
+
+simulation:
+  control_dt_s: 0.01                   # Day 2 按教师模型控制周期实际值更新
+
+perception:
+  hsv_lower: [100, 120, 60]            # 蓝色 HSV 下限（需按仿真光照微调）
+  hsv_upper: [135, 255, 255]           # 蓝色 HSV 上限
+  min_mask_pixels: 300
+  target_center_err_mean_m: 0.015      # 组内目标：均值 <= 1.5 cm
+  target_center_err_max_m: 0.020       # 组内目标：最大 <= 2.0 cm
+
+planning:
+  stand_dist_range_m: [0.42, 0.52]     # 料架前候选站位距离范围
+  pre_grasp_offset_m: 0.08             # 预抱点相对箱体两侧面各向外偏置约 8 cm
+  lift_height_m: 0.12                  # 竖直抬升目标（验收区间 0.10–0.15 m）
+  lift_verify_range_m: [0.10, 0.15]
+  place_settle_wait_s: 1.0             # 放稳后静置 1 s 再复核
+  place_max_tilt_deg: 10.0             # 组内放置倾角阈值 < 10°
+  return_pos_tol_m: 0.05               # 空手返程平面误差 <= 5 cm（组内暂定）
+  return_yaw_tol_deg: 5.0              # 空手返程航向误差 <= 5°（组内暂定）
+  return_settle_wait_s: 1.0
+
+retries:
+  max_perceive_retries: 2              # 初识别最多额外重试 2 次
+  max_replan_stand_retries: 1          # 到架后最多重新调整站位 1 次
+
+timeouts_s:
+  PERCEIVE_BOX: 5.0
+  PLAN_STAND: 3.0
+  APPROACH_RACK: 20.0
+  RECHECK: 5.0
+  PRE_GRASP: 8.0
+  GRASP_CLOSE: 6.0
+  LIFT_BOX: 6.0
+  CLEAR_RACK: 12.0
+  TRANSPORT: 30.0
+  ALIGN_PLACE: 12.0
+  LOWER_BOX: 8.0
+  RELEASE_RETREAT: 8.0
+  VERIFY_RESULT: 5.0
+  RETURN_HOME: 25.0
+  SAFE_POSTURE: 5.0
+
+control:
+  base_mode: "official_gait"           # "official_gait" 或 "teacher_whole_body"
+  assistance_mode: "none"              # "none" 或教师统一辅助模式名称
+  dls_lambda: 0.05                     # DLS-IK 阻尼系数
+  ik_rot_weight: 0.5                   # 姿态误差与雅可比旋转行权重
+  ik_max_iters: 30
+  ik_step_clip_rad: 0.05
+  interp_close_duration_s: 1.2         # 预抱 -> 抱紧平滑插值时长
+  interp_lift_duration_s: 1.0          # 抬升平滑插值时长
+  min_contact_hold_s: 0.3              # 双侧接触持续确认时长

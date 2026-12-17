@@ -1,0 +1,105 @@
+# A1 组项目｜Kuavo 人形机器人视觉识别与搬运周转箱
+
+> **项目定位**：智能产线 A→B→C 展示线第一环（A1 组，5 人团队）  
+> **共用实物设备**：1 号 Yhand Mini 仿生机械手（与 A2 组错峰共用，独立实验与评分）  
+> **任务书依据**：[docs/group_a1_project_plan_v2.md](docs/group_a1_project_plan_v2.md)
+
+---
+
+## 1. 三周核心目标与评分构成
+
+在固定箱位跑通全程，随后通过 10 个独立随机种子改变箱体在料架上的位置和朝向完成独立试验：每次从起点出发，靠相机定位蓝箱，双臂抱箱离架，转运至工作台目标区，放稳并视觉复核后空手返回起点并恢复安全姿态。
+
+1. **仿真主系统（65 分）**：场景搭建与模型配置（10）、视觉感知（15）、任务规划（15）、运动控制与任务完成（25）。
+2. **仿真 10 次随机扰动实验（10 分）**：独立运行登记的正式 10 个随机种子，输出表 B.1 原始数据、各阶段成功率、耗时统计与失败分析。
+3. **1 号 Yhand Mini 真实灵巧手实验（10 分）**：独立于 MuJoCo 完成 3 类物体 × 5 次（15 次）+ 纸盒三指捏取对照 × 5 次（5 次）= 至少 20 次抓放记录与媒体索引。
+4. **材料与个人答辩（15 分）**：可复现工程、README、6–8 页报告、20 页内 PPT、3 分钟内连续备份视频与个人分工核查表。
+
+---
+
+## 2. 仓库目录结构与五人分工
+
+```text
+group_a1_kuavo_box/
+├── interfaces.py                # 各模块共享的数据结构与坐标契约（M5 维护）
+├── configs/
+│   ├── dev_seeds.yaml           # 开发与边界测试集（与正式种子严格隔离）
+│   ├── eval_seeds.yaml          # 10 次独立扰动试验的正式随机种子配置
+│   ├── scene_config.yaml        # 料架、蓝箱、工作台、目标区与相机参数
+│   └── control_config.yaml      # IK 阻尼、插值时长、抬升高度、接触与超时阈值
+├── robots/
+│   ├── kuavo/                   # 乐聚 Kuavo 官方 MJCF/XML 及 mesh 文件（待 Day 2 放入）
+│   └── MODEL_SOURCES.md         # 模型来源、许可证与本组修改记录
+├── scene/                       # [M1] 产线 MJCF 场景与 MuJoCo 环境封装
+├── perception/                  # [M2] 蓝色分割、深度反投影、位姿估计与放置核验
+├── planning/                    # [M3] 站位规划、抓点生成与 18 状态 FSM
+├── control/                     # [M1+M4] 本体移动封装、DLS-IK、轨迹插值与双臂抱取控制
+├── experiments/                 # [M5] 单次演示、10 次自动化批跑与结果统计脚本
+├── yhand_exp/                   # [M5+全员] 1 号 Yhand Mini 20 次实验表 C.1 与媒体索引
+├── docs/                        # 任务书副本、联调日志、分块协作说明与答辩材料
+├── tests/                       # 模块契约与几何转换自检单元测试
+├── requirements.txt             # Python 依赖（Day 2 核对教师版本后精确锁定）
+└── README.md
+```
+
+| 角色 | 负责人（待 Day 1 填写） | 主责目录与模块 | 对应开发分支 |
+|---|---|---|---|
+| **M1 场景与模型** | 待定 | `scene/`、`robots/`、`control/base_controller.py` | `feat/m1-scene-model` |
+| **M2 视觉感知** | 待定 | `perception/`、标定与误差表 | `feat/m2-perception` |
+| **M3 任务规划** | 待定 | `planning/`、状态机与异常恢复 | `feat/m3-planning-fsm` |
+| **M4 运动与控制** | 待定 | `control/`（双臂 IK、插值、抓取与辅助） | `feat/m4-dual-arm-control` |
+| **M5 集成与实验** | 待定 | `interfaces.py`、`experiments/`、`yhand_exp/`、`docs/` | `feat/m5-experiments-yhand` |
+
+---
+
+## 3. 分块并行开发与协作规范
+
+本项目采用 **“契约先行 + 4 线独立并行 + 1 组核心结对”** 的协作模式（详见 [docs/collaboration_guide.md](docs/collaboration_guide.md)）：
+
+- **4 条可独立并行线**：
+  - `M2 视觉感知`：用单箱测试图或最小仿真帧即可先行完成 HSV 分割、深度反投影与误差评估。
+  - `M3 任务规划`：用 Mock 的 `BoxDetection`、`BaseStatus` 与 `GraspFeedback` 先行完成站位筛选、状态机与数据隔离测试。
+  - `M5 批跑与统计`：先行完成 `run_batch_trials.py` 逐回合落盘、表 B.1 输出与分析脚本。
+  - `Yhand Mini 实物实验`：与仿真零依赖，按与 A2 组错峰预约时段独立开展。
+- **1 组强耦合结对关键路径（M1 ↔ M4）**：
+  - Kuavo 的移动控制与双臂 IK 共享同一个仿真物理实例，**Day 1–5 必须由 M1 与 M4 结对**锁定关节写入权限并打通“空手共控 → 固定位抱抬 12 cm”。
+- **三条防返工工程契约**：
+  1. **非阻塞步进**：`base_controller.py` 不可在内部使用阻塞式 `while` 循环，必须由主循环按控制周期驱动。
+  2. **局部坐标系先锁定**：Day 2 前必须在 [docs/integration.md](docs/integration.md) 中锁定箱体局部坐标轴定义与末端 `ee_left/ee_right` 掌心法向轴。
+  3. **分支合并规范**：每个模块在对应 `feat/m*-*` 分支开发，提 PR 合入 `main` 前须附运行命令、测试结果并确保不破坏 `tests/test_contracts.py`。
+
+---
+
+## 4. 环境安装与运行命令（模板，Day 2 锁定版本后补全）
+
+```bash
+# 1. 创建虚拟环境并安装依赖（Python 版本以教师锁定环境为准）
+python -m venv .venv
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+# Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt
+
+# 2. 运行契约单元测试
+python -m unittest discover -s tests -v
+
+# 3. 单次完整任务演示（开发调试可加 --debug-gt，正式验收必须使用相机视觉）
+python -m experiments.run_single_demo --config configs/scene_config.yaml
+
+# 4. 10 次随机扰动批跑与结果统计
+python -m experiments.run_batch_trials --seeds configs/eval_seeds.yaml
+python -m experiments.analyze_results --input experiments/results/formal_trials.csv
+```
+
+### 复位方法
+- 仿真环境中每次试验前必须调用 `FactoryEnv.reset(seed, run_set)` 执行 `mj_resetData`、关节与积分器清零、辅助约束解除与视觉缓存清空，待箱体静止后记录初始位姿。
+
+---
+
+## 5. 合规披露（正式提交前必须据实填写）
+
+- **数据隔离与真值用途**：正式模式（`formal_mode=True`）严禁规划器与控制器读取任何箱体真值；`debug_gt` 仅允许用于早期开发联调，评测真值仅在回合结束后用于离线误差核验。
+- **第三方模型与开源资源来源**：详见 [robots/MODEL_SOURCES.md](robots/MODEL_SOURCES.md)。
+- **抓取辅助与移动简化披露**：
+  - 当前默认抓取模式：`assistance_mode: none`（纯物理抱取，待 M4 实测后如实更新）。
+  - 当前默认移动模式：`official_gait`（待 M1/M4 Day 2–4 初测后如实更新）。
+- **已知限制**：待第 2–3 周联调与 10 次批跑后如实汇总。

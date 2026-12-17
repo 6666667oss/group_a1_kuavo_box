@@ -1,0 +1,21 @@
+# 开发与边界测试种子集（仅用于开发调参与边界排查，严禁混入正式 10 次评测）
+run_set: "dev"
+description: "覆盖固定基准、居中、左右偏移、正负偏航与边界组合工况"
+
+fixed_baseline:
+  seed: 0
+  dx_m: 0.0
+  dy_m: 0.0
+  dyaw_deg: 0.0
+
+dev_cases:
+  - { name: "center_nominal", seed: 101 }
+  - { name: "left_shift", seed: 102 }
+  - { name: "right_shift", seed: 103 }
+  - { name: "pos_yaw", seed: 104 }
+  - { name: "neg_yaw", seed: 105 }
+  - { name: "front_boundary", seed: 106 }
+  - { name: "back_boundary", seed: 107 }
+  - { name: "combined_pos", seed: 108 }
+  - { name: "combined_neg", seed: 109 }
+  - { name: "extreme_corner", seed: 110 }

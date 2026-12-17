@@ -1,0 +1,9 @@
+# 注意：Day 2 核对教师锁定的资源版本后，必须将下列依赖改为精确锁定版本号（==x.y.z）
+# 当前为任务书 §2.2 指定的初始核心依赖清单
+
+mujoco
+numpy
+opencv-python
+PyYAML
+matplotlib
+pytest

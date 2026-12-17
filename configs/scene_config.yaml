@@ -1,0 +1,48 @@
+# 场景与相机参数配置（初始设计值，M1 在 Day 2–4 按实际 Kuavo 模型实测后冻结）
+frozen: false
+version_tag: "draft-v0.1"
+
+units:
+  length: "m"
+  angle: "rad"
+
+# Day 2 联调必须在此确认并锁定的局部坐标系约定
+frame_conventions:
+  box_local_axes: "TBD_Day2"   # 约定示例: "+X 长边朝向料架外/工作台, +Y 左侧抓面法向, +Z 顶面法向"
+  ee_left_palm_normal: "TBD_Day2"
+  ee_right_palm_normal: "TBD_Day2"
+
+rack:
+  position_world: [1.20, 0.0, 0.0]     # m
+  pick_shelf_height_m: 0.80            # 约 0.75–0.85 m，匹配 Kuavo 腰胸高度
+  num_levels: 2
+
+blue_box:
+  size_m: [0.34, 0.24, 0.18]           # [长 L, 宽 W, 高 H]
+  mass_kg: 1.0                         # 建议 0.8–1.2 kg
+  rgba: [0.10, 0.35, 0.85, 1.0]        # 高饱和度纯蓝，便于 HSV 分割
+  friction: [1.2, 0.02, 0.01]          # MuJoCo 滑移/扭转/滚动摩擦
+
+workbench:
+  position_world: [0.0, -1.50, 0.0]    # m（相对料架保留无遮挡宽敞转运通道）
+  surface_height_m: 0.78               # 约 0.75–0.80 m
+  target_zone_size_m: [0.46, 0.36]     # 醒目放置框尺寸（长 × 宽）
+
+cameras:
+  head_cam:
+    name: "head_cam"
+    width: 640
+    height: 480
+    fovy_deg: 58.0                     # 待 Day 2 按实际 MJCF 相机参数锁定
+    pitch_down_deg: 30.0               # 约 25°–35° 俯角
+  aux_rack_cam:
+    name: "aux_rack_cam"
+    enabled: true                      # 默认仅在料架斜上方保留一台辅助相机
+    width: 640
+    height: 480
+    fovy_deg: 58.0
+
+perturbation_bounds:
+  dx_m: [-0.06, 0.06]
+  dy_m: [-0.12, 0.12]
+  dyaw_deg: [-20.0, 20.0]

@@ -1,0 +1,43 @@
+<mujoco model="factory_scene_placeholder">
+  <!--
+    A1 组产线主场景占位文件（Day 2 由 M1 接入教师锁定版 Kuavo 模型与完整两层料架）
+    单位：米 (m)、千克 (kg)、弧度 (rad)
+  -->
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.002" gravity="0 0 -9.81"/>
+
+  <worldbody>
+    <light pos="0 0 3.0" dir="0 0 -1" diffuse="0.9 0.9 0.9"/>
+    <geom name="floor" type="plane" size="5 5 0.1" rgba="0.85 0.85 0.85 1"/>
+
+    <!-- 两层原料架与工作台将在 Day 2–3 按 configs/scene_config.yaml 精确建模 -->
+    <body name="rack_placeholder" pos="1.20 0.0 0.40">
+      <geom name="rack_table" type="box" size="0.30 0.50 0.40" rgba="0.45 0.45 0.48 1"/>
+    </body>
+
+    <!-- 蓝色周转箱占位：0.34 x 0.24 x 0.18 m, mass=1.0 kg -->
+    <body name="blue_box" pos="1.20 0.0 0.89">
+      <freejoint name="blue_box_freejoint"/>
+      <geom name="blue_box_geom"
+            type="box"
+            size="0.17 0.12 0.09"
+            mass="1.0"
+            friction="1.2 0.02 0.01"
+            rgba="0.10 0.35 0.85 1"/>
+    </body>
+
+    <body name="workbench_placeholder" pos="0.0 -1.50 0.39">
+      <geom name="workbench_top" type="box" size="0.40 0.40 0.39" rgba="0.55 0.50 0.45 1"/>
+      <geom name="target_zone_marker"
+            type="box"
+            pos="0 0 0.391"
+            size="0.23 0.18 0.001"
+            contype="0"
+            conaffinity="0"
+            rgba="0.95 0.75 0.10 1"/>
+    </body>
+
+    <!-- 料架斜上方辅助相机占位 -->
+    <camera name="aux_rack_cam" pos="0.35 -0.45 1.45" xyaxes="0.78 0.62 0 -0.35 0.44 0.82" fovy="58"/>
+  </worldbody>
+</mujoco>
