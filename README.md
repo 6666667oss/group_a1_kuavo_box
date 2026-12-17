@@ -50,7 +50,7 @@ group_a1_kuavo_box/
 │   ├── presentation_outline.md  # 16 页结课答辩 PPT 大纲与 Demo Day 10 分钟脚本
 │   ├── repro_checklist.md       # Day 19 异机复现核查表与个人分工签字模板
 │   └── figures/                 # 精选实测诊断曲线与视觉叠加图
-├── tests/                       # 32 项契约、模块单元、12-DOF 步态、全真物理 AMP-RL 与端到端测试
+├── tests/                       # 33 项契约、模块单元、12-DOF 步态、全身桌体碰撞与全链路端到端测试
 ├── requirements.txt             # Python 依赖（Python 3.10 + MuJoCo 3.2.7 + ONNX Runtime 1.23.2）
 └── README.md
 ```
@@ -93,7 +93,7 @@ conda create -p D:\conda-envs\kuavo_a1 python=3.10 -y
 # 2. 安装精确锁定的依赖版本
 pip install -r requirements.txt
 
-# 3. 运行全量契约、M1–M5 单元、双足步态、全真物理 freebase 与全链路闭环测试（预期 32 passed）
+# 3. 运行全量契约、M1–M5 单元、双足步态、全身桌体物理碰撞与全链路闭环测试（预期 33 passed）
 pytest -v
 
 # 4. [默认] 全真物理自由浮动双足（freebase + AMP-RL + 纯视觉 + 纯物理）固定基准位完整演示与录屏

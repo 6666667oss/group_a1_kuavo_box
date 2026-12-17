@@ -2,9 +2,11 @@
   <!--
     A1 组全真物理双足产线主场景（Kuavo biped_s45 自由浮动底座 + 足底真实地面碰撞）
     碰撞比特掩码约定：
-    - 地面 floor: contype=1, conaffinity=7 (与脚底 bit2、蓝箱/料架 bit4 均碰撞)
-    - 双脚底碰撞体: contype=2, conaffinity=1 (仅与地面碰撞产生支撑力与摩擦力)
-    - 料架/蓝箱/工作台/双掌: contype=4, conaffinity=5 (相互碰撞并与地面碰撞)
+    - 地面 floor: contype=1, conaffinity=15 (与双脚 bit2、蓝箱/双桌 bit4、机身刚体 bit8 均碰撞)
+    - 双脚底碰撞体: contype=2, conaffinity=1 (与地面及料架/工作台 conaffinity=15 碰撞，左右脚互不碰撞)
+    - 蓝箱与双手掌: contype=4, conaffinity=5 (蓝箱与地面、双桌及双掌碰撞；双掌仅与蓝箱及双桌 bit4 碰撞)
+    - 起始料架与目标工作台: contype=4, conaffinity=15 (与地面 bit1、双脚 bit2、双掌/蓝箱 bit4、机身/腿/臂/头 bit8 全部刚体碰撞)
+    - 机身刚体碰撞体(躯干/大小腿/上下臂/头): contype=8, conaffinity=1 (绝不自碰撞，与地面及料架/工作台全碰撞)
   -->
   <compiler angle="radian" autolimits="true" meshdir="../robots/kuavo/meshes/"/>
   <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" solver="Newton" iterations="60"/>
@@ -20,18 +22,18 @@
   <worldbody>
     <light pos="0.5 -0.5 3.5" dir="0 0 -1" diffuse="0.95 0.95 0.95" specular="0.2 0.2 0.2"/>
     <light pos="-1.0 0.5 2.4" dir="0.6 -0.2 -0.8" diffuse="0.55 0.55 0.55" castshadow="false"/>
-    <geom name="floor" type="plane" size="6 6 0.1" material="floor_mat" contype="1" conaffinity="7"
+    <geom name="floor" type="plane" size="6 6 0.1" material="floor_mat" contype="1" conaffinity="15"
           friction="1.0 0.01 0.005" solref="0.008 1.0" solimp="0.95 0.99 0.001"/>
 
     <!-- 两层原料架：中心 (1.20, 0.0, 0.0)，取箱层顶面 z=0.82 m -->
     <body name="rack" pos="1.20 0.0 0.0">
-      <geom name="rack_post_fl" type="box" pos="-0.18 0.48 0.41" size="0.02 0.02 0.41" contype="4" conaffinity="5" rgba="0.32 0.34 0.38 1"/>
-      <geom name="rack_post_fr" type="box" pos="-0.18 -0.48 0.41" size="0.02 0.02 0.41" contype="4" conaffinity="5" rgba="0.32 0.34 0.38 1"/>
-      <geom name="rack_post_bl" type="box" pos="0.18 0.48 0.41" size="0.02 0.02 0.41" contype="4" conaffinity="5" rgba="0.32 0.34 0.38 1"/>
-      <geom name="rack_post_br" type="box" pos="0.18 -0.48 0.41" size="0.02 0.02 0.41" contype="4" conaffinity="5" rgba="0.32 0.34 0.38 1"/>
-      <geom name="rack_lower_shelf" type="box" pos="0.0 0.0 0.33" size="0.20 0.50 0.02" contype="4" conaffinity="5" rgba="0.48 0.50 0.54 1"/>
+      <geom name="rack_post_fl" type="box" pos="-0.18 0.48 0.41" size="0.02 0.02 0.41" contype="4" conaffinity="15" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_post_fr" type="box" pos="-0.18 -0.48 0.41" size="0.02 0.02 0.41" contype="4" conaffinity="15" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_post_bl" type="box" pos="0.18 0.48 0.41" size="0.02 0.02 0.41" contype="4" conaffinity="15" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_post_br" type="box" pos="0.18 -0.48 0.41" size="0.02 0.02 0.41" contype="4" conaffinity="15" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_lower_shelf" type="box" pos="0.0 0.0 0.33" size="0.20 0.50 0.02" contype="4" conaffinity="15" rgba="0.48 0.50 0.54 1"/>
       <geom name="rack_pick_shelf" type="box" pos="0.0 0.0 0.80" size="0.20 0.50 0.02"
-            contype="4" conaffinity="5" friction="1.0 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.56 0.58 0.62 1"/>
+            contype="4" conaffinity="15" friction="1.0 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.56 0.58 0.62 1"/>
     </body>
 
     <!-- 蓝色周转箱：1.0 kg，6-DOF freejoint -->
@@ -53,11 +55,11 @@
     <!-- 目标工作台：中心 (0.0, -1.50, 0.0)，顶面 z=0.80 m -->
     <body name="workbench" pos="0.0 -1.50 0.0">
       <geom name="workbench_top_geom" type="box" pos="0.0 0.0 0.78" size="0.45 0.30 0.02"
-            contype="4" conaffinity="5" friction="1.2 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.58 0.52 0.45 1"/>
-      <geom name="wb_leg_fl" type="box" pos="-0.40 0.25 0.38" size="0.025 0.025 0.38" contype="4" conaffinity="5" rgba="0.35 0.35 0.38 1"/>
-      <geom name="wb_leg_fr" type="box" pos="0.40 0.25 0.38" size="0.025 0.025 0.38" contype="4" conaffinity="5" rgba="0.35 0.35 0.38 1"/>
-      <geom name="wb_leg_bl" type="box" pos="-0.40 -0.25 0.38" size="0.025 0.025 0.38" contype="4" conaffinity="5" rgba="0.35 0.35 0.38 1"/>
-      <geom name="wb_leg_br" type="box" pos="0.40 -0.25 0.38" size="0.025 0.025 0.38" contype="4" conaffinity="5" rgba="0.35 0.35 0.38 1"/>
+            contype="4" conaffinity="15" friction="1.2 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.58 0.52 0.45 1"/>
+      <geom name="wb_leg_fl" type="box" pos="-0.40 0.25 0.38" size="0.025 0.025 0.38" contype="4" conaffinity="15" rgba="0.35 0.35 0.38 1"/>
+      <geom name="wb_leg_fr" type="box" pos="0.40 0.25 0.38" size="0.025 0.025 0.38" contype="4" conaffinity="15" rgba="0.35 0.35 0.38 1"/>
+      <geom name="wb_leg_bl" type="box" pos="-0.40 -0.25 0.38" size="0.025 0.025 0.38" contype="4" conaffinity="15" rgba="0.35 0.35 0.38 1"/>
+      <geom name="wb_leg_br" type="box" pos="0.40 -0.25 0.38" size="0.025 0.025 0.38" contype="4" conaffinity="15" rgba="0.35 0.35 0.38 1"/>
       <geom name="target_zone_marker"
             type="box"
             pos="0.0 0.0 0.801"

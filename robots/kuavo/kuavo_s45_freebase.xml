@@ -14,7 +14,7 @@
       <geom type="mesh" contype="0" conaffinity="0" group="1" density="0"/>
     </default>
     <default class="kuavo_foot_col">
-      <!-- 仅与地面 (bit 1) 碰撞产生真实支撑与步态摩阻；避免左右鞋底擦碰及轻蹭料架绊倒 -->
+      <!-- 脚底 bit 2：与地面(1)及料架/工作台(conaffinity=15)真实碰撞，同时双脚之间(2 & 1 = 0)互不干扰 -->
       <geom contype="2" conaffinity="1" group="3" rgba="0.3 0.9 0.3 0.15"
             friction="1.0 0.02 0.01" solref="0.008 1.0" solimp="0.95 0.99 0.001"/>
     </default>
@@ -22,6 +22,11 @@
       <!-- 仅与物体/料架/工作台 (bit 4) 碰撞 -->
       <geom type="box" contype="4" conaffinity="4" condim="6" group="3"
             friction="2.6 0.38 0.05" solref="0.007 1.0" solimp="0.98 0.995 0.0005"/>
+    </default>
+    <default class="kuavo_body_col">
+      <!-- 躯干/大小腿/上下臂/头部刚体碰撞体：contype=8 conaffinity=1，绝不自碰撞，与地面(1)及料架/工作台(conaffinity=15)真实碰撞 -->
+      <geom contype="8" conaffinity="1" group="3" rgba="0.9 0.2 0.2 0.12"
+            friction="0.8 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001"/>
     </default>
   </default>
 
@@ -65,6 +70,7 @@
       <site name="imu" pos="0 0 0"/>
       <inertial pos="-0.00761 0.00182 0.21995" quat="0.998529 4.54328e-05 0.0542216 0.000512508" mass="27.7472" diaginertia="0.938886 0.825905 0.269012"/>
       <geom class="kuavo_visual" rgba="0.94 0.95 0.97 1" mesh="torso"/>
+      <geom name="torso_col" class="kuavo_body_col" type="box" pos="-0.012 0 0.216" size="0.135 0.180 0.340"/>
 
       <!-- 官方 6-DOF 左腿 + 完整官方足底碰撞几何 -->
       <body name="leg_l1_link" pos="-0.0024999 0.087 -0.066">
@@ -79,10 +85,12 @@
             <inertial pos="0.00150537 0.0119961 -0.0841162" quat="0.783717 0.018124 -0.0364866 0.619781" mass="4.50393" diaginertia="0.0396246 0.0389355 0.00980214"/>
             <joint name="leg_l3_joint" pos="0 0 0" axis="0 1 0" range="-2.00713 1.5708"/>
             <geom class="kuavo_visual" rgba="0.28 0.30 0.34 1" mesh="l_leg_pitch"/>
+            <geom name="l_thigh_col" class="kuavo_body_col" type="capsule" fromto="0 0.01 -0.02 0 0.01 -0.25" size="0.062"/>
             <body name="leg_l4_link" pos="-6.87185e-05 0 -0.284">
               <inertial pos="0.00696242 5.314e-05 -0.115499" quat="0.99996 -0.00125674 -0.00257659 -0.00848361" mass="1.62777" diaginertia="0.0124395 0.0122957 0.000978994"/>
               <joint name="leg_l4_joint" pos="0 0 0" axis="0 1 0" range="0 2.53073"/>
               <geom class="kuavo_visual" rgba="0.88 0.90 0.93 1" mesh="l_knee"/>
+              <geom name="l_shin_col" class="kuavo_body_col" type="capsule" fromto="0.004 0 -0.03 0.004 0 -0.32" size="0.036"/>
               <body name="leg_l5_link" pos="-0.000431636 0 -0.346">
                 <inertial pos="0 0 0" quat="0.5 0.5 -0.5 0.5" mass="0.0719352" diaginertia="1.218e-05 6.92e-06 6.92e-06"/>
                 <joint name="leg_l5_joint" pos="0 0 0" axis="0 1 0" range="-0.872665 0.349066"/>
@@ -127,10 +135,12 @@
             <inertial pos="0.00208315 -0.0119964 -0.0841138" quat="0.619803 -0.0366218 0.0180205 0.783696" mass="4.50386" diaginertia="0.0396237 0.0389344 0.00980197"/>
             <joint name="leg_r3_joint" pos="0 0 0" axis="0 1 0" range="-2.00713 1.5708"/>
             <geom class="kuavo_visual" rgba="0.28 0.30 0.34 1" mesh="r_leg_pitch"/>
+            <geom name="r_thigh_col" class="kuavo_body_col" type="capsule" fromto="0 -0.01 -0.02 0 -0.01 -0.25" size="0.062"/>
             <body name="leg_r4_link" pos="0.000147139 0 -0.284">
               <inertial pos="0.00743231 -5.343e-05 -0.115587" quat="0.999959 0.0012612 -0.00276098 0.00849144" mass="1.62656" diaginertia="0.012413 0.0122692 0.00097885"/>
               <joint name="leg_r4_joint" pos="0 0 0" axis="0 1 0" range="0 2.53073"/>
               <geom class="kuavo_visual" rgba="0.88 0.90 0.93 1" mesh="r_knee"/>
+              <geom name="r_shin_col" class="kuavo_body_col" type="capsule" fromto="0.005 0 -0.03 0.005 0 -0.32" size="0.036"/>
               <body name="leg_r5_link" pos="0.000119806 0 -0.346">
                 <inertial pos="0 0 0" quat="0.5 0.5 -0.5 0.5" mass="0.0719352" diaginertia="1.218e-05 6.92e-06 6.92e-06"/>
                 <joint name="leg_r5_joint" pos="0 0 0" axis="0 1 0" range="-0.872665 0.349066"/>
@@ -175,10 +185,12 @@
             <inertial pos="0.00936999 0.00334408 -0.229658" quat="0.937426 0.0561381 -0.061759 -0.338033" mass="1.7545" diaginertia="0.00708615 0.00705081 0.00168974"/>
             <joint name="zarm_l3_joint" pos="0 0 0" axis="0 0 1" range="-1.5708 1.5708"/>
             <geom class="kuavo_visual" rgba="0.88 0.90 0.93 1" mesh="l_arm_yaw"/>
+            <geom name="l_upperarm_col" class="kuavo_body_col" type="capsule" fromto="0.005 0 -0.06 0.005 0 -0.25" size="0.046"/>
             <body name="zarm_l4_link" pos="0.02 0 -0.2837">
               <inertial pos="-0.0182563 0.00149605 -0.0687769" quat="0.99685 -0.0272991 0.07434 -0.00421608" mass="0.6078" diaginertia="0.0014636 0.00125932 0.00063048"/>
               <joint name="zarm_l4_joint" pos="0 0 0" axis="0 1 0" range="-2.61799 0"/>
               <geom class="kuavo_visual" rgba="0.28 0.30 0.34 1" mesh="l_forearm"/>
+              <geom name="l_forearm_col" class="kuavo_body_col" type="capsule" fromto="-0.012 0 -0.01 -0.012 0 -0.19" size="0.042"/>
               <body name="zarm_l5_link" pos="-0.02 0 -0.127037">
                 <inertial pos="-0.00874165 -1.372e-05 -0.0503332" quat="0.690034 0.154059 0.154039 0.690211" mass="0.6369" diaginertia="0.00094941 0.000663622 0.000516408"/>
                 <joint name="zarm_l5_joint" pos="0 0 0" axis="0 0 1" range="-1.5708 1.5708"/>
@@ -214,10 +226,12 @@
             <inertial pos="0.00936999 -0.00334408 -0.229658" quat="0.937426 -0.0561381 -0.061759 0.338033" mass="1.7545" diaginertia="0.00708615 0.00705081 0.00168974"/>
             <joint name="zarm_r3_joint" pos="0 0 0" axis="0 0 1" range="-1.5708 1.5708"/>
             <geom class="kuavo_visual" rgba="0.88 0.90 0.93 1" mesh="r_arm_yaw"/>
+            <geom name="r_upperarm_col" class="kuavo_body_col" type="capsule" fromto="0.005 0 -0.06 0.005 0 -0.25" size="0.046"/>
             <body name="zarm_r4_link" pos="0.02 0 -0.2837">
               <inertial pos="-0.0182563 -0.00149605 -0.0687769" quat="0.99685 0.0272991 0.07434 0.00421608" mass="0.6078" diaginertia="0.0014636 0.00125932 0.00063048"/>
               <joint name="zarm_r4_joint" pos="0 0 0" axis="0 1 0" range="-2.61799 0"/>
               <geom class="kuavo_visual" rgba="0.28 0.30 0.34 1" mesh="r_forearm"/>
+              <geom name="r_forearm_col" class="kuavo_body_col" type="capsule" fromto="-0.012 0 -0.01 -0.012 0 -0.19" size="0.042"/>
               <body name="zarm_r5_link" pos="-0.02 0 -0.127037">
                 <inertial pos="-0.00874165 1.372e-05 -0.0503332" quat="0.690211 0.154039 0.154059 0.690034" mass="0.6369" diaginertia="0.00094941 0.000663622 0.000516408"/>
                 <joint name="zarm_r5_joint" pos="0 0 0" axis="0 0 1" range="-1.5708 1.5708"/>
@@ -249,6 +263,7 @@
           <inertial pos="0.0559806 0.00164259 0.0742994" quat="0.917221 0.110613 -0.290405 -0.249268" mass="0.882026" diaginertia="0.00751713 0.00731157 0.00385539"/>
           <joint name="zhead_2_joint" pos="0 0 0" axis="0 1 0" range="-0.523599 0.523599"/>
           <geom class="kuavo_visual" rgba="0.22 0.24 0.28 1" mesh="head_pitch"/>
+          <geom name="head_col" class="kuavo_body_col" type="box" pos="0.028 0 0.079" size="0.092 0.095 0.115"/>
           <geom pos="0.117357 0.0176534 0.152372" quat="0.970296 0 0.241922 0" class="kuavo_visual" rgba="0.18 0.20 0.22 1" mesh="camera"/>
           <camera name="head_cam" pos="0.125 0.0 0.15" xyaxes="0 -1 0 0.529919 0 0.848048" fovy="58"/>
         </body>

@@ -111,3 +111,72 @@ def test_freebase_full_e2e_pure_vision_pure_physics(tmp_path: Path) -> None:
     assert checks["max_lift_height_m"] >= 0.10
     assert checks["min_base_height_m"] > 0.70
     assert checks["mean_foot_ground_force_n"] > 400.0
+
+
+def test_freebase_full_body_table_collision_blocks_penetration() -> None:
+    """验证 Kuavo 全身 10 处刚体碰撞体与双桌(conaffinity=15)配置正确，直走撞击起始料架时会被真实物理阻挡且不穿模。"""
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    xml_path = ROOT / scene_cfg["robot_model"]["xml_path"]
+
+    env = FactoryEnv(xml_path=xml_path, scene_config=scene_cfg, control_config=ctrl_cfg)
+    env.load()
+    try:
+        assert env.model is not None and env.data is not None
+        body_cols = (
+            "torso_col",
+            "l_thigh_col",
+            "r_thigh_col",
+            "l_shin_col",
+            "r_shin_col",
+            "l_upperarm_col",
+            "r_upperarm_col",
+            "l_forearm_col",
+            "r_forearm_col",
+            "head_col",
+        )
+        for gname in body_cols:
+            gid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+            assert gid >= 0, f"缺少全身刚体碰撞体: {gname}"
+            assert int(env.model.geom_contype[gid]) == 8, f"{gname} contype 应为 8"
+
+        table_geoms = (
+            "rack_pick_shelf",
+            "rack_lower_shelf",
+            "rack_post_fl",
+            "workbench_top_geom",
+            "wb_leg_fl",
+        )
+        rack_ids = set()
+        for tname in table_geoms:
+            gid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, tname)
+            assert gid >= 0, f"缺少桌体碰撞几何: {tname}"
+            assert (int(env.model.geom_conaffinity[gid]) & 15) == 15, f"{tname} 未覆盖全部碰撞掩码 bit1..bit8"
+        for tname in ("rack_pick_shelf", "rack_lower_shelf", "rack_post_fl", "rack_post_fr", "rack_post_bl", "rack_post_br"):
+            rack_ids.add(int(mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, tname)))
+
+        robot_body_ids = set()
+        for gname in body_cols + ("left_palm_geom", "right_palm_geom"):
+            robot_body_ids.add(int(mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, gname)))
+        for gid in range(env.model.ngeom):
+            if int(env.model.geom_contype[gid]) == 2:
+                robot_body_ids.add(gid)
+
+        env.reset(seed=0, run_set="demo", fixed_baseline=True)
+        steps = int(round(3.5 / float(ctrl_cfg["simulation"]["control_dt_s"])))
+        hit_rack = False
+        max_base_x = -99.0
+        for _ in range(steps):
+            env.step_freebase_control(cmd_vx=0.40, cmd_vy=0.0, cmd_wz=0.0, cmd_stance=0.0)
+            st = env.get_robot_state()
+            max_base_x = max(max_base_x, float(st["base_pose"].x))
+            for i in range(int(env.data.ncon)):
+                c = env.data.contact[i]
+                g1, g2 = int(c.geom1), int(c.geom2)
+                if (g1 in rack_ids and g2 in robot_body_ids) or (g2 in rack_ids and g1 in robot_body_ids):
+                    hit_rack = True
+
+        assert hit_rack is True, "直走迎向起始料架未能产生机器人与料架的真实刚体碰撞接触"
+        assert max_base_x < 0.96, f"躯干疑似穿模穿过料架前缘(x=1.00 m): max_base_x={max_base_x:.3f} m"
+    finally:
+        env.close()
