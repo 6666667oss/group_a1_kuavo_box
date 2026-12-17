@@ -1,5 +1,7 @@
 """M1 + M4 运动与双臂/双足控制模块。"""
 
+from control.amp_rl_controller import KuavoAmpRLController
+from control.freebase_navigator import FreebaseNavigator
 from control.gait_controller import BipedalGaitController, solve_leg_ik_6dof
 from control.trajectory import (
     DualArmTrajectory,
@@ -13,6 +15,8 @@ from control.trajectory import (
 )
 
 __all__ = [
+    "KuavoAmpRLController",
+    "FreebaseNavigator",
     "BipedalGaitController",
     "solve_leg_ik_6dof",
     "DualArmTrajectory",

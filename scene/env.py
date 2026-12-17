@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import mujoco
 import numpy as np
 
+from control.amp_rl_controller import AMP_DEFAULT_JOINT_POS, KuavoAmpRLController
 from control.gait_controller import BipedalGaitController
 from interfaces import StandPose
 
@@ -87,6 +88,19 @@ class FactoryEnv:
         self.n_substeps: int = int(sim_cfg.get("n_substeps", 5))
 
         rm_cfg = self.scene_config.get("robot_model", {})
+        self.physics_mode: str = str(rm_cfg.get("physics_mode", "planar_3dof"))
+        self.base_freejoint_name: str = str(rm_cfg.get("base_freejoint", "base_freejoint"))
+        self.policy_path_str: str = str(rm_cfg.get("policy_path", "robots/kuavo/policy_v45_amp.onnx"))
+        self.is_freebase: bool = False
+        self.amp_ctrl: Optional[KuavoAmpRLController] = None
+        self._base_free_qpos_adr: int = -1
+        self._base_free_dof_adr: int = -1
+        self._floor_geom_id: int = -1
+        self._left_arm_dof_adrs: list[int] = []
+        self._right_arm_dof_adrs: list[int] = []
+        self._head_dof_adrs: list[int] = []
+        self._left_leg_dof_adrs: list[int] = []
+        self._right_leg_dof_adrs: list[int] = []
         self.base_joint_names = tuple(rm_cfg.get("base_joints", DEFAULT_BASE_JOINTS))
         self.base_actuator_names = tuple(rm_cfg.get("base_actuators", DEFAULT_BASE_ACTUATORS))
         self.left_arm_joint_names = tuple(rm_cfg.get("left_arm_joints", DEFAULT_LEFT_ARM_JOINTS))
@@ -160,12 +174,27 @@ class FactoryEnv:
             raise ValueError(f"MJCF 中未找到关节: {name}")
         return int(self.model.jnt_qposadr[jid])
 
+    def _resolve_joint_dof_adr(self, name: str) -> int:
+        assert self.model is not None
+        jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, name)
+        if jid < 0:
+            raise ValueError(f"MJCF 中未找到关节: {name}")
+        return int(self.model.jnt_dofadr[jid])
+
     def _resolve_actuator_id(self, name: str) -> int:
         assert self.model is not None
         aid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
         if aid < 0:
             raise ValueError(f"MJCF 中未找到执行器: {name}")
         return int(aid)
+
+    def _resolve_joint_actuator_id(self, joint_name: str) -> int:
+        assert self.model is not None
+        for cand in (f"act_{joint_name}", f"{joint_name}_motor"):
+            aid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, cand)
+            if aid >= 0:
+                return int(aid)
+        raise ValueError(f"MJCF 中未找到关节 {joint_name} 对应的执行器")
 
     def load(self) -> None:
         """加载 MJCF 模型、缓存 ID 映射并初始化仿真数据。"""
@@ -176,21 +205,42 @@ class FactoryEnv:
         self.model = mujoco.MjModel.from_xml_path(str(self.xml_path))
         self.data = mujoco.MjData(self.model)
 
-        self._base_qpos_adrs = [self._resolve_joint_adr(n) for n in self.base_joint_names]
-        self._base_act_ids = [self._resolve_actuator_id(n) for n in self.base_actuator_names]
+        free_jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, self.base_freejoint_name)
+        self.is_freebase = free_jid >= 0
+        if self.is_freebase:
+            self._base_free_qpos_adr = int(self.model.jnt_qposadr[free_jid])
+            self._base_free_dof_adr = int(self.model.jnt_dofadr[free_jid])
+            self._base_qpos_adrs = []
+            self._base_act_ids = []
+            p_cand = Path(self.policy_path_str)
+            if not p_cand.exists():
+                p_cand = self.xml_path.resolve().parent.parent / self.policy_path_str
+            arm_iso = bool(self.control_config.get("control", {}).get("arm_obs_isolation", False))
+            self.amp_ctrl = KuavoAmpRLController(p_cand, arm_obs_isolation=arm_iso, decimation=10)
+        else:
+            self._base_qpos_adrs = [self._resolve_joint_adr(n) for n in self.base_joint_names]
+            self._base_act_ids = [self._resolve_actuator_id(n) for n in self.base_actuator_names]
+            self.amp_ctrl = None
+
+        self._floor_geom_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
 
         self._left_qpos_adrs = [self._resolve_joint_adr(n) for n in self.left_arm_joint_names]
         self._right_qpos_adrs = [self._resolve_joint_adr(n) for n in self.right_arm_joint_names]
-        self._left_act_ids = [self._resolve_actuator_id(f"act_{n}") for n in self.left_arm_joint_names]
-        self._right_act_ids = [self._resolve_actuator_id(f"act_{n}") for n in self.right_arm_joint_names]
+        self._left_arm_dof_adrs = [self._resolve_joint_dof_adr(n) for n in self.left_arm_joint_names]
+        self._right_arm_dof_adrs = [self._resolve_joint_dof_adr(n) for n in self.right_arm_joint_names]
+        self._left_act_ids = [self._resolve_joint_actuator_id(n) for n in self.left_arm_joint_names]
+        self._right_act_ids = [self._resolve_joint_actuator_id(n) for n in self.right_arm_joint_names]
 
         self._head_qpos_adrs = [self._resolve_joint_adr(n) for n in self.head_joint_names]
-        self._head_act_ids = [self._resolve_actuator_id(n) for n in self.head_actuator_names]
+        self._head_dof_adrs = [self._resolve_joint_dof_adr(n) for n in self.head_joint_names]
+        self._head_act_ids = [self._resolve_joint_actuator_id(n) for n in self.head_joint_names]
 
         self._left_leg_qpos_adrs = [self._resolve_joint_adr(n) for n in self.left_leg_joint_names]
         self._right_leg_qpos_adrs = [self._resolve_joint_adr(n) for n in self.right_leg_joint_names]
-        self._left_leg_act_ids = [self._resolve_actuator_id(f"act_{n}") for n in self.left_leg_joint_names]
-        self._right_leg_act_ids = [self._resolve_actuator_id(f"act_{n}") for n in self.right_leg_joint_names]
+        self._left_leg_dof_adrs = [self._resolve_joint_dof_adr(n) for n in self.left_leg_joint_names]
+        self._right_leg_dof_adrs = [self._resolve_joint_dof_adr(n) for n in self.right_leg_joint_names]
+        self._left_leg_act_ids = [self._resolve_joint_actuator_id(n) for n in self.left_leg_joint_names]
+        self._right_leg_act_ids = [self._resolve_joint_actuator_id(n) for n in self.right_leg_joint_names]
         self._left_foot_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, self.left_foot_sole_site_name)
         self._right_foot_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, self.right_foot_sole_site_name)
 
@@ -247,29 +297,53 @@ class FactoryEnv:
         ws_cfg = self.scene_config.get("robot_workspace", {})
         home = [float(v) for v in ws_cfg.get("home_pose", [0.0, 0.0, 0.0])]
 
-        for adr, aid, val in zip(self._base_qpos_adrs, self._base_act_ids, home):
-            data.qpos[adr] = val
-            data.ctrl[aid] = val
+        if self.is_freebase:
+            data.qpos[self._base_free_qpos_adr : self._base_free_qpos_adr + 7] = [
+                home[0],
+                home[1],
+                0.870,
+                math.cos(0.5 * home[2]),
+                0.0,
+                0.0,
+                math.sin(0.5 * home[2]),
+            ]
+            for adr, val in zip(self._left_leg_qpos_adrs, AMP_DEFAULT_JOINT_POS[0:6]):
+                data.qpos[adr] = float(val)
+            for adr, val in zip(self._right_leg_qpos_adrs, AMP_DEFAULT_JOINT_POS[6:12]):
+                data.qpos[adr] = float(val)
+            for adr, val in zip(self._left_qpos_adrs, self.arm_init_q_left):
+                data.qpos[adr] = float(val)
+            for adr, val in zip(self._right_qpos_adrs, self.arm_init_q_right):
+                data.qpos[adr] = float(val)
+            for adr in self._head_qpos_adrs:
+                data.qpos[adr] = 0.0
+            data.ctrl[:] = 0.0
+            if self.amp_ctrl is not None:
+                self.amp_ctrl.reset()
+        else:
+            for adr, aid, val in zip(self._base_qpos_adrs, self._base_act_ids, home):
+                data.qpos[adr] = val
+                data.ctrl[aid] = val
 
-        for adr, aid, val in zip(self._left_qpos_adrs, self._left_act_ids, self.arm_init_q_left):
-            data.qpos[adr] = float(val)
-            data.ctrl[aid] = float(val)
+            for adr, aid, val in zip(self._left_qpos_adrs, self._left_act_ids, self.arm_init_q_left):
+                data.qpos[adr] = float(val)
+                data.ctrl[aid] = float(val)
 
-        for adr, aid, val in zip(self._right_qpos_adrs, self._right_act_ids, self.arm_init_q_right):
-            data.qpos[adr] = float(val)
-            data.ctrl[aid] = float(val)
+            for adr, aid, val in zip(self._right_qpos_adrs, self._right_act_ids, self.arm_init_q_right):
+                data.qpos[adr] = float(val)
+                data.ctrl[aid] = float(val)
 
-        for adr, aid in zip(self._head_qpos_adrs, self._head_act_ids):
-            data.qpos[adr] = 0.0
-            data.ctrl[aid] = 0.0
+            for adr, aid in zip(self._head_qpos_adrs, self._head_act_ids):
+                data.qpos[adr] = 0.0
+                data.ctrl[aid] = 0.0
 
-        for adr, aid, val in zip(self._left_leg_qpos_adrs, self._left_leg_act_ids, self._leg_init_q_left):
-            data.qpos[adr] = float(val)
-            data.ctrl[aid] = float(val)
+            for adr, aid, val in zip(self._left_leg_qpos_adrs, self._left_leg_act_ids, self._leg_init_q_left):
+                data.qpos[adr] = float(val)
+                data.ctrl[aid] = float(val)
 
-        for adr, aid, val in zip(self._right_leg_qpos_adrs, self._right_leg_act_ids, self._leg_init_q_right):
-            data.qpos[adr] = float(val)
-            data.ctrl[aid] = float(val)
+            for adr, aid, val in zip(self._right_leg_qpos_adrs, self._right_leg_act_ids, self._leg_init_q_right):
+                data.qpos[adr] = float(val)
+                data.ctrl[aid] = float(val)
 
         # 默认关闭门控 weld 辅助约束
         eq_name = str(self.control_config.get("control", {}).get("weld_eq_name", "box_grasp_weld"))
@@ -370,13 +444,20 @@ class FactoryEnv:
         # 前向步进直至箱体和机器人静置稳定
         settled = False
         for step_i in range(250):
-            mujoco.mj_step(model, data)
-            if step_i >= 40:
+            if self.is_freebase and self.amp_ctrl is not None:
+                self._apply_freebase_500hz_step(0.0, 0.0, 0.0, 1.0, (0.0, 0.0), None)
+            else:
+                mujoco.mj_step(model, data)
+            if step_i >= 40 and not self.is_freebase:
                 lin_v = float(np.linalg.norm(data.qvel[self._box_dof_adr : self._box_dof_adr + 3]))
                 ang_v = float(np.linalg.norm(data.qvel[self._box_dof_adr + 3 : self._box_dof_adr + 6]))
                 if lin_v < 0.005 and ang_v < 0.02:
                     settled = True
                     break
+        if self.is_freebase:
+            lin_v = float(np.linalg.norm(data.qvel[self._box_dof_adr : self._box_dof_adr + 3]))
+            ang_v = float(np.linalg.norm(data.qvel[self._box_dof_adr + 3 : self._box_dof_adr + 6]))
+            settled = (lin_v < 0.01 and ang_v < 0.04)
 
         self._time_offset_s = float(data.time)
         self.sim_time_s = 0.0
@@ -430,6 +511,88 @@ class FactoryEnv:
             data.ctrl[aid] = float(val)
         for aid, val in zip(self._right_leg_act_ids, q_right_leg):
             data.ctrl[aid] = float(val)
+
+    def _apply_freebase_500hz_step(
+        self,
+        cmd_vx: float,
+        cmd_vy: float,
+        cmd_wz: float,
+        cmd_stance: float,
+        head_target: Sequence[float],
+        external_arm_q_14: Optional[np.ndarray],
+    ) -> None:
+        model, data = self._require_loaded()
+        assert self.amp_ctrl is not None
+        R_wb = data.xmat[self._base_body_id].reshape(3, 3)
+        ang_vel = data.qvel[self._base_free_dof_adr + 3 : self._base_free_dof_adr + 6]
+        q26_idx = self._left_leg_qpos_adrs + self._right_leg_qpos_adrs + self._left_qpos_adrs + self._right_qpos_adrs
+        d26_idx = self._left_leg_dof_adrs + self._right_leg_dof_adrs + self._left_arm_dof_adrs + self._right_arm_dof_adrs
+        q_26 = np.array([data.qpos[a] for a in q26_idx], dtype=np.float64)
+        qd_26 = np.array([data.qvel[a] for a in d26_idx], dtype=np.float64)
+        qh = np.array([data.qpos[a] for a in self._head_qpos_adrs], dtype=np.float64)
+        dqh = np.array([data.qvel[a] for a in self._head_dof_adrs], dtype=np.float64)
+        arm_gcomp_14: Optional[np.ndarray] = None
+        if external_arm_q_14 is not None:
+            arm_dof_idx = self._left_arm_dof_adrs + self._right_arm_dof_adrs
+            arm_gcomp_14 = np.array([data.qfrc_bias[a] for a in arm_dof_idx], dtype=np.float64)
+        tau = self.amp_ctrl.step_500hz_torques(
+            body_ang_vel=ang_vel,
+            R_world_base=R_wb,
+            cmd_vx=cmd_vx,
+            cmd_vy=cmd_vy,
+            cmd_wz=cmd_wz,
+            cmd_stance=cmd_stance,
+            q_26=q_26,
+            qd_26=qd_26,
+            q_head_2=qh,
+            qd_head_2=dqh,
+            head_target_2=np.asarray(head_target, dtype=np.float64),
+            external_arm_q_14=external_arm_q_14,
+            arm_gravity_comp_14=arm_gcomp_14,
+        )
+        act_ids = (
+            self._left_leg_act_ids
+            + self._right_leg_act_ids
+            + self._left_act_ids
+            + self._right_act_ids
+            + self._head_act_ids
+        )
+        for aid, val in zip(act_ids, tau):
+            data.ctrl[aid] = float(val)
+        mujoco.mj_step(model, data)
+
+    def step_freebase_control(
+        self,
+        cmd_vx: float,
+        cmd_vy: float,
+        cmd_wz: float,
+        cmd_stance: float,
+        head_target: Sequence[float] = (0.0, 0.0),
+        external_arm_q_14: Optional[np.ndarray] = None,
+        n_substeps: Optional[int] = None,
+    ) -> float:
+        """在 freebase_amp_rl 模式下以 500 Hz 物理步推进并同步运行 50 Hz ONNX 步态推理。"""
+        if not self.is_freebase or self.amp_ctrl is None:
+            raise RuntimeError("当前加载的场景不是 freebase 自由浮动物理模式")
+        steps = self.n_substeps if n_substeps is None else int(n_substeps)
+        for _ in range(steps):
+            self._apply_freebase_500hz_step(cmd_vx, cmd_vy, cmd_wz, cmd_stance, head_target, external_arm_q_14)
+        _, data = self._require_loaded()
+        self.sim_time_s = float(data.time) - self._time_offset_s
+        return self.sim_time_s
+
+    def _compute_foot_ground_force_n(self) -> float:
+        model, data = self._require_loaded()
+        if self._floor_geom_id < 0:
+            return 0.0
+        fbuf = np.zeros(6, dtype=np.float64)
+        total = 0.0
+        for i in range(int(data.ncon)):
+            c = data.contact[i]
+            if int(c.geom1) == self._floor_geom_id or int(c.geom2) == self._floor_geom_id:
+                mujoco.mj_contactForce(model, data, i, fbuf)
+                total += abs(float(fbuf[0]))
+        return total
 
     def step(self, ctrl: Optional[np.ndarray] = None, n_substeps: Optional[int] = None) -> float:
         """写入控制量（若提供）并推进一个上层控制周期，返回重置后相对仿真时间（s）。"""
@@ -517,10 +680,18 @@ class FactoryEnv:
     def get_robot_state(self) -> Dict[str, Any]:
         """仅返回机器人本体位姿、关节角、末端 site 与安全接触监测，严禁泄露箱体真值。"""
         _, data = self._require_loaded()
-        bx, by, byaw = [float(data.qpos[adr]) for adr in self._base_qpos_adrs]
+        R_wb = data.xmat[self._base_body_id].reshape(3, 3)
+        if self.is_freebase:
+            pos_b = data.xpos[self._base_body_id]
+            bx, by, bz = float(pos_b[0]), float(pos_b[1]), float(pos_b[2])
+            byaw = math.atan2(float(R_wb[1, 0]), float(R_wb[0, 0]))
+        else:
+            bx, by, byaw = [float(data.qpos[adr]) for adr in self._base_qpos_adrs]
+            bz = float(data.xpos[self._base_body_id][2])
 
+        tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(R_wb[2, 2])))))
         T_wb = np.eye(4, dtype=np.float64)
-        T_wb[:3, :3] = data.xmat[self._base_body_id].reshape(3, 3)
+        T_wb[:3, :3] = R_wb
         T_wb[:3, 3] = data.xpos[self._base_body_id]
 
         T_wl = np.eye(4, dtype=np.float64)
@@ -531,13 +702,25 @@ class FactoryEnv:
         T_wr[:3, :3] = data.site_xmat[self._right_ee_site_id].reshape(3, 3)
         T_wr[:3, 3] = data.site_xpos[self._right_ee_site_id]
 
+        q_left_arm = np.array([data.qpos[adr] for adr in self._left_qpos_adrs], dtype=np.float64)
+        q_right_arm = np.array([data.qpos[adr] for adr in self._right_qpos_adrs], dtype=np.float64)
+        if self.is_freebase:
+            vx_w = float(data.qvel[self._base_free_dof_adr])
+            vy_w = float(data.qvel[self._base_free_dof_adr + 1])
+            base_body_vx = float(math.cos(byaw) * vx_w + math.sin(byaw) * vy_w)
+        else:
+            base_body_vx = 0.0
+
         return {
             "base_pose": StandPose(x=bx, y=by, yaw=_wrap_angle_rad(byaw)),
             "T_world_base": T_wb,
             "T_world_ee_left": T_wl,
             "T_world_ee_right": T_wr,
-            "q_left": np.array([data.qpos[adr] for adr in self._left_qpos_adrs], dtype=np.float64),
-            "q_right": np.array([data.qpos[adr] for adr in self._right_qpos_adrs], dtype=np.float64),
+            "q_left": q_left_arm.copy(),
+            "q_right": q_right_arm.copy(),
+            "q_left_arm": q_left_arm,
+            "q_right_arm": q_right_arm,
+            "base_body_vx": base_body_vx,
             "q_left_leg": np.array([data.qpos[adr] for adr in self._left_leg_qpos_adrs], dtype=np.float64),
             "q_right_leg": np.array([data.qpos[adr] for adr in self._right_leg_qpos_adrs], dtype=np.float64),
             "l_foot_sole_pos": (
@@ -551,6 +734,9 @@ class FactoryEnv:
                 else np.zeros(3, dtype=np.float64)
             ),
             "head_q": np.array([data.qpos[adr] for adr in self._head_qpos_adrs], dtype=np.float64),
+            "base_height_m": bz,
+            "base_tilt_deg": tilt_deg,
+            "foot_ground_force_n": self._compute_foot_ground_force_n() if self.is_freebase else 0.0,
             "sim_time_s": self.sim_time_s,
             "collision_detected": self._check_arm_obstacle_collision(),
         }

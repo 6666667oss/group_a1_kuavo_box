@@ -25,15 +25,17 @@ group_a1_kuavo_box/
 ├── configs/
 │   ├── dev_seeds.yaml           # 开发与边界测试集（与正式种子严格隔离）
 │   ├── eval_seeds.yaml          # 10 次独立扰动试验的正式随机种子配置
-│   ├── scene_config.yaml        # 料架、蓝箱、工作台、目标区与相机参数
-│   └── control_config.yaml      # IK 阻尼、插值时长、抬升高度、接触与超时阈值
+│   ├── scene_config.yaml        # [planar基线] 料架、蓝箱、工作台、目标区与相机参数
+│   ├── scene_freebase_config.yaml   # [freebase全真物理] 自由浮动场景与 AMP-RL 策略路径
+│   ├── control_config.yaml      # [planar基线] IK 阻尼、插值时长、抬升高度与超时阈值
+│   └── control_freebase_config.yaml # [freebase全真物理] 500 Hz 力矩、三档导航与阶段超时
 ├── robots/
-│   ├── kuavo/                   # 乐聚 Kuavo 官方 MIT 开源 biped_s45 MJCF/STL 及 3-DOF 平面改写版
-│   └── MODEL_SOURCES.md         # 模型来源、许可证与本组修改记录
-├── scene/                       # [M1] 产线 MJCF 场景与 MuJoCo 环境封装
+│   ├── kuavo/                   # Kuavo biped_s45 STL/MJCF（freebase_amp_rl 与 planar_3dof）及 ONNX 策略
+│   └── MODEL_SOURCES.md         # 模型/权重来源、许可证与本组修改记录
+├── scene/                       # [M1] 产线 MJCF 场景（freebase & planar）与 MuJoCo 环境封装
 ├── perception/                  # [M2] 蓝色分割、深度反投影、位姿估计与放置核验
 ├── planning/                    # [M3] 站位规划、抓点生成与 18 状态 FSM
-├── control/                     # [M1+M4] 本体移动封装、12-DOF 下肢步态/6-DOF腿部IK、双臂DLS-IK与抓取控制
+├── control/                     # [M1+M4] AMP-RL 500 Hz 力矩步态、三档自由浮动导航、双臂DLS-IK与抓取控制
 │   ├── analyze_results.py       # [M5] 表 B.1 自动汇总、感知/控制曲线与报告导出
 │   ├── analyze_yhand.py         # [M5] 1 号 Yhand Mini 表 C.1 统计与对照出图
 │   ├── run_boundary_stress.py   # [M5] 9 项纯物理极限边界 + 1 项 gated_weld 压测
@@ -48,8 +50,8 @@ group_a1_kuavo_box/
 │   ├── presentation_outline.md  # 16 页结课答辩 PPT 大纲与 Demo Day 10 分钟脚本
 │   ├── repro_checklist.md       # Day 19 异机复现核查表与个人分工签字模板
 │   └── figures/                 # 精选实测诊断曲线与视觉叠加图
-├── tests/                       # 30 项模块契约、几何、双足步态IK、物理、压测与全链路端到端测试
-├── requirements.txt             # Python 依赖（Day 2 核对教师版本后精确锁定）
+├── tests/                       # 32 项契约、模块单元、12-DOF 步态、全真物理 AMP-RL 与端到端测试
+├── requirements.txt             # Python 依赖（Python 3.10 + MuJoCo 3.2.7 + ONNX Runtime 1.23.2）
 └── README.md
 ```
 
@@ -91,14 +93,17 @@ conda create -p D:\conda-envs\kuavo_a1 python=3.10 -y
 # 2. 安装精确锁定的依赖版本
 pip install -r requirements.txt
 
-# 3. 运行全量契约、M1–M5 单元、双足步态 IK 与全链路闭环测试（预期 30 passed）
+# 3. 运行全量契约、M1–M5 单元、双足步态、全真物理 freebase 与全链路闭环测试（预期 32 passed）
 pytest -v
 
-# 4. 固定基准位单次完整任务演示与画中画录屏（自动输出 demo.mp4 / control_curves.png / events.json / frames）
-python -m experiments.run_single_demo --fixed-baseline --record-video --output-dir experiments/results/fixed_demo
+# 4. [默认] 全真物理自由浮动双足（freebase + AMP-RL + 纯视觉 + 纯物理）固定基准位完整演示与录屏
+python -m experiments.run_single_demo --fixed-baseline --physics-mode freebase --record-video --output-dir experiments/results/freebase_demo
 
-# 4b. 启动 MuJoCo 3D 实时交互可视化窗口观看完整任务全流程（支持鼠标旋转视角、--speed 倍速、--hold-end -1 停留查看）
-python -m experiments.run_single_demo --fixed-baseline --viewer --speed 1.0 --hold-end -1
+# 4b. 启动 MuJoCo 3D 实时交互可视化窗口观看全真物理自由浮动双足迈步搬箱全流程（支持鼠标旋转视角、--speed 倍速）
+python -m experiments.run_single_demo --fixed-baseline --physics-mode freebase --viewer --speed 1.0 --hold-end -1
+
+# 4c. 保留平面引导兼容基线演示（planar_3dof_base + 6-DOF 腿部 IK）
+python -m experiments.run_single_demo --fixed-baseline --physics-mode planar --record-video --output-dir experiments/results/fixed_demo
 
 # 5. 确定性极限边界单次自定义演示（例如最大偏航 + 横偏组合）
 python -m experiments.run_single_demo --dx 0.015 --dy 0.11 --dyaw 20 --output-dir experiments/results/corner_demo
@@ -127,9 +132,10 @@ python -m experiments.analyze_yhand --input yhand_exp/yhand_trials.csv --out-dir
 
 - **数据隔离与真值用途**：正式模式（`formal_mode=True`）严禁规划器与控制器读取任何箱体真值；`debug_gt` 仅允许用于早期开发联调，评测真值仅在回合结束后用于离线误差核验。
 - **第三方模型与开源资源来源**：详见 [robots/MODEL_SOURCES.md](robots/MODEL_SOURCES.md)（乐聚官方 MIT 开源 Kuavo `biped_s45`，commit `a022a9c`）。
-- **抓取辅助与移动简化披露**：
-  - 当前默认抓取模式：`assistance_mode: none`（纯物理抱取优先；在 `zarm_l7_link` / `zarm_r7_link` 装配 `condim="6"` 防滑掌垫碰撞体，预留 `gated_weld` 门控兜底）。
-  - 当前默认移动与下肢方案：`planar_3dof_base + 12-DOF 双足步态 IK`（保留完整官方 **12-DOF 真实下肢关节与力矩执行器**，行进、倒退离架与转弯期间由 `control/gait_controller.py` 解析求解 6-DOF 腿部 IK 并实时驱动双腿无打滑交替迈步与抬脚跨步；躯干防倾倒平衡仍由 3-DOF 平面引导约束保障，未启用无约束自由浮动底座 ZMP 自平衡步态）。
+- **抓取辅助与移动机制披露**：
+  - 当前默认抓取模式：`assistance_mode: none`（纯物理抱取优先；在 `zarm_l7_link` / `zarm_r7_link` 装配 `condim="6"` 硅胶防滑掌垫碰撞体，预留 `gated_weld` 门控兜底）。
+  - 当前默认全真物理移动与平衡模式（`--physics-mode freebase`）：基于 `robots/kuavo/kuavo_s45_freebase.xml` 与官方 `policy_v45_amp.onnx`，移除一切底座平面引导约束，使用 **真实 6-DOF 自由浮动 `<freejoint/>` + 26 个鞋底地面碰撞体 + 500 Hz 纯力矩电机 PD 与双臂重力前馈补偿 + 50 Hz AMP-RL 自平衡步行**；固定基准位（`49.98 s`, `lift=0.1668 m`, `oob=0.0 m`）与随机种子 `seed=1/2`（`51.35 s / 56.40 s`, `oob=0.0 m`, 平均足底支反力 `574.5–575.6 N`）均全 5 阶段 `SUCCESS`。
+  - 同时保留 `planar` 兼容基线（`--physics-mode planar`，按课程总计划书 §3.3/§4.1 保留 12-DOF 真实下肢迈步 + 3-DOF 平面防倾倒引导），`dev_seeds.yaml` 10/10 与边界压测 `9/9` 均持续通过。
 - **已知限制与当前实测状态**：
   - 仿真阶段全链路（M1–M5，含 12-DOF 真实双足迈步）已在固定基准位（`26.41 s`, 离架 `0.1410 m`）、开发扰动集 `configs/dev_seeds.yaml`（`10/10` 自主成功，`26.528 s ± 0.307 s`，远距视觉均值 `8.60 mm`/近距 `2.41 mm`）以及确定性极限边界 `run_boundary_stress.py`（`B01–B09` 纯物理 `9/9` + `B10 gated_weld` 抬升 `0.1443 m` 闭环验证）完成实测，详见 [结课项目报告](docs/project_report.md)；
   - 正式 10 种子集 `configs/eval_seeds.yaml`（已添加 `validate_seed_config` 锁定门禁，待与教师和 A2 组核对互不重叠后 `locked: true` 运行）与 1 号 Yhand Mini 20 次实物实验尚待线下课堂排期执行。

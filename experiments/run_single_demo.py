@@ -13,8 +13,14 @@ from experiments.runner import EpisodeConfig, run_episode
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Kuavo 周转箱搬运单次演示")
-    parser.add_argument("--config", type=Path, default=Path("configs/scene_config.yaml"), help="场景配置文件路径")
-    parser.add_argument("--control-config", type=Path, default=Path("configs/control_config.yaml"), help="控制配置文件路径")
+    parser.add_argument(
+        "--physics-mode",
+        choices=("freebase", "planar"),
+        default="freebase",
+        help="物理仿真模式（freebase：真物理自由浮动底座 + AMP-RL；planar：平面 3-DOF 底座兼容基线）",
+    )
+    parser.add_argument("--config", type=Path, default=None, help="场景配置文件路径（默认随 --physics-mode 自动选用）")
+    parser.add_argument("--control-config", type=Path, default=None, help="控制配置文件路径（默认随 --physics-mode 自动选用）")
     parser.add_argument("--seed", type=int, default=0, help="随机种子（固定位默认 0）")
     parser.add_argument("--fixed-baseline", action="store_true", help="使用固定基准箱位（零扰动）")
     parser.add_argument("--dx", type=float, default=None, help="确定性自定义箱体 X 偏移 (m)")
@@ -58,8 +64,19 @@ def main() -> None:
         else None
     )
 
-    scene_cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-    ctrl_cfg = yaml.safe_load(args.control_config.read_text(encoding="utf-8"))
+    scene_cfg_path = args.config or (
+        Path("configs/scene_freebase_config.yaml")
+        if args.physics_mode == "freebase"
+        else Path("configs/scene_config.yaml")
+    )
+    ctrl_cfg_path = args.control_config or (
+        Path("configs/control_freebase_config.yaml")
+        if args.physics_mode == "freebase"
+        else Path("configs/control_config.yaml")
+    )
+
+    scene_cfg = yaml.safe_load(scene_cfg_path.read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load(ctrl_cfg_path.read_text(encoding="utf-8"))
 
     ep_cfg = EpisodeConfig(
         trial_id=1,
@@ -71,6 +88,7 @@ def main() -> None:
         record_video=bool(args.record_video),
         evidence_dir=args.output_dir,
         custom_offset=custom_offset,
+        physics_mode=str(args.physics_mode),
         live_viewer=bool(args.viewer),
         realtime_scale=float(args.speed),
         hold_at_end_s=float(args.hold_end),
