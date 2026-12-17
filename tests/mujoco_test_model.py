@@ -73,7 +73,7 @@ TEST_DUAL_ARM_XML = """
         <geom name="torso_geom" type="box" size="0.10 0.16 0.25" mass="15.0" contype="0" conaffinity="0" rgba="0.25 0.28 0.32 1"/>
 
         <!-- 左臂 7-DOF -->
-        <body name="l_shoulder" pos="0.0 0.22 0.08">
+        <body name="l_shoulder" pos="0.0 0.22 0.25">
           <joint name="l_shoulder_pitch" type="hinge" axis="0 1 0" range="-2.6 2.6"/>
           <joint name="l_shoulder_roll" type="hinge" axis="1 0 0" range="-1.8 1.8"/>
           <joint name="l_shoulder_yaw" type="hinge" axis="0 0 1" range="-2.0 2.0"/>
@@ -95,7 +95,7 @@ TEST_DUAL_ARM_XML = """
         </body>
 
         <!-- 右臂 7-DOF -->
-        <body name="r_shoulder" pos="0.0 -0.22 0.08">
+        <body name="r_shoulder" pos="0.0 -0.22 0.25">
           <joint name="r_shoulder_pitch" type="hinge" axis="0 1 0" range="-2.6 2.6"/>
           <joint name="r_shoulder_roll" type="hinge" axis="1 0 0" range="-1.8 1.8"/>
           <joint name="r_shoulder_yaw" type="hinge" axis="0 0 1" range="-2.0 2.0"/>

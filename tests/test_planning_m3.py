@@ -103,13 +103,17 @@ def test_grasp_point_generator_geometry() -> None:
     pre_gap = np.linalg.norm(pre.T_frame_left[:3, 3] - pre.T_frame_right[:3, 3])
     assert abs(pre_gap - 0.50) < 1e-6
 
-    # 抱紧间距 = 0.34 + 2*(0.005 - 0.008) = 0.334 m
+    # 抱紧间距 = 0.34 + 2*(palm_contact_offset_m - grasp_squeeze_m)
+    expected_close_gap = 0.34 + 2.0 * (
+        ctrl_cfg["planning"]["palm_contact_offset_m"] - ctrl_cfg["planning"]["grasp_squeeze_m"]
+    )
     close_gap = np.linalg.norm(close.T_frame_left[:3, 3] - close.T_frame_right[:3, 3])
-    assert abs(close_gap - 0.334) < 1e-6
+    assert abs(close_gap - expected_close_gap) < 1e-6
 
-    # 抬升保持间距，且 Z 抬高 0.12 m
-    assert abs(lift.T_frame_left[2, 3] - close.T_frame_left[2, 3] - 0.12) < 1e-6
-    assert abs(lift.T_frame_right[2, 3] - close.T_frame_right[2, 3] - 0.12) < 1e-6
+    # 抬升保持间距，且 Z 抬高配置目标 lift_height_m
+    expected_lift = ctrl_cfg["planning"]["lift_height_m"]
+    assert abs(lift.T_frame_left[2, 3] - close.T_frame_left[2, 3] - expected_lift) < 1e-6
+    assert abs(lift.T_frame_right[2, 3] - close.T_frame_right[2, 3] - expected_lift) < 1e-6
 
     # 撤臂张开距离应大于落台距离
     lower = gen.make_lower_targets([0.0, -1.5, 0.0], -math.pi / 2.0, det.box_size, surface_z_m=0.78)

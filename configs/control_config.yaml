@@ -16,9 +16,9 @@ planning:
   stand_dist_range_m: [0.42, 0.52]     # 料架前候选站位距离范围
   pre_grasp_offset_m: 0.08             # 预抱点相对箱体两侧面各向外偏置约 8 cm
   palm_contact_offset_m: 0.005         # 掌心贴合微偏置（防止碰撞体穿透过深）
-  grasp_squeeze_m: 0.008               # 抱紧阶段相对接触面的内收压紧量
+  grasp_squeeze_m: 0.025               # 抱紧阶段相对接触面的内收压紧量（确保纯物理夹持法向力足够托起 1kg 箱）
   grasp_z_offset_m: 0.0                # 抓点相对箱体中心高度的竖直偏移
-  lift_height_m: 0.12                  # 竖直抬升目标（验收区间 0.10–0.15 m）
+  lift_height_m: 0.16                  # 竖直抬升指令目标（补偿重力静差后实测箱底离架约 0.11–0.13 m）
   lift_verify_range_m: [0.10, 0.15]
   place_hover_height_m: 0.10           # 工作台目标区上方对正悬停高度
   release_retreat_offset_m: 0.10       # 落台松手后沿两侧撤臂张开量
