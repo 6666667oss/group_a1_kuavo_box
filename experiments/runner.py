@@ -537,7 +537,7 @@ def run_episode(
                     data=env.data,
                     now_s=now_s,
                     feedback=grasp_fb,
-                    anchor_body_name=str(rm_cfg.get("base_body", "base_link")),
+                    anchor_body_name=str(rm_cfg.get("weld_anchor_body", "zarm_l7_link")),
                     box_body_name=str(rm_cfg.get("box_body", "blue_box")),
                 )
                 grasp_fb.assistance_active = gc._assistance_active

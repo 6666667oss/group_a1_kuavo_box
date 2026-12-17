@@ -16,6 +16,7 @@ frame_conventions:
 robot_model:
   xml_path: "scene/factory_scene.xml"
   base_body: "base_link"
+  weld_anchor_body: "zarm_l7_link"
   base_joints: ["base_x", "base_y", "base_yaw"]
   base_actuators: ["act_base_x", "act_base_y", "act_base_yaw"]
   left_arm_joints:

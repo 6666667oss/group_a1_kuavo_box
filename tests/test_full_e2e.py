@@ -84,8 +84,19 @@ def test_full_end_to_end_gated_weld_lifecycle(tmp_path: Path) -> None:
     rec = outcome.record
 
     assert outcome.final_state == TaskState.DONE, f"gated_weld 闭环未完成: state={outcome.final_state}, note={rec.note}"
+    assert rec.perception == "SUCCESS"
+    assert rec.grasp == "SUCCESS"
+    assert rec.transport == "SUCCESS"
+    assert rec.place == "SUCCESS"
+    assert rec.return_home == "SUCCESS"
     assert rec.assistance == "gated_weld"
     assert rec.observation_source == "camera_vision"
+
+    checks = outcome.offline_checks
+    assert checks["max_lift_height_m"] >= 0.10, f"gated_weld 抬升不足: {checks}"
+    assert checks["place_gt_inside"] is True and checks["place_gt_oob_m"] == 0.0
+    assert checks["place_gt_tilt_deg"] < 10.0
+    assert checks["return_pos_err_m"] <= 0.05
 
     payload = json.loads((ev_dir / "events.json").read_text(encoding="utf-8"))
     actions = [str(ev["action"]).upper() for ev in payload["assist_events"]]
