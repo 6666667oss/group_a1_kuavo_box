@@ -144,19 +144,22 @@ class FreebaseNavigator:
         ex_b = c * dx_w + s * dy_w
         ey_b = -s * dx_w + c * dy_w
 
-        # 到位容差滞回驻留（停稳 0.35 s 才报 reached；进入内圈后停留在 1.30x 缓冲环内续计以消除边界死锁）
-        if dist <= self.pos_tol_m and abs(e_yaw) <= self.yaw_tol_rad:
+        # 到位容差滞回驻留（back_only 退架阶段按退离深度 + 安全走廊判定到位；常规阶段按欧氏距离滞回驻留）
+        if self._back_only:
+            in_inner = (-self.pos_tol_m <= ex_b <= 0.28) and (abs(ey_b) <= 0.25) and (abs(e_yaw) <= 0.22)
+            in_outer = (-self.pos_tol_m * 1.30 <= ex_b <= 0.35) and (abs(ey_b) <= 0.32) and (abs(e_yaw) <= 0.28)
+        else:
+            in_inner = (dist <= self.pos_tol_m) and (abs(e_yaw) <= self.yaw_tol_rad)
+            in_outer = (dist <= self.pos_tol_m * 1.30) and (abs(e_yaw) <= self.yaw_tol_rad * 1.30)
+
+        if in_inner:
             if self._in_tol_since_s is None:
                 self._in_tol_since_s = float(sim_time_s)
             if (float(sim_time_s) - self._in_tol_since_s) >= self.settle_hold_s:
                 self._reached_stable = True
             return 0.0, 0.0, 0.0, 1.0
 
-        if (
-            self._in_tol_since_s is not None
-            and dist <= self.pos_tol_m * 1.30
-            and abs(e_yaw) <= self.yaw_tol_rad * 1.30
-        ):
+        if self._in_tol_since_s is not None and in_outer:
             if (float(sim_time_s) - self._in_tol_since_s) >= self.settle_hold_s:
                 self._reached_stable = True
             return 0.0, 0.0, 0.0, 1.0
