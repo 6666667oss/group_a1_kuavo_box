@@ -34,10 +34,21 @@ group_a1_kuavo_box/
 ├── perception/                  # [M2] 蓝色分割、深度反投影、位姿估计与放置核验
 ├── planning/                    # [M3] 站位规划、抓点生成与 18 状态 FSM
 ├── control/                     # [M1+M4] 本体移动封装、DLS-IK、轨迹插值与双臂抱取控制
-├── experiments/                 # [M5] 单次演示、10 次自动化批跑与结果统计脚本
-├── yhand_exp/                   # [M5+全员] 1 号 Yhand Mini 20 次实验表 C.1 与媒体索引
-├── docs/                        # 任务书副本、联调日志、分块协作说明与答辩材料
-├── tests/                       # 模块契约与几何转换自检单元测试
+│   ├── analyze_results.py       # [M5] 表 B.1 自动汇总、感知/控制曲线与报告导出
+│   ├── analyze_yhand.py         # [M5] 1 号 Yhand Mini 表 C.1 统计与对照出图
+│   ├── run_boundary_stress.py   # [M5] 9 项纯物理极限边界 + 1 项 gated_weld 压测
+│   ├── run_batch_trials.py      # [M5] 自动化随机批跑（含正式种子锁定门禁）
+│   ├── run_single_demo.py       # [M5] 单次任务演示（支持 --dx/--dy/--dyaw 与录屏）
+│   └── results/                 # 存放原始 CSV、日志、失败截图与演示视频
+├── yhand_exp/
+│   ├── yhand_trials.csv         # 1 号 Yhand Mini 20 次实验表 C.1 与媒体索引
+│   └── media_index.md
+├── docs/                        # 结课报告、PPT 提纲、复现检查表、精选图与联调日志
+│   ├── project_report.md        # 结课项目报告正文（含表 B.1 / 边界压测 / 精选图）
+│   ├── presentation_outline.md  # 16 页结课答辩 PPT 大纲与 Demo Day 10 分钟脚本
+│   ├── repro_checklist.md       # Day 19 异机复现核查表与个人分工签字模板
+│   └── figures/                 # 精选实测诊断曲线与视觉叠加图
+├── tests/                       # 27 项模块契约、几何、物理、压测工具与全链路端到端测试
 ├── requirements.txt             # Python 依赖（Day 2 核对教师版本后精确锁定）
 └── README.md
 ```
@@ -80,19 +91,28 @@ conda create -p D:\conda-envs\kuavo_a1 python=3.10 -y
 # 2. 安装精确锁定的依赖版本
 pip install -r requirements.txt
 
-# 3. 运行全量契约、M1–M4 单元与真实 Kuavo 纯视觉纯物理全链路闭环测试
+# 3. 运行全量契约、M1–M5 单元与双模式全链路闭环测试（预期 27 passed）
 pytest -v
 
-# 4. 固定基准位单次完整任务演示与画中画录屏（输出 demo.mp4 / events.json / frames）
+# 4. 固定基准位单次完整任务演示与画中画录屏（自动输出 demo.mp4 / control_curves.png / events.json / frames）
 python -m experiments.run_single_demo --fixed-baseline --record-video --output-dir experiments/results/fixed_demo
 
-# 5. 开发扰动集（10 个边界/组合种子）试跑与自动汇总出图
+# 5. 确定性极限边界单次自定义演示（例如最大偏航 + 横偏组合）
+python -m experiments.run_single_demo --dx 0.015 --dy 0.11 --dyaw 20 --output-dir experiments/results/corner_demo
+
+# 6. 开发扰动集（10 个边界/组合种子）试跑与自动汇总出图
 python -m experiments.run_batch_trials --seeds configs/dev_seeds.yaml --output experiments/results/dev_trials.csv --evidence-root experiments/results/dev_trials_evidence --overwrite
 python -m experiments.analyze_results --input experiments/results/dev_trials.csv --out-dir experiments/results/dev_report
 
-# 6. 正式 10 次独立扰动批跑（须在确认 configs/eval_seeds.yaml 与 A2 不重叠并锁定后执行）
+# 7. 确定性极限边界（9 项纯物理 + 1 项 gated_weld 辅助验证）全量压测
+python -m experiments.run_boundary_stress --output-dir experiments/results/boundary_stress
+
+# 8. 正式 10 次独立扰动批跑（须先确认 configs/eval_seeds.yaml 与 A2 不重叠且 locked=true，否则触发门禁拦截）
 python -m experiments.run_batch_trials --seeds configs/eval_seeds.yaml --output experiments/results/formal_trials.csv --evidence-root experiments/results/formal_trials_evidence
 python -m experiments.analyze_results --input experiments/results/formal_trials.csv --out-dir experiments/results/formal_report
+
+# 9. 1 号 Yhand Mini 表 C.1 实物数据统计与对照出图（待线下写入 20 条实测后运行）
+python -m experiments.analyze_yhand --input yhand_exp/yhand_trials.csv --out-dir yhand_exp/report
 ```
 
 ### 复位方法
@@ -108,5 +128,5 @@ python -m experiments.analyze_results --input experiments/results/formal_trials.
   - 当前默认抓取模式：`assistance_mode: none`（纯物理抱取优先；在 `zarm_l7_link` / `zarm_r7_link` 装配 `condim="6"` 防滑掌垫碰撞体，预留 `gated_weld` 门控兜底）。
   - 当前默认移动模式：`planar_3dof_base`（依据课程总计划书 §3.3/§4.1 允许的整体移动简化，保留人形外观、真实站位规划、头部相机与双臂完整自由度）。
 - **已知限制与当前实测状态**：
-  - 仿真阶段全链路（M1–M5）已在固定基准位（纯相机视觉 + 纯物理无辅助）与开发扰动集 `configs/dev_seeds.yaml`（10/10 自主成功，平均耗时 `27.29 s ± 0.31 s`）完成验证；
-  - 正式 10 种子集 `configs/eval_seeds.yaml`（需与教师和 A2 组核对互不重叠后 `locked: true`）与 1 号 Yhand Mini 20 次实物实验尚待线下课堂排期执行。
+  - 仿真阶段全链路（M1–M5）已在固定基准位（`27.18 s`, 离架 `0.1408 m`）、开发扰动集 `configs/dev_seeds.yaml`（`10/10` 自主成功，`27.285 s ± 0.305 s`，远距视觉均值 `7.51 mm`/近距 `2.21 mm`）以及确定性极限边界 `run_boundary_stress.py`（`B01–B09` 纯物理 `9/9` + `B10 gated_weld` 抬升 `0.1441 m` 闭环验证）完成实测，详见 [结课项目报告](docs/project_report.md)；
+  - 正式 10 种子集 `configs/eval_seeds.yaml`（已添加 `validate_seed_config` 锁定门禁，待与教师和 A2 组核对互不重叠后 `locked: true` 运行）与 1 号 Yhand Mini 20 次实物实验尚待线下课堂排期执行。

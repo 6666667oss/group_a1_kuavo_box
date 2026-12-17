@@ -71,6 +71,6 @@
 
   <equality>
     <!-- 默认关闭，仅在启用 gated_weld 且满足双侧接触稳定条件时动态写入相对位姿后开启 -->
-    <weld name="box_grasp_weld" body1="base_link" body2="blue_box" active="false" solref="0.01 1" solimp="0.95 0.99 0.001"/>
+    <weld name="box_grasp_weld" body1="zarm_l7_link" body2="blue_box" active="false" solref="0.01 1" solimp="0.95 0.99 0.001"/>
   </equality>
 </mujoco>

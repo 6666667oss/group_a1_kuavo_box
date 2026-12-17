@@ -8,7 +8,7 @@ import math
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -22,6 +22,7 @@ from interfaces import BoxDetection, GraspFeedback, StandPose, TrialRecord
 from perception.box_detector import BoxDetector
 from perception.camera_utils import compute_intrinsics_from_fovy, project_world_to_pixel
 from perception.place_checker import PlaceChecker
+from planning.grasp_points import rot_z
 from planning.stand_planner import check_box_in_target_zone, wrap_angle_rad
 from planning.state_machine import PlaceCheckInput, TaskState, TaskStateMachine
 from scene.env import FactoryEnv
@@ -39,6 +40,8 @@ class EpisodeConfig:
     assistance_mode: Optional[str] = None
     record_video: bool = False
     evidence_dir: Optional[Path] = None
+    custom_offset: Optional[Tuple[float, float, float]] = None
+    rerun_note: str = ""
     max_sim_time_s: float = 95.0
 
 
@@ -147,6 +150,7 @@ def run_episode(
             seed=episode_cfg.seed,
             run_set=episode_cfg.run_set,
             fixed_baseline=episode_cfg.fixed_baseline,
+            custom_offset=episode_cfg.custom_offset,
         )
         init_box_pose = list(reset_info["init_box_pose"])
         home_pose: StandPose = reset_info["home_pose"]
@@ -304,34 +308,99 @@ def run_episode(
                                 camera_id=cam_id,
                                 rack_forward_world=rack_fwd,
                             )
-                            # 离线独立记录视觉偏差并保存原始帧与叠图（绝不回传给在线识别）
+                            # 离线独立记录视觉偏差并保存原始帧、掩膜、外参与叠图（绝不回传给在线识别）
                             gt_eval = env.get_ground_truth_for_eval()
-                            err_m = float(np.linalg.norm(det.center_world - gt_eval["center_world"])) if det.valid else float("nan")
+                            box_lwh = scene_cfg["blue_box"]["size_m"]
+                            half_span = 0.5 * float(box_lwh[0])
+                            gt_center = gt_eval["center_world"]
+                            gt_R = rot_z(float(gt_eval["yaw_world"]))
+                            gt_left = gt_center + gt_R @ np.array([0.0, half_span, 0.0], dtype=np.float64)
+                            gt_right = gt_center + gt_R @ np.array([0.0, -half_span, 0.0], dtype=np.float64)
+
+                            err_m = float(np.linalg.norm(det.center_world - gt_center)) if det.valid else float("nan")
                             if det.valid:
                                 perception_errors_m.append(err_m)
+                                pred_R = rot_z(float(det.yaw_world))
+                                pred_left = det.center_world + pred_R @ np.array([0.0, half_span, 0.0], dtype=np.float64)
+                                pred_right = det.center_world + pred_R @ np.array([0.0, -half_span, 0.0], dtype=np.float64)
+                                left_err_m = float(np.linalg.norm(pred_left - gt_left))
+                                right_err_m = float(np.linalg.norm(pred_right - gt_right))
+                            else:
+                                pred_left = None
+                                pred_right = None
+                                left_err_m = float("nan")
+                                right_err_m = float("nan")
+
+                            yaw_err_deg = (
+                                None
+                                if not det.valid
+                                else round(abs(math.degrees(wrap_angle_rad(det.yaw_world - gt_eval["yaw_world"]))), 3)
+                            )
                             perception_records.append(
                                 {
                                     "state": fsm.state.value,
                                     "time_s": round(now_s, 3),
                                     "camera_id": cam_id,
                                     "valid": det.valid,
+                                    "confidence": round(float(det.confidence), 4),
                                     "center_err_m": None if not det.valid else round(err_m, 5),
-                                    "yaw_err_deg": None
-                                    if not det.valid
-                                    else round(abs(math.degrees(wrap_angle_rad(det.yaw_world - gt_eval["yaw_world"]))), 3),
+                                    "yaw_err_deg": yaw_err_deg,
+                                    "left_grasp_err_m": None if not det.valid else round(left_err_m, 5),
+                                    "right_grasp_err_m": None if not det.valid else round(right_err_m, 5),
                                 }
                             )
                             if frames_dir is not None:
                                 tag = f"{fsm.state.value.lower()}_r{fsm.perceive_retry_count}"
                                 cv2.imwrite(str(frames_dir / f"{tag}_raw.png"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                                mask = detector.segment_blue_mask(rgb)
+                                cv2.imwrite(str(frames_dir / f"{tag}_mask.png"), mask)
+
+                                meta_payload = {
+                                    "state": fsm.state.value,
+                                    "camera_id": cam_id,
+                                    "frame_time_s": round(now_s, 4),
+                                    "intrinsics": {
+                                        "fx": float(intr.fx),
+                                        "fy": float(intr.fy),
+                                        "cx": float(intr.cx),
+                                        "cy": float(intr.cy),
+                                        "width": int(intr.width),
+                                        "height": int(intr.height),
+                                    },
+                                    "R_world_cam": np.asarray(ext["R_world_cam"], dtype=float).tolist(),
+                                    "t_world_cam": np.asarray(ext["t_world_cam"], dtype=float).tolist(),
+                                    "valid": bool(det.valid),
+                                    "confidence": float(det.confidence),
+                                    "pred_center_world": np.asarray(det.center_world, dtype=float).tolist() if det.valid else None,
+                                    "pred_yaw_world": float(det.yaw_world) if det.valid else None,
+                                    "pred_left_world": pred_left.tolist() if pred_left is not None else None,
+                                    "pred_right_world": pred_right.tolist() if pred_right is not None else None,
+                                }
+                                (frames_dir / f"{tag}_meta.json").write_text(
+                                    json.dumps(meta_payload, ensure_ascii=False, indent=2),
+                                    encoding="utf-8",
+                                )
+
                                 pred_uv = project_world_to_pixel(det.center_world, intr, ext["R_world_cam"], ext["t_world_cam"]) if det.valid else None
-                                gt_uv = project_world_to_pixel(gt_eval["center_world"], intr, ext["R_world_cam"], ext["t_world_cam"])
+                                gt_uv = project_world_to_pixel(gt_center, intr, ext["R_world_cam"], ext["t_world_cam"])
+                                left_uv = project_world_to_pixel(pred_left, intr, ext["R_world_cam"], ext["t_world_cam"]) if pred_left is not None else None
+                                right_uv = project_world_to_pixel(pred_right, intr, ext["R_world_cam"], ext["t_world_cam"]) if pred_right is not None else None
+                                overlay_lines = (
+                                    [
+                                        f"{fsm.state.value} valid={det.valid} err={err_m*1000:.1f}mm yaw={yaw_err_deg:.2f}deg",
+                                        f"grasp L={left_err_m*1000:.1f}mm R={right_err_m*1000:.1f}mm",
+                                    ]
+                                    if det.valid
+                                    else [f"{fsm.state.value} valid=False"]
+                                )
                                 PlaceChecker.save_debug_overlay(
                                     rgb=rgb,
                                     output_path=frames_dir / f"{tag}_overlay.png",
                                     pred_center_uv=pred_uv,
                                     gt_center_uv=gt_uv,
-                                    text_lines=[f"{fsm.state.value} valid={det.valid} err={err_m*1000:.1f}mm"],
+                                    grasp_left_uv=left_uv,
+                                    grasp_right_uv=right_uv,
+                                    text_lines=overlay_lines,
                                 )
             else:
                 perceive_settled_since = None
@@ -468,7 +537,7 @@ def run_episode(
                     data=env.data,
                     now_s=now_s,
                     feedback=grasp_fb,
-                    anchor_body_name=str(rm_cfg.get("base_body", "base_link")),
+                    anchor_body_name=str(rm_cfg.get("weld_anchor_body", "zarm_l7_link")),
                     box_body_name=str(rm_cfg.get("box_body", "blue_box")),
                 )
                 grasp_fb.assistance_active = gc._assistance_active
@@ -576,6 +645,19 @@ def run_episode(
             fail_stage = TaskState.LIFT_BOX.value
             note_parts.append(f"离线复核只抬手未抬箱或离架不足: {max_lift_m:.3f}m < {lift_min_req:.3f}m")
 
+        # 核验搬运途中是否发生掉落或严重翻转（按首个实际失败阶段阻断后续通过计数）
+        if stages["transport"] == "SUCCESS" and (
+            (offline_transport_min_z is not None and offline_transport_min_z < 0.45)
+            or offline_transport_max_tilt_deg >= 45.0
+        ):
+            stages["transport"] = "FAILED"
+            stages["place"] = "NOT_EXECUTED"
+            stages["return_home"] = "NOT_EXECUTED"
+            fail_stage = TaskState.TRANSPORT.value
+            note_parts.append(
+                f"离线复核搬运异常: min_z={offline_transport_min_z}, max_tilt={offline_transport_max_tilt_deg:.2f}deg"
+            )
+
         # 核验工作台最终放置真值（四角入框 + 倾角 < 10° + 台面高度）
         wb_pos = scene_cfg["workbench"]["position_world"][:2]
         wb_yaw = float(scene_cfg["workbench"]["facing_yaw_rad"])
@@ -607,6 +689,17 @@ def run_episode(
 
         return_pos_err = math.hypot(rstate_final["base_pose"].x - home_pose.x, rstate_final["base_pose"].y - home_pose.y)
         return_yaw_err_deg = abs(math.degrees(wrap_angle_rad(rstate_final["base_pose"].yaw - home_pose.yaw)))
+        return_pos_tol_m = float(ctrl_cfg["planning"].get("return_pos_tol_m", 0.05))
+        return_yaw_tol_deg = float(ctrl_cfg["planning"].get("return_yaw_tol_deg", 5.0))
+        if stages["return_home"] == "SUCCESS" and (
+            return_pos_err > return_pos_tol_m or return_yaw_err_deg > return_yaw_tol_deg
+        ):
+            stages["return_home"] = "FAILED"
+            fail_stage = TaskState.RETURN_HOME.value
+            note_parts.append(f"离线复核返程超差: pos={return_pos_err:.4f}m, yaw={return_yaw_err_deg:.2f}deg")
+
+        if episode_cfg.rerun_note.strip():
+            note_parts.append(f"rerun_note={episode_cfg.rerun_note.strip()}")
 
         actual_assist = assistance_mode if len(gc.assist_events) > 0 else "none"
         record = TrialRecord(
