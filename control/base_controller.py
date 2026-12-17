@@ -114,9 +114,9 @@ class BaseController:
         timeout_s: Optional[float] = None,
     ) -> BaseStatus:
         """返回当前到位、误差、碰撞与超时反馈。"""
-        if self.target_pose is None:
+        if self.target_pose is None or not self._active:
             return BaseStatus(
-                reached=True,
+                reached=False,
                 timed_out=False,
                 current_pose=current_pose,
                 position_error_m=0.0,

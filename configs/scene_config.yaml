@@ -69,12 +69,12 @@ blue_box:
   size_m: [0.34, 0.24, 0.18]           # [长 L, 宽 W, 高 H]
   mass_kg: 1.0                         # 1.0 kg
   rgba: [0.08, 0.32, 0.92, 1.0]        # 高饱和度纯蓝，便于 HSV 分割
-  friction: [1.6, 0.03, 0.01]          # MuJoCo 滑移/扭转/滚动摩擦
+  friction: [1.8, 0.25, 0.05]          # MuJoCo 滑移/扭转/滚动摩擦（condim=6 防滑防前倾）
 
 workbench:
   position_world: [0.0, -1.50, 0.0]    # m（相对料架保留无遮挡宽敞转运通道）
   facing_yaw_rad: -1.5707963267948966  # 机器人面向工作台的朝向（-Y 方向，-pi/2）
-  stand_dist_m: 0.48                   # 工作台前标准站位距离
+  stand_dist_m: 0.46                   # 工作台前标准站位距离
   retreat_dist_m: 0.25                 # 放箱撤臂后基座后退距离
   surface_height_m: 0.80               # 工作台顶面高度 z=0.80 m
   target_zone_size_m: [0.46, 0.36]     # 醒目放置框尺寸（长 × 宽）

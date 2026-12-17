@@ -186,11 +186,21 @@ def test_full_18_state_machine_happy_path() -> None:
         t += 1.0
         fsm.step(t, base_status=_base(True, wp), grasp_feedback=_arms(True, True))
     assert fsm.state == TaskState.ALIGN_PLACE
+    align_cmd = fsm.get_command()
+    assert align_cmd.arm_targets is not None
+    expected_align_z = (
+        float(scene_cfg["workbench"]["surface_height_m"])
+        + 0.5 * float(scene_cfg["blue_box"]["size_m"][2])
+        + float(ctrl_cfg["planning"]["place_hover_height_m"])
+    )
+    assert abs(float(align_cmd.arm_targets.T_frame_left[2, 3]) - expected_align_z) < 1e-4
 
     t += 1.0
     assert fsm.step(t, grasp_feedback=_arms(True, True)) == TaskState.LOWER_BOX
     t += 1.0
     assert fsm.step(t, grasp_feedback=_arms(True, True, support=True)) == TaskState.RELEASE_RETREAT
+    # 未完成张开撤臂前应禁止底盘后退（防止拉超臂展）
+    assert fsm.get_command().stop_base is True
 
     # RELEASE_RETREAT (撤臂后退 + 静置 1 s) -> VERIFY_RESULT -> RETURN_HOME -> SAFE_POSTURE -> DONE
     retreat_wp = fsm.get_command().base_target

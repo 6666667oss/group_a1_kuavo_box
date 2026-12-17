@@ -9,7 +9,7 @@
 | 事项 | 负责人 | 确定方案 / 版本 | 验证人 | 状态 | 备注 |
 |---|---|---|---|---|---|
 | 运行环境与依赖 | 全员 | Python 3.10 + `mujoco==3.2.7` + `numpy==1.26.4` + `opencv-python==4.10.0.84` + `PyYAML==6.0.2` + `matplotlib==3.9.2` + `pytest==8.3.4` | M5 | `[x]` | 已写入 `requirements.txt` |
-| Kuavo 官方模型拉取 | M1 | 从 `LejuRobotics/kuavo-ros-opensource` / `leju_ecosystem` 导入双臂模型至 `robots/kuavo/` | M1 | `[ ]` | 需保留双臂关节与末端 site |
+| Kuavo 官方模型拉取 | M1 | 从 `LejuRobotics/kuavo-ros-opensource`（MIT, `a022a9c`）导入 `biped_s45` 30 个 STL 与 XML 至 `robots/kuavo/` | M1 | `[x]` | 保留双臂 7-DOF×2、头部 2-DOF、`head_cam` 与 `ee_left/right` |
 | 移动与双臂隔离方案 | M1、M4 | 采用 **3-DOF 平面整体移动底座**（`planar_3dof_base`：`base_x`, `base_y`, `base_yaw`），与双臂执行器天然隔离 | M1/M4 | `[x]` | 符合总计划书 §3.3/§4.1 允许的整体移动简化 |
 | 抓取辅助兜底策略 | M4 | **纯物理抱取优先**（`assistance_mode: "none"`），预留**门控 `weld`**（`gated_weld`，须先满足双侧稳定接触且落台承重后解除） | M4 | `[x]` | 符合总计划书 §3.3 辅助披露规范 |
 | 两组协调 | M5 | 确认 A1/A2 正式 10 种子不重叠；预约 1 号 Yhand Mini 时段 | M5 | `[ ]` | 待与 A2 组对齐 |
@@ -68,3 +68,4 @@
 |---|---|---|---|---|
 | Day 1 | 全员 | 建仓、分工确认、5 个模块分支初始化 | 仓库骨架与远端分支已就绪 | 锁定运行环境并启动 M3/M4 模块实现 |
 | Day 1+ | M3 / M4 / M5 | 锁定 `Python 3.10 + MuJoCo 3.2.7`、局部坐标系契约、完成 M3 规划状态机与 M4 双臂 DLS-IK/抓持控制并跑通 MuJoCo 抱抬闭环测试 | 契约、M3、M4 及联调闭环测试已通过 | M1 拉取 Kuavo 官方模型接入 `scene/`，M2 推进视觉感知实现 |
+| 2026-12-17 | M1 / M2 / M5 | 接入 Kuavo `biped_s45` 场景与 `FactoryEnv`/`BaseController`，完成 `BoxDetector`/`PlaceChecker` 与 M5 全链路闭环执行器；实测 `head_cam` 远距中心误差均值 `7.38 mm`、近距 `2.51 mm`；固定基准位纯视觉纯物理全 18 状态 `DONE`（耗时 `27.18 s`，离架 `0.141 m`）；开发扰动集 `dev_seeds.yaml` 10/10 自主成功（耗时 `27.29 s ± 0.31 s`）；`pytest -v` 22/22 全过 | 仿真全链路（M1–M5）已彻底打通并锁定基线 | 待 M5 与教师/A2 组核对正式 10 种子后解锁批跑，并按课堂排期完成 1 号 Yhand Mini 20 次实物抓放实验 |

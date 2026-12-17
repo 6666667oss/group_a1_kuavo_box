@@ -68,6 +68,8 @@ class GraspPointGenerator:
         self.lift_height_m: float = float(plan_cfg.get("lift_height_m", 0.12))
         self.place_hover_height_m: float = float(plan_cfg.get("place_hover_height_m", 0.10))
         self.release_retreat_offset_m: float = float(plan_cfg.get("release_retreat_offset_m", 0.10))
+        safe_xyz = plan_cfg.get("safe_posture_base_xyz", [0.28, 0.28, 0.98])
+        self.safe_posture_base_xyz = [float(safe_xyz[0]), float(safe_xyz[1]), float(safe_xyz[2])]
         self.close_duration_s: float = float(ctrl_cfg.get("interp_close_duration_s", 1.2))
         self.lift_duration_s: float = float(ctrl_cfg.get("interp_lift_duration_s", 1.0))
 
@@ -249,14 +251,17 @@ class GraspPointGenerator:
         )
 
     def make_safe_posture_targets(self, T_world_base: np.ndarray) -> DualArmTargets:
-        """生成空手返程与收尾安全收臂姿态（基于当前基座或 base 系定义）。"""
-        T_base_left = make_transform(self.R_ee_left_offset, [0.25, 0.24, 0.78])
-        T_base_right = make_transform(self.R_ee_right_offset, [0.25, -0.24, 0.78])
-        T_wb = np.asarray(T_world_base, dtype=np.float64).reshape(4, 4)
+        """生成空手返程与收尾安全收臂姿态（基于当前基座水平投影构建，确保高度恒定安全）。"""
+        T_wb_raw = np.asarray(T_world_base, dtype=np.float64).reshape(4, 4)
+        yaw = math.atan2(float(T_wb_raw[1, 0]), float(T_wb_raw[0, 0]))
+        T_wb_ground = pose_to_transform(float(T_wb_raw[0, 3]), float(T_wb_raw[1, 3]), 0.0, yaw)
+        sx, sy, sz = self.safe_posture_base_xyz
+        T_base_left = make_transform(self.R_ee_left_offset, [sx, sy, sz])
+        T_base_right = make_transform(self.R_ee_right_offset, [sx, -sy, sz])
         return DualArmTargets(
             phase="SAFE_POSTURE",
             frame="world",
-            T_frame_left=T_wb @ T_base_left,
-            T_frame_right=T_wb @ T_base_right,
+            T_frame_left=T_wb_ground @ T_base_left,
+            T_frame_right=T_wb_ground @ T_base_right,
             duration_s=1.0,
         )

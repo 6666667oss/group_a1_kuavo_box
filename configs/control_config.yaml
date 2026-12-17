@@ -21,7 +21,7 @@ planning:
   grasp_z_offset_m: 0.0                # 抓点相对箱体中心高度的竖直偏移
   lift_height_m: 0.16                  # 竖直抬升指令目标（补偿重力静差后实测箱底离架约 0.11–0.13 m）
   lift_verify_range_m: [0.10, 0.15]
-  place_hover_height_m: 0.10           # 工作台目标区上方对正悬停高度
+  place_hover_height_m: 0.15           # 工作台目标区上方对正悬停高度（补偿重力静差确保悬空对齐）
   release_retreat_offset_m: 0.10       # 落台松手后沿两侧撤臂张开量
   place_settle_wait_s: 1.0             # 放稳后静置 1 s 再复核
   place_max_tilt_deg: 10.0             # 组内放置倾角阈值 < 10°
