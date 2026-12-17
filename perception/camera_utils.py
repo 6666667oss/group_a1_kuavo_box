@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 
@@ -90,3 +90,26 @@ def optical_to_world(
     pts_world = pts_mj_cam @ R.T + t
 
     return pts_world[0] if single_point else pts_world
+
+
+def project_world_to_pixel(
+    p_world: np.ndarray,
+    intrinsics: CameraIntrinsics,
+    R_world_cam: np.ndarray,
+    t_world_cam: np.ndarray,
+) -> Optional[Tuple[int, int]]:
+    """将单个世界系 3D 点投影到图像像素坐标 (u, v)，点在相机后方时返回 None。"""
+    pw = np.asarray(p_world, dtype=np.float64).reshape(3)
+    R = np.asarray(R_world_cam, dtype=np.float64).reshape(3, 3)
+    t = np.asarray(t_world_cam, dtype=np.float64).reshape(3)
+
+    p_mj_cam = R.T @ (pw - t)
+    p_opt = R_MJ_FROM_OPT @ p_mj_cam
+    z = float(p_opt[2])
+    if z <= 1e-4:
+        return None
+    u = float(p_opt[0]) * intrinsics.fx / z + intrinsics.cx
+    v = float(p_opt[1]) * intrinsics.fy / z + intrinsics.cy
+    if 0.0 <= u < intrinsics.width and 0.0 <= v < intrinsics.height:
+        return int(round(u)), int(round(v))
+    return None
