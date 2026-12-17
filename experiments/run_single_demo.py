@@ -1,4 +1,4 @@
-"""M5：单次完整任务演示与录屏入口。"""
+"""M5：单次完整任务演示、自定义极限扰动复现与控制曲线导出入口。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 
 import yaml
 
+from experiments.analyze_results import plot_episode_curves
 from experiments.runner import EpisodeConfig, run_episode
 
 
@@ -16,6 +17,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--control-config", type=Path, default=Path("configs/control_config.yaml"), help="控制配置文件路径")
     parser.add_argument("--seed", type=int, default=0, help="随机种子（固定位默认 0）")
     parser.add_argument("--fixed-baseline", action="store_true", help="使用固定基准箱位（零扰动）")
+    parser.add_argument("--dx", type=float, default=None, help="确定性自定义箱体 X 偏移 (m)")
+    parser.add_argument("--dy", type=float, default=None, help="确定性自定义箱体 Y 偏移 (m)")
+    parser.add_argument("--dyaw", type=float, default=None, help="确定性自定义箱体偏航角偏移 (deg)")
     parser.add_argument("--debug-gt", action="store_true", help="开发模式：允许使用仿真真值（禁止用于正式验收）")
     parser.add_argument(
         "--assistance",
@@ -24,6 +28,7 @@ def parse_args() -> argparse.Namespace:
         help="覆盖配置中的抓取辅助模式（none 纯物理 / gated_weld 门控辅助）",
     )
     parser.add_argument("--record-video", action="store_true", help="保存第三人称+head_cam画中画演示视频 demo.mp4")
+    parser.add_argument("--no-plot-curves", action="store_true", help="跳过自动生成 control_curves.png 诊断图")
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -35,6 +40,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    has_custom = any(v is not None for v in (args.dx, args.dy, args.dyaw))
+    if args.fixed_baseline and has_custom:
+        raise ValueError("--fixed-baseline 与 --dx/--dy/--dyaw 互斥，请仅选择其一")
+
+    custom_offset = (
+        (float(args.dx or 0.0), float(args.dy or 0.0), float(args.dyaw or 0.0))
+        if has_custom
+        else None
+    )
+
     scene_cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     ctrl_cfg = yaml.safe_load(args.control_config.read_text(encoding="utf-8"))
 
@@ -47,6 +62,7 @@ def main() -> None:
         assistance_mode=args.assistance,
         record_video=bool(args.record_video),
         evidence_dir=args.output_dir,
+        custom_offset=custom_offset,
     )
     outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg)
     rec = outcome.record
@@ -56,7 +72,11 @@ def main() -> None:
         f"duration={rec.duration_s:.2f}s | assist={rec.assistance} | obs={rec.observation_source}"
     )
     print(f"[offline_checks] {outcome.offline_checks}")
-    print(f"[evidence] dir={args.output_dir} | video={outcome.video_path}")
+
+    curves_path = None
+    if not args.no_plot_curves and (args.output_dir / "trajectory.csv").exists():
+        curves_path = plot_episode_curves(args.output_dir, args.output_dir / "control_curves.png")
+    print(f"[evidence] dir={args.output_dir} | video={outcome.video_path} | curves={curves_path}")
 
 
 if __name__ == "__main__":

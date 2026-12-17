@@ -263,8 +263,10 @@ class FactoryEnv:
         seed: int,
         run_set: str = "dev",
         fixed_baseline: bool = False,
+        custom_offset: Optional[Tuple[float, float, float]] = None,
+        allow_unsafe_custom: bool = False,
     ) -> Dict[str, Any]:
-        """按随机种子完整复位场景并施加料架安全区扰动。"""
+        """按随机种子或指定偏移完整复位场景并施加料架安全区校验。"""
         model, data = self._require_loaded()
         mujoco.mj_resetData(model, data)
         self._apply_nominal_robot_pose()
@@ -285,6 +287,15 @@ class FactoryEnv:
         resample_count = 0
         if fixed_baseline:
             dx, dy, dyaw_rad = 0.0, 0.0, 0.0
+            pose_is_safe = True
+        elif custom_offset is not None:
+            dx = float(custom_offset[0])
+            dy = float(custom_offset[1])
+            dyaw_deg = float(custom_offset[2])
+            dyaw_rad = math.radians(dyaw_deg)
+            pose_is_safe = self._box_pose_is_safe(rx + dx, ry + dy, dyaw_rad)
+            if not pose_is_safe and not allow_unsafe_custom:
+                raise ValueError(f"自定义箱体扰动超出料架安全边界: dx={dx}, dy={dy}, dyaw_deg={dyaw_deg}")
         else:
             while True:
                 dx = float(rng.uniform(dx_bounds[0], dx_bounds[1]))
@@ -297,6 +308,7 @@ class FactoryEnv:
                     dx = max(-0.03, min(0.03, dx))
                     dy = max(-0.10, min(0.10, dy))
                     break
+            pose_is_safe = self._box_pose_is_safe(rx + dx, ry + dy, dyaw_rad)
 
         bx = rx + dx
         by = ry + dy
@@ -332,6 +344,12 @@ class FactoryEnv:
             "seed": int(seed),
             "run_set": str(run_set),
             "fixed_baseline": bool(fixed_baseline),
+            "custom_offset": (
+                [float(custom_offset[0]), float(custom_offset[1]), float(custom_offset[2])]
+                if custom_offset is not None
+                else None
+            ),
+            "pose_is_safe": bool(pose_is_safe),
             "init_box_pose": gt["box_pose_list"],
             "home_pose": self.get_robot_state()["base_pose"],
             "resample_count": resample_count,
