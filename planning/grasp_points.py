@@ -1,28 +1,262 @@
-"""M3：箱体局部系 -> 世界系左右手抓点与阶段目标生成。"""
+"""M3：箱体局部系 -> 世界系左右手抓点与阶段目标生成。
+
+已锁定的局部坐标系契约（configs/scene_config.yaml）：
+- 箱体局部系 box：+X 短边前向 (W=0.24 m)，+Y 长边左向 (L=0.34 m)，+Z 顶面向上 (H=0.18 m)。
+- 左手末端 ee_left：位于箱体 +Y 侧，掌心法向为 -Y_ee（与 box 同向对齐时掌心正对箱面）。
+- 右手末端 ee_right：位于箱体 -Y 侧，掌心法向为 +Y_ee（与 box 同向对齐时掌心正对箱面）。
+"""
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import math
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
 from interfaces import BoxDetection, DualArmTargets
 
 
-class GraspPointGenerator:
-    """生成预抱、闭合、抬升、调向与落台阶段的 DualArmTargets。"""
+def rot_z(yaw_rad: float) -> np.ndarray:
+    """绕 Z 轴旋转 yaw_rad（弧度）的 3x3 旋转矩阵。"""
+    c = math.cos(yaw_rad)
+    s = math.sin(yaw_rad)
+    return np.array(
+        [
+            [c, -s, 0.0],
+            [s, c, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
 
-    def __init__(self, control_config: Optional[Dict[str, Any]] = None) -> None:
-        self.config = control_config or {}
+
+def make_transform(R: np.ndarray, t: Sequence[float]) -> np.ndarray:
+    """由 3x3 旋转矩阵与 3D 平移向量构建 4x4 齐次变换矩阵。"""
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = np.asarray(R, dtype=np.float64).reshape(3, 3)
+    T[:3, 3] = np.asarray(t, dtype=np.float64).reshape(3)
+    return T
+
+
+def pose_to_transform(x: float, y: float, z: float, yaw_rad: float) -> np.ndarray:
+    """由平面位姿 (x, y, z, yaw) 构建 4x4 齐次变换矩阵 T_world_frame。"""
+    return make_transform(rot_z(yaw_rad), [x, y, z])
+
+
+class GraspPointGenerator:
+    """生成预抱、闭合、抬升、调向、落台、撤臂与安全收臂阶段的 DualArmTargets。"""
+
+    def __init__(
+        self,
+        scene_config: Optional[Dict[str, Any]] = None,
+        control_config: Optional[Dict[str, Any]] = None,
+        R_ee_left_offset: Optional[np.ndarray] = None,
+        R_ee_right_offset: Optional[np.ndarray] = None,
+    ) -> None:
+        self.scene_config = scene_config or {}
+        self.control_config = control_config or {}
+
+        frame_cfg = self.scene_config.get("frame_conventions", {})
+        self.grasp_span_axis: str = str(frame_cfg.get("grasp_span_axis", "L")).upper()
+
+        plan_cfg = self.control_config.get("planning", {})
+        ctrl_cfg = self.control_config.get("control", {})
+        self.pre_grasp_offset_m: float = float(plan_cfg.get("pre_grasp_offset_m", 0.08))
+        self.palm_contact_offset_m: float = float(plan_cfg.get("palm_contact_offset_m", 0.005))
+        self.grasp_squeeze_m: float = float(plan_cfg.get("grasp_squeeze_m", 0.008))
+        self.grasp_z_offset_m: float = float(plan_cfg.get("grasp_z_offset_m", 0.0))
+        self.lift_height_m: float = float(plan_cfg.get("lift_height_m", 0.12))
+        self.place_hover_height_m: float = float(plan_cfg.get("place_hover_height_m", 0.10))
+        self.release_retreat_offset_m: float = float(plan_cfg.get("release_retreat_offset_m", 0.10))
+        self.close_duration_s: float = float(ctrl_cfg.get("interp_close_duration_s", 1.2))
+        self.lift_duration_s: float = float(ctrl_cfg.get("interp_lift_duration_s", 1.0))
+
+        self.R_ee_left_offset = (
+            np.eye(3, dtype=np.float64)
+            if R_ee_left_offset is None
+            else np.asarray(R_ee_left_offset, dtype=np.float64).reshape(3, 3)
+        )
+        self.R_ee_right_offset = (
+            np.eye(3, dtype=np.float64)
+            if R_ee_right_offset is None
+            else np.asarray(R_ee_right_offset, dtype=np.float64).reshape(3, 3)
+        )
+
+    def _span_half_width(self, box_size: Sequence[float]) -> float:
+        """返回沿抓握夹持方向的箱体半宽（m）。box_size 为 [L, W, H]。"""
+        length_l = float(box_size[0])
+        width_w = float(box_size[1])
+        span = length_l if self.grasp_span_axis == "L" else width_w
+        return 0.5 * span
+
+    def _box_pair_world(
+        self,
+        center_world: Sequence[float],
+        yaw_world: float,
+        box_size: Sequence[float],
+        lateral_offset_m: float,
+        z_offset_m: Optional[float] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """在指定箱体位姿两侧生成世界系左右手末端目标位姿矩阵。"""
+        T_world_box = pose_to_transform(
+            float(center_world[0]),
+            float(center_world[1]),
+            float(center_world[2]),
+            float(yaw_world),
+        )
+        half_span = self._span_half_width(box_size)
+        z_off = self.grasp_z_offset_m if z_offset_m is None else float(z_offset_m)
+        y_dist = half_span + lateral_offset_m
+
+        T_box_left = make_transform(self.R_ee_left_offset, [0.0, y_dist, z_off])
+        T_box_right = make_transform(self.R_ee_right_offset, [0.0, -y_dist, z_off])
+        return T_world_box @ T_box_left, T_world_box @ T_box_right
 
     def make_pre_grasp_targets(self, detection: BoxDetection) -> DualArmTargets:
         """根据箱体位姿生成双侧外偏约 8 cm 的预抱目标（掌心相向）。"""
-        raise NotImplementedError("M3 待实现：预抱点生成（需结合 Day 2 锁定的箱体与末端局部坐标系）")
+        T_left, T_right = self._box_pair_world(
+            center_world=detection.center_world,
+            yaw_world=detection.yaw_world,
+            box_size=detection.box_size,
+            lateral_offset_m=self.pre_grasp_offset_m,
+        )
+        return DualArmTargets(
+            phase="PRE_GRASP",
+            frame="world",
+            T_frame_left=T_left,
+            T_frame_right=T_right,
+            duration_s=1.0,
+        )
 
     def make_close_targets(self, detection: BoxDetection) -> DualArmTargets:
-        """生成同步合拢至箱体左右接触面的目标。"""
-        raise NotImplementedError("M3 待实现：抱紧点生成")
+        """生成同步合拢至箱体左右接触面的目标（含微压紧量以建立稳定法向力）。"""
+        lateral = self.palm_contact_offset_m - self.grasp_squeeze_m
+        T_left, T_right = self._box_pair_world(
+            center_world=detection.center_world,
+            yaw_world=detection.yaw_world,
+            box_size=detection.box_size,
+            lateral_offset_m=lateral,
+        )
+        return DualArmTargets(
+            phase="GRASP_CLOSE",
+            frame="world",
+            T_frame_left=T_left,
+            T_frame_right=T_right,
+            duration_s=self.close_duration_s,
+        )
 
-    def make_lift_targets(self, current_left: np.ndarray, current_right: np.ndarray, lift_m: float = 0.12) -> DualArmTargets:
-        """生成沿世界系竖直抬升 10–15 cm 的双手目标。"""
-        raise NotImplementedError("M3 待实现：抬升目标生成")
+    def make_lift_targets(
+        self,
+        close_targets: DualArmTargets,
+        lift_m: Optional[float] = None,
+    ) -> DualArmTargets:
+        """生成沿世界系 +Z 竖直抬升 10–15 cm 的双手目标（保持合拢压紧）。"""
+        dz = self.lift_height_m if lift_m is None else float(lift_m)
+        T_left = np.array(close_targets.T_frame_left, dtype=np.float64, copy=True)
+        T_right = np.array(close_targets.T_frame_right, dtype=np.float64, copy=True)
+        T_left[2, 3] += dz
+        T_right[2, 3] += dz
+        return DualArmTargets(
+            phase="LIFT_BOX",
+            frame=close_targets.frame,
+            T_frame_left=T_left,
+            T_frame_right=T_right,
+            duration_s=self.lift_duration_s,
+        )
+
+    def make_align_place_targets(
+        self,
+        target_center_world: Sequence[float],
+        target_yaw_world: float,
+        box_size: Sequence[float],
+        hover_height_m: Optional[float] = None,
+    ) -> DualArmTargets:
+        """生成工作台目标区上方悬停并调正长边方向的目标。"""
+        hover = self.place_hover_height_m if hover_height_m is None else float(hover_height_m)
+        box_h = float(box_size[2])
+        box_center = [
+            float(target_center_world[0]),
+            float(target_center_world[1]),
+            float(target_center_world[2]) + 0.5 * box_h + hover,
+        ]
+        lateral = self.palm_contact_offset_m - self.grasp_squeeze_m
+        T_left, T_right = self._box_pair_world(
+            center_world=box_center,
+            yaw_world=target_yaw_world,
+            box_size=box_size,
+            lateral_offset_m=lateral,
+        )
+        return DualArmTargets(
+            phase="ALIGN_PLACE",
+            frame="world",
+            T_frame_left=T_left,
+            T_frame_right=T_right,
+            duration_s=1.2,
+        )
+
+    def make_lower_targets(
+        self,
+        target_center_world: Sequence[float],
+        target_yaw_world: float,
+        box_size: Sequence[float],
+        surface_z_m: float,
+    ) -> DualArmTargets:
+        """生成平稳落台至桌面支撑箱底的目标（保留轻微向下余量避免悬空）。"""
+        box_h = float(box_size[2])
+        box_center = [
+            float(target_center_world[0]),
+            float(target_center_world[1]),
+            float(surface_z_m) + 0.5 * box_h,
+        ]
+        lateral = self.palm_contact_offset_m - self.grasp_squeeze_m
+        T_left, T_right = self._box_pair_world(
+            center_world=box_center,
+            yaw_world=target_yaw_world,
+            box_size=box_size,
+            lateral_offset_m=lateral,
+        )
+        return DualArmTargets(
+            phase="LOWER_BOX",
+            frame="world",
+            T_frame_left=T_left,
+            T_frame_right=T_right,
+            duration_s=1.2,
+        )
+
+    def make_release_targets(
+        self,
+        lower_targets: DualArmTargets,
+        retreat_offset_m: Optional[float] = None,
+    ) -> DualArmTargets:
+        """松手撤臂：沿各自局部抓握方向对称向外张开并略微上提脱离碰撞。"""
+        offset = self.release_retreat_offset_m if retreat_offset_m is None else float(retreat_offset_m)
+        T_left = np.array(lower_targets.T_frame_left, dtype=np.float64, copy=True)
+        T_right = np.array(lower_targets.T_frame_right, dtype=np.float64, copy=True)
+
+        # 左右手连线从右手指向左手即 +Y_box 方向，即使带旋转也稳健
+        span_vec = T_left[:3, 3] - T_right[:3, 3]
+        norm = float(np.linalg.norm(span_vec))
+        axis = span_vec / norm if norm > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+
+        T_left[:3, 3] += axis * offset
+        T_right[:3, 3] -= axis * offset
+        return DualArmTargets(
+            phase="RELEASE_RETREAT",
+            frame=lower_targets.frame,
+            T_frame_left=T_left,
+            T_frame_right=T_right,
+            duration_s=0.8,
+        )
+
+    def make_safe_posture_targets(self, T_world_base: np.ndarray) -> DualArmTargets:
+        """生成空手返程与收尾安全收臂姿态（基于当前基座或 base 系定义）。"""
+        T_base_left = make_transform(self.R_ee_left_offset, [0.25, 0.24, 0.78])
+        T_base_right = make_transform(self.R_ee_right_offset, [0.25, -0.24, 0.78])
+        T_wb = np.asarray(T_world_base, dtype=np.float64).reshape(4, 4)
+        return DualArmTargets(
+            phase="SAFE_POSTURE",
+            frame="world",
+            T_frame_left=T_wb @ T_base_left,
+            T_frame_right=T_wb @ T_base_right,
+            duration_s=1.0,
+        )
