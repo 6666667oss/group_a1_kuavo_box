@@ -97,6 +97,9 @@ pytest -v
 # 4. 固定基准位单次完整任务演示与画中画录屏（自动输出 demo.mp4 / control_curves.png / events.json / frames）
 python -m experiments.run_single_demo --fixed-baseline --record-video --output-dir experiments/results/fixed_demo
 
+# 4b. 启动 MuJoCo 3D 实时交互可视化窗口观看完整任务全流程（支持鼠标旋转视角、--speed 倍速、--hold-end -1 停留查看）
+python -m experiments.run_single_demo --fixed-baseline --viewer --speed 1.0 --hold-end -1
+
 # 5. 确定性极限边界单次自定义演示（例如最大偏航 + 横偏组合）
 python -m experiments.run_single_demo --dx 0.015 --dy 0.11 --dyaw 20 --output-dir experiments/results/corner_demo
 

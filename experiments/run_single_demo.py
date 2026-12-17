@@ -28,6 +28,14 @@ def parse_args() -> argparse.Namespace:
         help="覆盖配置中的抓取辅助模式（none 纯物理 / gated_weld 门控辅助）",
     )
     parser.add_argument("--record-video", action="store_true", help="保存第三人称+head_cam画中画演示视频 demo.mp4")
+    parser.add_argument("--viewer", action="store_true", help="启动 MuJoCo 3D 实时交互可视化窗口观看全流程")
+    parser.add_argument("--speed", type=float, default=1.0, help="实时窗口播放倍速（默认 1.0 倍速）")
+    parser.add_argument(
+        "--hold-end",
+        type=float,
+        default=5.0,
+        help="任务结束后窗口停留秒数（默认 5.0 s；设为 -1 表示一直保留直到手动关闭）",
+    )
     parser.add_argument("--no-plot-curves", action="store_true", help="跳过自动生成 control_curves.png 诊断图")
     parser.add_argument(
         "--output-dir",
@@ -63,6 +71,9 @@ def main() -> None:
         record_video=bool(args.record_video),
         evidence_dir=args.output_dir,
         custom_offset=custom_offset,
+        live_viewer=bool(args.viewer),
+        realtime_scale=float(args.speed),
+        hold_at_end_s=float(args.hold_end),
     )
     outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg)
     rec = outcome.record

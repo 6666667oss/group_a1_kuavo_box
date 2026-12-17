@@ -6,6 +6,7 @@ import csv
 import json
 import math
 import subprocess
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -42,6 +43,9 @@ class EpisodeConfig:
     evidence_dir: Optional[Path] = None
     custom_offset: Optional[Tuple[float, float, float]] = None
     rerun_note: str = ""
+    live_viewer: bool = False
+    realtime_scale: float = 1.0
+    hold_at_end_s: float = 5.0
     max_sim_time_s: float = 95.0
 
 
@@ -144,6 +148,7 @@ def run_episode(
     env.load()
     video_writer: Optional[cv2.VideoWriter] = None
     video_path: Optional[Path] = None
+    viewer: Any = None
 
     try:
         reset_info = env.reset(
@@ -220,7 +225,28 @@ def run_episode(
         max_ticks = int(episode_cfg.max_sim_time_s / dt_s)
         assert env.model is not None and env.data is not None
 
+        if episode_cfg.live_viewer:
+            import mujoco.viewer
+
+            viewer = mujoco.viewer.launch_passive(env.model, env.data)
+            with viewer.lock():
+                viewer.cam.lookat[:] = [0.55, -0.55, 0.85]
+                viewer.cam.distance = 2.7
+                viewer.cam.azimuth = 132.0
+                viewer.cam.elevation = -24.0
+            viewer.sync()
+            print(
+                "[live_viewer] 已启动 MuJoCo 3D 交互窗口（鼠标左键旋转、右键平移、滚轮缩放，左侧 Camera 可切换 head_cam）",
+                flush=True,
+            )
+
+        step_wall_dt = dt_s / max(0.1, float(episode_cfg.realtime_scale))
+        next_wall_s = time.perf_counter()
+
         for tick in range(max_ticks):
+            if viewer is not None and not viewer.is_running():
+                print("[live_viewer] 用户已关闭可视化窗口，停止本次演示。", flush=True)
+                break
             rstate = env.get_robot_state()
             now_s = float(rstate["sim_time_s"])
             cur_base: StandPose = rstate["base_pose"]
@@ -560,6 +586,11 @@ def run_episode(
             if fsm.state != prev_state:
                 active_traj = None
                 last_release_hold_latched = False
+                if viewer is not None and fsm.transition_log:
+                    print(
+                        f"[t={now_s:5.2f}s] {prev_state.value} -> {fsm.state.value} | {fsm.transition_log[-1]['reason']}",
+                        flush=True,
+                    )
                 if fsm.state == TaskState.CLEAR_RACK and last_traj_arm_ref is not None:
                     gc.latch_hold_poses(rstate["T_world_base"], last_traj_arm_ref[0], last_traj_arm_ref[1])
                 elif fsm.state == TaskState.RETURN_HOME and fsm.current_arm_targets is not None:
@@ -616,10 +647,20 @@ def run_episode(
                 )
                 video_writer.write(frame_bgr)
 
+            if viewer is not None and (tick % 2 == 0 or fsm.state in (TaskState.DONE, TaskState.FAIL_SAFE)):
+                viewer.sync()
+
             if fsm.state in (TaskState.DONE, TaskState.FAIL_SAFE):
                 break
 
             env.step()
+            if viewer is not None:
+                next_wall_s += step_wall_dt
+                now_wall_s = time.perf_counter()
+                if next_wall_s > now_wall_s:
+                    time.sleep(next_wall_s - now_wall_s)
+                elif (now_wall_s - next_wall_s) > 0.15:
+                    next_wall_s = now_wall_s
         else:
             fsm.trigger_fail_safe("超过最大仿真总时长上限", env.sim_time_s)
 
@@ -776,6 +817,27 @@ def run_episode(
             }
             events_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
+        if viewer is not None and viewer.is_running():
+            viewer.sync()
+            hold_s = float(episode_cfg.hold_at_end_s)
+            if hold_s < 0.0:
+                print(
+                    f"[live_viewer] 全流程已完成（state={fsm.state.value}），窗口保持打开（手动关闭窗口即可退出）...",
+                    flush=True,
+                )
+                while viewer.is_running():
+                    viewer.sync()
+                    time.sleep(0.05)
+            elif hold_s > 0.0:
+                print(
+                    f"[live_viewer] 全流程已完成（state={fsm.state.value}），画面保留 {hold_s:.1f} s（可自由旋转查看或提前关闭）...",
+                    flush=True,
+                )
+                hold_start = time.perf_counter()
+                while viewer.is_running() and (time.perf_counter() - hold_start) < hold_s:
+                    viewer.sync()
+                    time.sleep(0.05)
+
         return EpisodeOutcome(
             record=record,
             final_state=fsm.state,
@@ -785,6 +847,11 @@ def run_episode(
             video_path=video_path,
         )
     finally:
+        if viewer is not None:
+            try:
+                viewer.close()
+            except Exception:
+                pass
         if video_writer is not None:
             video_writer.release()
         env.close()
