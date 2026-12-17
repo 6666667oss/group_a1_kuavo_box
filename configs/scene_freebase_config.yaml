@@ -91,7 +91,7 @@ workbench:
   position_world: [0.0, -1.50, 0.0]
   facing_yaw_rad: -1.5707963267948966
   stand_dist_m: 0.45
-  retreat_dist_m: 0.38
+  retreat_dist_m: 0.42
   surface_height_m: 0.80
   target_zone_size_m: [0.46, 0.36]
 

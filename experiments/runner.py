@@ -268,6 +268,9 @@ def run_episode(
         fb_retreat_raise_active: bool = False
         fb_retreat_raise_start_s: float = 0.0
         fb_retreat_q_start: Optional[np.ndarray] = None
+        fb_arm_fade_active: bool = False
+        fb_arm_fade_start_s: float = 0.0
+        fb_arm_fade_q_start: Optional[np.ndarray] = None
 
         max_ticks = int(episode_cfg.max_sim_time_s / dt_s)
         assert env.model is not None and env.data is not None
@@ -415,18 +418,36 @@ def run_episode(
                             arm_raised=True,
                             pos_tol_m=0.095,
                             yaw_tol_rad=0.14,
+                            back_only=True,
+                            settle_hold_s=0.20,
+                        )
+                        last_waypoint = cmd.base_target
+                elif fsm.state == TaskState.RETURN_HOME and fb_arm_fade_active:
+                    freebase_nav.stop(current_pose=cur_base)
+                    fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+                    if (now_s - fb_arm_fade_start_s) >= 0.45:
+                        fb_arm_fade_active = False
+                        freebase_nav.set_target(
+                            cmd.base_target,
+                            carrying=False,
+                            arm_raised=False,
+                            pos_tol_m=0.062,
+                            yaw_tol_rad=0.090,
                             back_only=False,
+                            smart_return=True,
                         )
                         last_waypoint = cmd.base_target
                 else:
                     if fsm.state == TaskState.CLEAR_RACK:
-                        c_flag, r_flag, p_tol, y_tol, b_only = True, True, 0.095, 0.14, True
+                        c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = True, True, 0.095, 0.14, True, None, False
                     elif fsm.state in (TaskState.TRANSPORT, TaskState.ALIGN_PLACE):
-                        c_flag, r_flag, p_tol, y_tol, b_only = True, True, 0.075, 0.12, False
+                        c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = True, True, 0.075, 0.12, False, None, False
                     elif fsm.state == TaskState.RELEASE_RETREAT:
-                        c_flag, r_flag, p_tol, y_tol, b_only = False, True, 0.095, 0.14, False
+                        c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = False, True, 0.095, 0.14, True, 0.20, False
+                    elif fsm.state == TaskState.RETURN_HOME:
+                        c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = False, False, 0.062, 0.090, False, None, True
                     else:
-                        c_flag, r_flag, b_only = False, False, False
+                        c_flag, r_flag, b_only, s_hold, sm_ret = False, False, False, None, False
                         p_tol = min(0.050, float(fsm.return_pos_tol_m) * 0.65)
                         y_tol = min(0.08, float(fsm.return_yaw_tol_rad) * 0.80)
 
@@ -441,6 +462,8 @@ def run_episode(
                             pos_tol_m=p_tol,
                             yaw_tol_rad=y_tol,
                             back_only=b_only,
+                            settle_hold_s=s_hold,
+                            smart_return=sm_ret,
                         )
                         last_waypoint = cmd.base_target
                     fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
@@ -506,6 +529,8 @@ def run_episode(
                 if env.is_freebase and fsm.state == TaskState.CLEAR_RACK and fb_tuck_active:
                     base_status.reached = False
                 if env.is_freebase and fsm.state == TaskState.RELEASE_RETREAT and fb_retreat_raise_active:
+                    base_status.reached = False
+                if env.is_freebase and fsm.state == TaskState.RETURN_HOME and fb_arm_fade_active:
                     base_status.reached = False
 
             # 3. 视觉感知 / 放置核验（仅在头部稳态后按需触发，严禁向正式在线通道泄漏真值）
@@ -772,7 +797,16 @@ def run_episode(
                 last_ik_q_right = ext_arm_q_14[7:].copy()
                 traj_finished = True
             elif env.is_freebase and fsm.state in (TaskState.RETURN_HOME, TaskState.SAFE_POSTURE):
-                ext_arm_q_14 = None
+                if fsm.state == TaskState.RETURN_HOME and fb_arm_fade_active and fb_arm_fade_q_start is not None:
+                    s_fade = quintic_interp(now_s - fb_arm_fade_start_s, 0.45)
+                    q_fade = fb_arm_fade_q_start * (1.0 - s_fade)
+                    # 中段叠加肩部自然微后摆，沿体侧垂直垂落避免前探擦桌
+                    back_arc = 0.42 * math.sin(math.pi * s_fade)
+                    q_fade[0] += back_arc
+                    q_fade[7] += back_arc
+                    ext_arm_q_14 = q_fade
+                else:
+                    ext_arm_q_14 = None
             elif (cmd.arm_targets is not None or cmd.hold_mode) or (
                 env.is_freebase and fsm.state == TaskState.VERIFY_RESULT and Tl_ref is not None
             ):
@@ -857,6 +891,8 @@ def run_episode(
                     fb_approach_phase = "idle"
                 if prev_state == TaskState.RELEASE_RETREAT:
                     fb_retreat_raise_active = False
+                if prev_state == TaskState.RETURN_HOME:
+                    fb_arm_fade_active = False
                 if viewer is not None and fsm.transition_log:
                     print(
                         f"[t={now_s:5.2f}s] {prev_state.value} -> {fsm.state.value} | {fsm.transition_log[-1]['reason']}",
@@ -884,6 +920,11 @@ def run_episode(
                     if env.is_freebase:
                         if len(fsm.waypoints) > 1:
                             fsm.waypoint_idx = len(fsm.waypoints) - 1
+                        fb_arm_fade_active = True
+                        fb_arm_fade_start_s = now_s
+                        fb_arm_fade_q_start = np.concatenate(
+                            [rstate["q_left_arm"], rstate["q_right_arm"]]
+                        ).astype(np.float64)
                         last_waypoint = None
                     elif fsm.current_arm_targets is not None:
                         gc.latch_hold_poses(
