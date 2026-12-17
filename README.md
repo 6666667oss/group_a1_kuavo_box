@@ -70,22 +70,23 @@ group_a1_kuavo_box/
 
 ---
 
-## 4. 环境安装与运行命令（模板，Day 2 锁定版本后补全）
+## 4. 环境安装与运行命令（已锁定环境：Python 3.10 + MuJoCo 3.2.7）
 
 ```bash
-# 1. 创建虚拟环境并安装依赖（Python 版本以教师锁定环境为准）
-python -m venv .venv
-# Windows PowerShell: .venv\Scripts\Activate.ps1
-# Linux/macOS: source .venv/bin/activate
+# 1. 创建独立 Conda 环境（推荐 Python 3.10，避开 Python 3.13/NumPy 2.x 兼容坑）
+conda create -p D:\conda-envs\kuavo_a1 python=3.10 -y
+# 或在队友电脑上使用环境名：conda create -n kuavo_a1 python=3.10 -y
+
+# 2. 安装精确锁定的依赖版本
 pip install -r requirements.txt
 
-# 2. 运行契约单元测试
-python -m unittest discover -s tests -v
+# 3. 运行全量契约、规划、控制与 MuJoCo 仿真闭环测试
+pytest -v
 
-# 3. 单次完整任务演示（开发调试可加 --debug-gt，正式验收必须使用相机视觉）
+# 4. 单次完整任务演示（开发调试可加 --debug-gt，正式验收必须使用相机视觉）
 python -m experiments.run_single_demo --config configs/scene_config.yaml
 
-# 4. 10 次随机扰动批跑与结果统计
+# 5. 10 次随机扰动批跑与结果统计
 python -m experiments.run_batch_trials --seeds configs/eval_seeds.yaml
 python -m experiments.analyze_results --input experiments/results/formal_trials.csv
 ```
@@ -100,6 +101,6 @@ python -m experiments.analyze_results --input experiments/results/formal_trials.
 - **数据隔离与真值用途**：正式模式（`formal_mode=True`）严禁规划器与控制器读取任何箱体真值；`debug_gt` 仅允许用于早期开发联调，评测真值仅在回合结束后用于离线误差核验。
 - **第三方模型与开源资源来源**：详见 [robots/MODEL_SOURCES.md](robots/MODEL_SOURCES.md)。
 - **抓取辅助与移动简化披露**：
-  - 当前默认抓取模式：`assistance_mode: none`（纯物理抱取，待 M4 实测后如实更新）。
-  - 当前默认移动模式：`official_gait`（待 M1/M4 Day 2–4 初测后如实更新）。
+  - 当前默认抓取模式：`assistance_mode: none`（纯物理抱取优先，预留 `gated_weld` 门控兜底）。
+  - 当前默认移动模式：`planar_3dof_base`（依据课程总计划书 §3.3/§4.1 允许的整体移动简化，保留人形外观、真实站位规划、头部相机与双臂完整自由度）。
 - **已知限制**：待第 2–3 周联调与 10 次批跑后如实汇总。

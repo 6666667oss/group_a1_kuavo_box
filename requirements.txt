@@ -1,9 +1,8 @@
-# 注意：Day 2 核对教师锁定的资源版本后，必须将下列依赖改为精确锁定版本号（==x.y.z）
-# 当前为任务书 §2.2 指定的初始核心依赖清单
-
-mujoco
-numpy
-opencv-python
-PyYAML
-matplotlib
-pytest
+# A1 组锁定运行环境（推荐 Python 3.10.x）
+# 与任务书附录 D 的 MuJoCo 3.2 系列一致，采用 NumPy 1.26.4 避开 NumPy 2.x ABI 冲突
+mujoco==3.2.7
+numpy==1.26.4
+opencv-python==4.10.0.84
+PyYAML==6.0.2
+matplotlib==3.9.2
+pytest==8.3.4

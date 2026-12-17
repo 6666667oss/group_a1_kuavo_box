@@ -1,19 +1,25 @@
-# 场景与相机参数配置（初始设计值，M1 在 Day 2–4 按实际 Kuavo 模型实测后冻结）
+# 场景与相机参数配置（已锁定局部坐标系契约，几何位置可按实际 Kuavo XML 微调）
 frozen: false
-version_tag: "draft-v0.1"
+version_tag: "v0.2-locked-conventions"
 
 units:
   length: "m"
   angle: "rad"
 
-# Day 2 联调必须在此确认并锁定的局部坐标系约定
+# 已锁定的局部坐标系约定（M1/M2/M3/M4 全组统一）
 frame_conventions:
-  box_local_axes: "TBD_Day2"   # 约定示例: "+X 长边朝向料架外/工作台, +Y 左侧抓面法向, +Z 顶面法向"
-  ee_left_palm_normal: "TBD_Day2"
-  ee_right_palm_normal: "TBD_Day2"
+  box_local_axes: "+X 短边前向(深度W=0.24m), +Y 长边左向(跨度L=0.34m), +Z 顶面竖直向上(H=0.18m)"
+  ee_left_palm_normal: "-Y_ee (X前指尖, Z向上, 右手系)"
+  ee_right_palm_normal: "+Y_ee (X前指尖, Z向上, 右手系)"
+  grasp_span_axis: "L"                 # 默认沿长边 L=0.34 m 方向夹持两侧面（支持 "L" 或 "W"）
 
 rack:
   position_world: [1.20, 0.0, 0.0]     # m
+  facing_yaw_rad: 0.0                  # 机器人面向料架的朝向（+X 方向）
+  front_edge_x_m: 0.90                 # 料架前缘 X 坐标（中心 1.20 - 半深 0.30）
+  half_width_y_m: 0.50                 # 料架半宽（用于立柱/通道碰撞筛查）
+  pillar_margin_m: 0.08                # 立柱额外安全边距
+  clear_rack_dist_m: 0.38              # 抬箱后沿料架法向直退安全距离
   pick_shelf_height_m: 0.80            # 约 0.75–0.85 m，匹配 Kuavo 腰胸高度
   num_levels: 2
 
@@ -25,15 +31,26 @@ blue_box:
 
 workbench:
   position_world: [0.0, -1.50, 0.0]    # m（相对料架保留无遮挡宽敞转运通道）
+  facing_yaw_rad: -1.5707963267948966  # 机器人面向工作台的朝向（-Y 方向，-pi/2）
+  stand_dist_m: 0.48                   # 工作台前标准站位距离
+  retreat_dist_m: 0.25                 # 放箱撤臂后基座后退距离
   surface_height_m: 0.78               # 约 0.75–0.80 m
   target_zone_size_m: [0.46, 0.36]     # 醒目放置框尺寸（长 × 宽）
+
+robot_workspace:
+  home_pose: [0.0, 0.0, 0.0]           # 起点 [x, y, yaw]
+  min_torso_rack_clearance_m: 0.28     # 机器人中心到料架前缘最小净空
+  shoulder_half_width_m: 0.22          # 双肩/双肘半宽（用于防碰筛查）
+  reach_x_range_m: [0.22, 0.65]        # base 局部系前方可达 X 范围
+  reach_y_abs_max_m: 0.48              # base 局部系横向最大可达 |Y|
+  reach_z_range_m: [0.55, 1.25]        # 世界系 Z 向双臂可达高度范围
 
 cameras:
   head_cam:
     name: "head_cam"
     width: 640
     height: 480
-    fovy_deg: 58.0                     # 待 Day 2 按实际 MJCF 相机参数锁定
+    fovy_deg: 58.0                     # 待 M1 接入 Kuavo MJCF 后核对锁定
     pitch_down_deg: 30.0               # 约 25°–35° 俯角
   aux_rack_cam:
     name: "aux_rack_cam"

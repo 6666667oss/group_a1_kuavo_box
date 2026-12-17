@@ -1,9 +1,9 @@
-# 任务规划、双臂控制与状态机参数（初始设计值，联调定型后锁定）
+# 任务规划、双臂控制与状态机参数
 frozen: false
-version_tag: "draft-v0.1"
+version_tag: "v0.2-m3-m4-ready"
 
 simulation:
-  control_dt_s: 0.01                   # Day 2 按教师模型控制周期实际值更新
+  control_dt_s: 0.01                   # 100 Hz 上层控制周期（可按 MJCF 调整）
 
 perception:
   hsv_lower: [100, 120, 60]            # 蓝色 HSV 下限（需按仿真光照微调）
@@ -15,13 +15,21 @@ perception:
 planning:
   stand_dist_range_m: [0.42, 0.52]     # 料架前候选站位距离范围
   pre_grasp_offset_m: 0.08             # 预抱点相对箱体两侧面各向外偏置约 8 cm
+  palm_contact_offset_m: 0.005         # 掌心贴合微偏置（防止碰撞体穿透过深）
+  grasp_squeeze_m: 0.008               # 抱紧阶段相对接触面的内收压紧量
+  grasp_z_offset_m: 0.0                # 抓点相对箱体中心高度的竖直偏移
   lift_height_m: 0.12                  # 竖直抬升目标（验收区间 0.10–0.15 m）
   lift_verify_range_m: [0.10, 0.15]
+  place_hover_height_m: 0.10           # 工作台目标区上方对正悬停高度
+  release_retreat_offset_m: 0.10       # 落台松手后沿两侧撤臂张开量
   place_settle_wait_s: 1.0             # 放稳后静置 1 s 再复核
   place_max_tilt_deg: 10.0             # 组内放置倾角阈值 < 10°
   return_pos_tol_m: 0.05               # 空手返程平面误差 <= 5 cm（组内暂定）
   return_yaw_tol_deg: 5.0              # 空手返程航向误差 <= 5°（组内暂定）
   return_settle_wait_s: 1.0
+  recheck_replan_pos_thresh_m: 0.06    # 到架复测若箱位偏差超 6 cm 触发重规划站位
+  recheck_replan_yaw_thresh_deg: 12.0  # 到架复测若偏航超 12° 触发重规划站位
+  contact_loss_grace_s: 0.5            # 搬运途中接触中断先停车复查，超时转 FAIL_SAFE
 
 retries:
   max_perceive_retries: 2              # 初识别最多额外重试 2 次
@@ -45,12 +53,22 @@ timeouts_s:
   SAFE_POSTURE: 5.0
 
 control:
-  base_mode: "official_gait"           # "official_gait" 或 "teacher_whole_body"
-  assistance_mode: "none"              # "none" 或教师统一辅助模式名称
+  # 按课程总计划书 §3.3/§4.1 自建 3-DOF 平面整体移动底座，隔离双臂控制；兼容切换 official_gait
+  base_mode: "planar_3dof_base"
+  # "none"（纯物理抱取优先）或 "gated_weld"（门控辅助兜底，需先闭合稳定且落台后自动解除）
+  assistance_mode: "none"
+  weld_eq_name: "box_grasp_weld"
   dls_lambda: 0.05                     # DLS-IK 阻尼系数
   ik_rot_weight: 0.5                   # 姿态误差与雅可比旋转行权重
   ik_max_iters: 30
   ik_step_clip_rad: 0.05
+  ik_pos_tol_m: 0.003
+  ik_rot_tol_rad: 0.03
+  min_hand_gap_m: 0.14                 # 双手最小安全间距（防左右掌互碰）
+  max_hand_gap_m: 0.65                 # 双手最大安全间距
   interp_close_duration_s: 1.2         # 预抱 -> 抱紧平滑插值时长
   interp_lift_duration_s: 1.0          # 抬升平滑插值时长
   min_contact_hold_s: 0.3              # 双侧接触持续确认时长
+  contact_force_thresh_n: 1.0          # 单侧手-箱有效接触法向力阈值（N）
+  table_support_force_thresh_n: 2.0    # 箱体-工作台有效支撑力阈值（N）
+  base_level_alpha: 0.25               # 持箱水平参考系 z 轴一阶低通滤波系数
