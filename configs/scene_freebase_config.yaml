@@ -1,0 +1,123 @@
+# 全真物理自由浮动底座场景与相机配置（Kuavo biped_s45 freejoint + 官方足底碰撞 + 50Hz ONNX 步态）
+frozen: false
+version_tag: "v0.5-kuavo-s45-freebase-rl"
+
+units:
+  length: "m"
+  angle: "rad"
+
+frame_conventions:
+  box_local_axes: "+X 短边前向(深度W=0.24m), +Y 长边左向(跨度L=0.34m), +Z 顶面竖直向上(H=0.18m)"
+  ee_left_palm_normal: "-Y_ee (X前指尖, Z向上, 右手系)"
+  ee_right_palm_normal: "+Y_ee (X前指尖, Z向上, 右手系)"
+  grasp_span_axis: "L"
+
+robot_model:
+  xml_path: "scene/factory_scene_freebase.xml"
+  physics_mode: "freebase_amp_rl"
+  policy_path: "robots/kuavo/policy_v45_amp.onnx"
+  base_body: "base_link"
+  base_freejoint: "base_freejoint"
+  weld_anchor_body: "zarm_l7_link"
+  left_arm_joints:
+    - "zarm_l1_joint"
+    - "zarm_l2_joint"
+    - "zarm_l3_joint"
+    - "zarm_l4_joint"
+    - "zarm_l5_joint"
+    - "zarm_l6_joint"
+    - "zarm_l7_joint"
+  right_arm_joints:
+    - "zarm_r1_joint"
+    - "zarm_r2_joint"
+    - "zarm_r3_joint"
+    - "zarm_r4_joint"
+    - "zarm_r5_joint"
+    - "zarm_r6_joint"
+    - "zarm_r7_joint"
+  head_joints: ["zhead_1_joint", "zhead_2_joint"]
+  left_leg_joints:
+    - "leg_l1_joint"
+    - "leg_l2_joint"
+    - "leg_l3_joint"
+    - "leg_l4_joint"
+    - "leg_l5_joint"
+    - "leg_l6_joint"
+  right_leg_joints:
+    - "leg_r1_joint"
+    - "leg_r2_joint"
+    - "leg_r3_joint"
+    - "leg_r4_joint"
+    - "leg_r5_joint"
+    - "leg_r6_joint"
+  left_foot_sole_site: "l_foot_sole"
+  right_foot_sole_site: "r_foot_sole"
+  left_ee_site: "ee_left"
+  right_ee_site: "ee_right"
+  left_palm_geoms: ["left_palm_geom"]
+  right_palm_geoms: ["right_palm_geom"]
+  box_body: "blue_box"
+  box_joint: "blue_box_freejoint"
+  box_geoms: ["blue_box_geom"]
+  workbench_geoms: ["workbench_top_geom"]
+  obstacle_geoms:
+    - "rack_post_fl"
+    - "rack_post_fr"
+    - "rack_post_bl"
+    - "rack_post_br"
+    - "rack_lower_shelf"
+    - "rack_pick_shelf"
+    - "workbench_top_geom"
+  arm_init_q_left: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  arm_init_q_right: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+rack:
+  position_world: [1.20, 0.0, 0.0]
+  facing_yaw_rad: 0.0
+  front_edge_x_m: 1.00
+  half_width_y_m: 0.50
+  pillar_margin_m: 0.08
+  clear_rack_dist_m: 0.42
+  pick_shelf_height_m: 0.82
+  num_levels: 2
+
+blue_box:
+  size_m: [0.34, 0.24, 0.18]
+  mass_kg: 1.0
+  rgba: [0.08, 0.32, 0.92, 1.0]
+  friction: [1.8, 0.25, 0.05]
+
+workbench:
+  position_world: [0.0, -1.50, 0.0]
+  facing_yaw_rad: -1.5707963267948966
+  stand_dist_m: 0.45
+  retreat_dist_m: 0.38
+  surface_height_m: 0.80
+  target_zone_size_m: [0.46, 0.36]
+
+robot_workspace:
+  home_pose: [0.0, 0.0, 0.0]
+  min_torso_rack_clearance_m: 0.18
+  shoulder_half_width_m: 0.29
+  reach_x_range_m: [0.22, 0.58]
+  reach_y_abs_max_m: 0.48
+  reach_z_range_m: [0.55, 1.30]
+
+cameras:
+  head_cam:
+    name: "head_cam"
+    width: 640
+    height: 480
+    fovy_deg: 58.0
+    pitch_down_deg: 32.0
+  aux_rack_cam:
+    name: "aux_rack_cam"
+    enabled: true
+    width: 640
+    height: 480
+    fovy_deg: 58.0
+
+perturbation_bounds:
+  dx_m: [-0.06, 0.06]
+  dy_m: [-0.12, 0.12]
+  dyaw_deg: [-20.0, 20.0]

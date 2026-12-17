@@ -17,9 +17,10 @@ import yaml
 
 from control.base_controller import BaseController
 from control.dual_arm_ik import DualArmIK
+from control.freebase_navigator import FreebaseNavigator
 from control.gait_controller import BipedalGaitController
 from control.grasp_controller import GraspController
-from control.trajectory import DualArmTrajectory
+from control.trajectory import DualArmTrajectory, quintic_interp
 from interfaces import BoxDetection, GraspFeedback, StandPose, TrialRecord
 from perception.box_detector import BoxDetector
 from perception.camera_utils import compute_intrinsics_from_fovy, project_world_to_pixel
@@ -44,10 +45,27 @@ class EpisodeConfig:
     evidence_dir: Optional[Path] = None
     custom_offset: Optional[Tuple[float, float, float]] = None
     rerun_note: str = ""
+    physics_mode: str = "planar"
     live_viewer: bool = False
     realtime_scale: float = 1.0
     hold_at_end_s: float = 5.0
-    max_sim_time_s: float = 95.0
+    max_sim_time_s: float = 120.0
+
+
+_FREEBASE_Q_READY_14 = np.array(
+    [
+        0.45, 0.16, -0.10, -2.05, 0.0, 0.0, 0.0,
+        0.45, -0.16, 0.10, -2.05, 0.0, 0.0, 0.0,
+    ],
+    dtype=np.float64,
+)
+_FREEBASE_Q_RETREAT_14 = np.array(
+    [
+        0.15, 0.48, -0.15, -2.05, 0.0, 0.0, 0.0,
+        0.15, -0.48, 0.15, -2.05, 0.0, 0.0, 0.0,
+    ],
+    dtype=np.float64,
+)
 
 
 @dataclass
@@ -173,18 +191,25 @@ def run_episode(
         fsm = TaskStateMachine(control_config=ctrl_cfg, formal_mode=formal_mode, scene_config=scene_cfg)
         fsm.reset(now_s=0.0, home_pose=home_pose)
 
-        base_ctrl = BaseController(
-            mode=str(ctrl_cfg.get("control", {}).get("base_mode", "planar_3dof_base")),
-            control_config=ctrl_cfg,
-        )
-        base_ctrl.reset(current_pose=home_pose)
+        base_ctrl: Optional[BaseController] = None
+        freebase_nav: Optional[FreebaseNavigator] = None
+        gait_ctrl: Optional[BipedalGaitController] = None
+        if env.is_freebase:
+            freebase_nav = FreebaseNavigator(control_config=ctrl_cfg)
+            freebase_nav.reset(current_pose=home_pose)
+        else:
+            base_ctrl = BaseController(
+                mode=str(ctrl_cfg.get("control", {}).get("base_mode", "planar_3dof_base")),
+                control_config=ctrl_cfg,
+            )
+            base_ctrl.reset(current_pose=home_pose)
+            gait_ctrl = BipedalGaitController(control_config=ctrl_cfg)
+            gait_ctrl.reset()
 
         ik = DualArmIK(control_config=ctrl_cfg, left_joint_names=left_joints, right_joint_names=right_joints)
         gc = GraspController(control_config=ctrl_cfg)
         gc.reset()
 
-        gait_ctrl = BipedalGaitController(control_config=ctrl_cfg)
-        gait_ctrl.reset()
         prev_base_pose: StandPose = home_pose
 
         detector = BoxDetector(control_config=ctrl_cfg, scene_config=scene_cfg)
@@ -216,6 +241,9 @@ def run_episode(
         offline_lift_heights: List[float] = []
         offline_transport_min_z: Optional[float] = None
         offline_transport_max_tilt_deg: float = 0.0
+        min_base_height_m: float = float("inf")
+        max_base_tilt_deg: float = 0.0
+        foot_force_samples: List[float] = []
 
         active_traj: Optional[DualArmTrajectory] = None
         last_traj_arm_ref: Optional[tuple[np.ndarray, np.ndarray]] = None
@@ -226,6 +254,20 @@ def run_episode(
         last_perceive_attempt_time: float = -1.0
         verify_done_sent: bool = False
         last_head_rgb: Optional[np.ndarray] = None
+
+        last_ik_q_left: Optional[np.ndarray] = None
+        last_ik_q_right: Optional[np.ndarray] = None
+        fb_approach_phase: str = "idle"
+        fb_raise_start_s: float = 0.0
+        fb_raise_q_start: Optional[np.ndarray] = None
+        fb_tuck_active: bool = False
+        fb_tuck_start_s: float = 0.0
+        fb_tuck_bl0: Optional[np.ndarray] = None
+        fb_tuck_br0: Optional[np.ndarray] = None
+        fb_tuck_dx: float = 0.0
+        fb_retreat_raise_active: bool = False
+        fb_retreat_raise_start_s: float = 0.0
+        fb_retreat_q_start: Optional[np.ndarray] = None
 
         max_ticks = int(episode_cfg.max_sim_time_s / dt_s)
         assert env.model is not None and env.data is not None
@@ -255,6 +297,18 @@ def run_episode(
             rstate = env.get_robot_state()
             now_s = float(rstate["sim_time_s"])
             cur_base: StandPose = rstate["base_pose"]
+            base_h_m = float(rstate.get("base_height_m", 0.85))
+            base_tilt_deg = float(rstate.get("base_tilt_deg", 0.0))
+            foot_fz_n = float(rstate.get("foot_ground_force_n", 0.0))
+            min_base_height_m = min(min_base_height_m, base_h_m)
+            max_base_tilt_deg = max(max_base_tilt_deg, base_tilt_deg)
+            if env.is_freebase:
+                foot_force_samples.append(foot_fz_n)
+                if fsm.state not in (TaskState.DONE, TaskState.FAIL_SAFE) and (base_h_m < 0.55 or base_tilt_deg > 45.0):
+                    fsm.trigger_fail_safe(
+                        f"真物理双足失稳摔倒 (height={base_h_m:.3f}m, tilt={base_tilt_deg:.1f}deg)",
+                        now_s,
+                    )
             cmd = fsm.get_command()
 
             # 1. 头部主动注视俯仰角设置
@@ -263,60 +317,196 @@ def run_episode(
                 target_pitch = recheck_pitch
             elif fsm.state == TaskState.VERIFY_RESULT:
                 target_pitch = verify_pitch
-            env.set_head_ctrl(yaw=0.0, pitch=target_pitch)
+            if not env.is_freebase:
+                env.set_head_ctrl(yaw=0.0, pitch=target_pitch)
 
             # 2. 底座非阻塞控制与状态反馈
-            if cmd.stop_base or cmd.base_target is None:
-                base_ctrl.stop(current_pose=cur_base)
-                last_waypoint = None
-            else:
-                carrying_now = fsm.state in (TaskState.CLEAR_RACK, TaskState.TRANSPORT, TaskState.ALIGN_PLACE)
-                if last_waypoint is None or (
-                    math.hypot(last_waypoint.x - cmd.base_target.x, last_waypoint.y - cmd.base_target.y) > 1e-4
-                    or abs(wrap_angle_rad(last_waypoint.yaw - cmd.base_target.yaw)) > 1e-4
-                ):
-                    base_ctrl.set_target(cmd.base_target, carrying=carrying_now)
-                    last_waypoint = cmd.base_target
-                step_base = base_ctrl.compute_step_ctrl(cur_base, dt_s)
-                env.set_base_ctrl(step_base[0], step_base[1], step_base[2])
+            fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+            fb_approach_arm_cmd: Optional[np.ndarray] = None
+            if env.is_freebase:
+                assert freebase_nav is not None
+                body_vx_now = float(rstate.get("base_body_vx", 0.0))
+                if cmd.stop_base or cmd.base_target is None:
+                    freebase_nav.stop(current_pose=cur_base)
+                    last_waypoint = None
+                elif fsm.state == TaskState.APPROACH_RACK:
+                    if fb_approach_phase == "idle":
+                        fb_approach_phase = "pre_stand"
+                        pre_tgt = StandPose(
+                            x=cmd.base_target.x - 0.30 * math.cos(cmd.base_target.yaw),
+                            y=cmd.base_target.y - 0.30 * math.sin(cmd.base_target.yaw),
+                            yaw=cmd.base_target.yaw,
+                        )
+                        freebase_nav.set_target(
+                            pre_tgt,
+                            carrying=False,
+                            arm_raised=False,
+                            pos_tol_m=0.055,
+                            yaw_tol_rad=0.09,
+                        )
+                        last_waypoint = cmd.base_target
+                    if fb_approach_phase == "pre_stand":
+                        fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
+                            cur_base, now_s, body_vx_mps=body_vx_now
+                        )
+                        pre_st = freebase_nav.get_status(cur_base, now_s - fsm.state_enter_time_s)
+                        if pre_st.reached:
+                            fb_approach_phase = "raise"
+                            fb_raise_start_s = now_s
+                            fb_raise_q_start = np.concatenate(
+                                [rstate["q_left_arm"], rstate["q_right_arm"]]
+                            ).astype(np.float64)
+                            freebase_nav.stop(current_pose=cur_base)
+                            fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+                    elif fb_approach_phase == "raise":
+                        fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+                        assert fb_raise_q_start is not None
+                        s_raise = quintic_interp(now_s - fb_raise_start_s, 0.8)
+                        fb_approach_arm_cmd = fb_raise_q_start + s_raise * (_FREEBASE_Q_READY_14 - fb_raise_q_start)
+                        if (now_s - fb_raise_start_s) >= 0.85:
+                            fb_approach_phase = "final"
+                            freebase_nav.set_target(
+                                cmd.base_target,
+                                carrying=False,
+                                arm_raised=True,
+                                pos_tol_m=0.050,
+                                yaw_tol_rad=0.08,
+                            )
+                            last_waypoint = cmd.base_target
+                    else:  # fb_approach_phase == "final"
+                        fb_approach_arm_cmd = _FREEBASE_Q_READY_14.copy()
+                        if last_waypoint is None or (
+                            math.hypot(last_waypoint.x - cmd.base_target.x, last_waypoint.y - cmd.base_target.y) > 1e-4
+                            or abs(wrap_angle_rad(last_waypoint.yaw - cmd.base_target.yaw)) > 1e-4
+                        ):
+                            freebase_nav.set_target(
+                                cmd.base_target,
+                                carrying=False,
+                                arm_raised=True,
+                                pos_tol_m=0.050,
+                                yaw_tol_rad=0.08,
+                            )
+                            last_waypoint = cmd.base_target
+                        fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
+                            cur_base, now_s, body_vx_mps=body_vx_now
+                        )
+                elif fsm.state == TaskState.CLEAR_RACK and fb_tuck_active:
+                    freebase_nav.stop(current_pose=cur_base)
+                    fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+                    if (now_s - fb_tuck_start_s) >= 1.25:
+                        fb_tuck_active = False
+                        freebase_nav.set_target(
+                            cmd.base_target,
+                            carrying=True,
+                            arm_raised=True,
+                            pos_tol_m=0.095,
+                            yaw_tol_rad=0.14,
+                            back_only=True,
+                        )
+                        last_waypoint = cmd.base_target
+                elif fsm.state == TaskState.RELEASE_RETREAT and fb_retreat_raise_active:
+                    freebase_nav.stop(current_pose=cur_base)
+                    fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+                    if (now_s - fb_retreat_raise_start_s) >= 0.65:
+                        fb_retreat_raise_active = False
+                        freebase_nav.set_target(
+                            cmd.base_target,
+                            carrying=False,
+                            arm_raised=True,
+                            pos_tol_m=0.095,
+                            yaw_tol_rad=0.14,
+                            back_only=False,
+                        )
+                        last_waypoint = cmd.base_target
+                else:
+                    if fsm.state == TaskState.CLEAR_RACK:
+                        c_flag, r_flag, p_tol, y_tol, b_only = True, True, 0.095, 0.14, True
+                    elif fsm.state in (TaskState.TRANSPORT, TaskState.ALIGN_PLACE):
+                        c_flag, r_flag, p_tol, y_tol, b_only = True, True, 0.075, 0.12, False
+                    elif fsm.state == TaskState.RELEASE_RETREAT:
+                        c_flag, r_flag, p_tol, y_tol, b_only = False, True, 0.095, 0.14, False
+                    else:
+                        c_flag, r_flag, b_only = False, False, False
+                        p_tol = min(0.050, float(fsm.return_pos_tol_m) * 0.65)
+                        y_tol = min(0.08, float(fsm.return_yaw_tol_rad) * 0.80)
 
-            # 2b. 12-DOF 下肢无打滑步态规划与 6-DOF 腿部 IK 实时伺服
-            vx_w = (cur_base.x - prev_base_pose.x) / dt_s if tick > 0 else 0.0
-            vy_w = (cur_base.y - prev_base_pose.y) / dt_s if tick > 0 else 0.0
-            wz = wrap_angle_rad(cur_base.yaw - prev_base_pose.yaw) / dt_s if tick > 0 else 0.0
-            cy, sy = math.cos(cur_base.yaw), math.sin(cur_base.yaw)
-            vx_body = cy * vx_w + sy * vy_w
-            vy_body = -sy * vx_w + cy * vy_w
-            q_leg_l, q_leg_r = gait_ctrl.step(
-                vx_body=vx_body,
-                vy_body=vy_body,
-                omega_z=wz,
-                dt_s=dt_s,
-                carrying=fsm.carrying_box,
-            )
-            env.set_leg_ctrl(q_leg_l, q_leg_r)
+                    if last_waypoint is None or (
+                        math.hypot(last_waypoint.x - cmd.base_target.x, last_waypoint.y - cmd.base_target.y) > 1e-4
+                        or abs(wrap_angle_rad(last_waypoint.yaw - cmd.base_target.yaw)) > 1e-4
+                    ):
+                        freebase_nav.set_target(
+                            cmd.base_target,
+                            carrying=c_flag,
+                            arm_raised=r_flag,
+                            pos_tol_m=p_tol,
+                            yaw_tol_rad=y_tol,
+                            back_only=b_only,
+                        )
+                        last_waypoint = cmd.base_target
+                    fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
+                        cur_base, now_s, body_vx_mps=body_vx_now
+                    )
+            else:
+                assert base_ctrl is not None and gait_ctrl is not None
+                if cmd.stop_base or cmd.base_target is None:
+                    base_ctrl.stop(current_pose=cur_base)
+                    last_waypoint = None
+                else:
+                    carrying_now = fsm.state in (TaskState.CLEAR_RACK, TaskState.TRANSPORT, TaskState.ALIGN_PLACE)
+                    if last_waypoint is None or (
+                        math.hypot(last_waypoint.x - cmd.base_target.x, last_waypoint.y - cmd.base_target.y) > 1e-4
+                        or abs(wrap_angle_rad(last_waypoint.yaw - cmd.base_target.yaw)) > 1e-4
+                    ):
+                        base_ctrl.set_target(cmd.base_target, carrying=carrying_now)
+                        last_waypoint = cmd.base_target
+                    step_base = base_ctrl.compute_step_ctrl(cur_base, dt_s)
+                    env.set_base_ctrl(step_base[0], step_base[1], step_base[2])
+
+                # 2b. 12-DOF 下肢无打滑步态规划与 6-DOF 腿部 IK 实时伺服
+                vx_w = (cur_base.x - prev_base_pose.x) / dt_s if tick > 0 else 0.0
+                vy_w = (cur_base.y - prev_base_pose.y) / dt_s if tick > 0 else 0.0
+                wz = wrap_angle_rad(cur_base.yaw - prev_base_pose.yaw) / dt_s if tick > 0 else 0.0
+                cy, sy = math.cos(cur_base.yaw), math.sin(cur_base.yaw)
+                vx_body = cy * vx_w + sy * vy_w
+                vy_body = -sy * vx_w + cy * vy_w
+                q_leg_l, q_leg_r = gait_ctrl.step(
+                    vx_body=vx_body,
+                    vy_body=vy_body,
+                    omega_z=wz,
+                    dt_s=dt_s,
+                    carrying=fsm.carrying_box,
+                )
+                env.set_leg_ctrl(q_leg_l, q_leg_r)
             prev_base_pose = cur_base
 
             base_status = None
             if cmd.base_target is not None:
+                active_nav = freebase_nav if env.is_freebase else base_ctrl
+                assert active_nav is not None
                 if cmd.stop_base or last_waypoint is None:
-                    base_status = base_ctrl.get_status(
+                    base_status = active_nav.get_status(
                         current_pose=cur_base,
                         elapsed_s=(now_s - fsm.state_enter_time_s),
                         collision_detected=bool(rstate["collision_detected"]),
                     )
                 else:
-                    base_status = base_ctrl.get_status(
+                    base_status = active_nav.get_status(
                         current_pose=cur_base,
                         elapsed_s=(now_s - fsm.state_enter_time_s),
                         collision_detected=bool(rstate["collision_detected"]),
                     )
-                    # 防止刚切换路点时 target 尚未对齐而误报 reached
+                    # 防止刚切换路点时或自由浮动前期端臂/贴胸收紧期间误报 reached
                     if (
                         math.hypot(last_waypoint.x - cmd.base_target.x, last_waypoint.y - cmd.base_target.y) > 1e-4
                         or abs(wrap_angle_rad(last_waypoint.yaw - cmd.base_target.yaw)) > 1e-4
                     ):
                         base_status.reached = False
+                if env.is_freebase and fsm.state == TaskState.APPROACH_RACK and fb_approach_phase != "final":
+                    base_status.reached = False
+                if env.is_freebase and fsm.state == TaskState.CLEAR_RACK and fb_tuck_active:
+                    base_status.reached = False
+                if env.is_freebase and fsm.state == TaskState.RELEASE_RETREAT and fb_retreat_raise_active:
+                    base_status.reached = False
 
             # 3. 视觉感知 / 放置核验（仅在头部稳态后按需触发，严禁向正式在线通道泄漏真值）
             det: Optional[BoxDetection] = None
@@ -507,12 +697,28 @@ def run_episode(
                 verify_done_sent = False
 
             # 4. 双臂参考轨迹与持箱随动控制（严禁在底座移动中丢失双臂随动更新）
+            if env.is_freebase and fsm.state == TaskState.CLEAR_RACK and fb_tuck_active:
+                if fb_tuck_bl0 is not None and fb_tuck_br0 is not None:
+                    s_tuck = quintic_interp(now_s - fb_tuck_start_s, 1.2)
+                    T_bl_upd = fb_tuck_bl0.copy()
+                    T_br_upd = fb_tuck_br0.copy()
+                    T_bl_upd[0, 3] += s_tuck * fb_tuck_dx
+                    T_br_upd[0, 3] += s_tuck * fb_tuck_dx
+                    gc.T_base_left_hold = T_bl_upd
+                    gc.T_base_right_hold = T_br_upd
+
             traj_finished = False
             ik_converged = True
             l_err = 0.0
             r_err = 0.0
 
-            if cmd.hold_mode and gc.T_base_left_hold is not None and gc.T_base_right_hold is not None:
+            if env.is_freebase and fsm.state in (TaskState.RETURN_HOME, TaskState.SAFE_POSTURE):
+                Tl_ref, Tr_ref = None, None
+                traj_finished = True
+            elif cmd.hold_mode and gc.T_base_left_hold is not None and gc.T_base_right_hold is not None:
+                Tl_ref, Tr_ref = gc.compute_hold_targets(rstate["T_world_base"])
+                traj_finished = True
+            elif env.is_freebase and fsm.state == TaskState.VERIFY_RESULT and gc.T_base_left_hold is not None and gc.T_base_right_hold is not None:
                 Tl_ref, Tr_ref = gc.compute_hold_targets(rstate["T_world_base"])
                 traj_finished = True
             elif cmd.arm_targets is not None:
@@ -542,14 +748,53 @@ def run_episode(
             else:
                 Tl_ref, Tr_ref = None, None
 
-            if cmd.arm_targets is not None or cmd.hold_mode:
+            ext_arm_q_14: Optional[np.ndarray] = None
+            if env.is_freebase and fsm.state == TaskState.APPROACH_RACK and fb_approach_arm_cmd is not None:
+                ext_arm_q_14 = fb_approach_arm_cmd.astype(np.float64)
+                last_ik_q_left = ext_arm_q_14[:7].copy()
+                last_ik_q_right = ext_arm_q_14[7:].copy()
+            elif env.is_freebase and fsm.state == TaskState.RECHECK:
+                ext_arm_q_14 = _FREEBASE_Q_READY_14.copy()
+                last_ik_q_left = ext_arm_q_14[:7].copy()
+                last_ik_q_right = ext_arm_q_14[7:].copy()
+            elif env.is_freebase and fsm.state == TaskState.RELEASE_RETREAT and fsm._release_arms_done:
+                if fb_retreat_raise_active and fb_retreat_q_start is not None:
+                    s_ret = quintic_interp(now_s - fb_retreat_raise_start_s, 0.60)
+                    ext_arm_q_14 = fb_retreat_q_start + s_ret * (_FREEBASE_Q_RETREAT_14 - fb_retreat_q_start)
+                else:
+                    ext_arm_q_14 = _FREEBASE_Q_RETREAT_14.copy()
+                last_ik_q_left = ext_arm_q_14[:7].copy()
+                last_ik_q_right = ext_arm_q_14[7:].copy()
+                traj_finished = True
+            elif env.is_freebase and fsm.state == TaskState.VERIFY_RESULT:
+                ext_arm_q_14 = _FREEBASE_Q_RETREAT_14.copy()
+                last_ik_q_left = ext_arm_q_14[:7].copy()
+                last_ik_q_right = ext_arm_q_14[7:].copy()
+                traj_finished = True
+            elif env.is_freebase and fsm.state in (TaskState.RETURN_HOME, TaskState.SAFE_POSTURE):
+                ext_arm_q_14 = None
+            elif (cmd.arm_targets is not None or cmd.hold_mode) or (
+                env.is_freebase and fsm.state == TaskState.VERIFY_RESULT and Tl_ref is not None
+            ):
                 assert Tl_ref is not None and Tr_ref is not None
                 last_traj_arm_ref = (Tl_ref.copy(), Tr_ref.copy())
-                ik_res = ik.solve(env.model, env.data, Tl_ref, Tr_ref)
+                ik_res = ik.solve(
+                    env.model,
+                    env.data,
+                    Tl_ref,
+                    Tr_ref,
+                    q_seed_left=last_ik_q_left,
+                    q_seed_right=last_ik_q_right,
+                )
                 ik_converged = ik_res.converged
                 l_err = ik_res.left_pos_err_m
                 r_err = ik_res.right_pos_err_m
-                env.set_arm_ctrl(ik_res.q_left, ik_res.q_right)
+                last_ik_q_left = ik_res.q_left.copy()
+                last_ik_q_right = ik_res.q_right.copy()
+                if env.is_freebase:
+                    ext_arm_q_14 = np.concatenate([ik_res.q_left, ik_res.q_right]).astype(np.float64)
+                else:
+                    env.set_arm_ctrl(ik_res.q_left, ik_res.q_right)
 
             # 5. 在线接触与状态反馈（正式模式禁止写入离线箱高真值）
             grasp_fb: GraspFeedback = gc.update_feedback(
@@ -608,22 +853,55 @@ def run_episode(
             if fsm.state != prev_state:
                 active_traj = None
                 last_release_hold_latched = False
+                if prev_state == TaskState.APPROACH_RACK:
+                    fb_approach_phase = "idle"
+                if prev_state == TaskState.RELEASE_RETREAT:
+                    fb_retreat_raise_active = False
                 if viewer is not None and fsm.transition_log:
                     print(
                         f"[t={now_s:5.2f}s] {prev_state.value} -> {fsm.state.value} | {fsm.transition_log[-1]['reason']}",
                         flush=True,
                     )
+                if env.is_freebase and fsm.state == TaskState.PRE_GRASP:
+                    last_ik_q_left = rstate["q_left_arm"].copy()
+                    last_ik_q_right = rstate["q_right_arm"].copy()
                 if fsm.state == TaskState.CLEAR_RACK and last_traj_arm_ref is not None:
                     gc.latch_hold_poses(rstate["T_world_base"], last_traj_arm_ref[0], last_traj_arm_ref[1])
-                elif fsm.state == TaskState.RETURN_HOME and fsm.current_arm_targets is not None:
-                    gc.latch_hold_poses(
-                        rstate["T_world_base"],
-                        fsm.current_arm_targets.T_frame_left,
-                        fsm.current_arm_targets.T_frame_right,
-                    )
+                    if env.is_freebase:
+                        fb_tuck_active = True
+                        fb_tuck_start_s = now_s
+                        assert gc.T_base_left_hold is not None and gc.T_base_right_hold is not None
+                        fb_tuck_bl0 = gc.T_base_left_hold.copy()
+                        fb_tuck_br0 = gc.T_base_right_hold.copy()
+                        cur_xl = 0.5 * float(fb_tuck_bl0[0, 3] + fb_tuck_br0[0, 3])
+                        fb_tuck_dx = 0.27 - cur_xl
+                        last_waypoint = None
+                elif env.is_freebase and fsm.state == TaskState.TRANSPORT:
+                    if len(fsm.waypoints) > 1:
+                        fsm.waypoint_idx = len(fsm.waypoints) - 1
+                    last_waypoint = None
+                elif fsm.state == TaskState.RETURN_HOME:
+                    if env.is_freebase:
+                        if len(fsm.waypoints) > 1:
+                            fsm.waypoint_idx = len(fsm.waypoints) - 1
+                        last_waypoint = None
+                    elif fsm.current_arm_targets is not None:
+                        gc.latch_hold_poses(
+                            rstate["T_world_base"],
+                            fsm.current_arm_targets.T_frame_left,
+                            fsm.current_arm_targets.T_frame_right,
+                        )
 
             if fsm.state == TaskState.RELEASE_RETREAT and fsm._release_arms_done and not last_release_hold_latched:
-                if last_traj_arm_ref is not None:
+                if env.is_freebase:
+                    fb_retreat_raise_active = True
+                    fb_retreat_raise_start_s = now_s
+                    fb_retreat_q_start = np.concatenate(
+                        [rstate["q_left_arm"], rstate["q_right_arm"]]
+                    ).astype(np.float64)
+                    last_waypoint = None
+                    last_release_hold_latched = True
+                elif last_traj_arm_ref is not None:
                     gc.latch_hold_poses(rstate["T_world_base"], last_traj_arm_ref[0], last_traj_arm_ref[1])
                     last_release_hold_latched = True
 
@@ -679,7 +957,17 @@ def run_episode(
             if fsm.state in (TaskState.DONE, TaskState.FAIL_SAFE):
                 break
 
-            env.step()
+            if env.is_freebase:
+                env.step_freebase_control(
+                    cmd_vx=fb_vx,
+                    cmd_vy=fb_vy,
+                    cmd_wz=fb_wz,
+                    cmd_stance=fb_stance,
+                    head_target=(0.0, target_pitch),
+                    external_arm_q_14=ext_arm_q_14,
+                )
+            else:
+                env.step()
             if viewer is not None:
                 next_wall_s += step_wall_dt
                 now_wall_s = time.perf_counter()
@@ -806,6 +1094,10 @@ def run_episode(
             "return_pos_err_m": round(return_pos_err, 4),
             "return_yaw_err_deg": round(return_yaw_err_deg, 3),
             "perception_errors_m": [round(e, 5) for e in perception_errors_m],
+            "physics_mode": "freebase_amp_rl" if env.is_freebase else "planar_3dof_base",
+            "min_base_height_m": round(min_base_height_m, 4) if min_base_height_m < float("inf") else None,
+            "max_base_tilt_deg": round(max_base_tilt_deg, 2),
+            "mean_foot_ground_force_n": round(float(np.mean(foot_force_samples)), 1) if foot_force_samples else 0.0,
         }
 
         events_path: Optional[Path] = None

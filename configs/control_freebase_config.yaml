@@ -1,0 +1,94 @@
+# 全真物理自由浮动双足任务规划、ONNX RL 步态与双臂协同控制参数
+frozen: false
+version_tag: "v0.5-kuavo-s45-freebase-rl"
+
+simulation:
+  control_dt_s: 0.01                   # 100 Hz 上层规划与导航周期（每 5 个 0.002 s 物理步运行 1 次）
+  n_substeps: 5                        # 内部运行 500 Hz 力矩控制 + 50 Hz ONNX RL 步态
+
+perception:
+  hsv_lower: [100, 120, 60]
+  hsv_upper: [135, 255, 255]
+  min_mask_pixels: 300
+  target_center_err_mean_m: 0.015
+  target_center_err_max_m: 0.020
+
+planning:
+  stand_dist_range_m: [0.39, 0.43]
+  pre_grasp_offset_m: 0.08
+  palm_contact_offset_m: 0.005
+  grasp_squeeze_m: 0.036
+  grasp_z_offset_m: 0.0
+  lift_height_m: 0.18
+  lift_verify_range_m: [0.10, 0.15]
+  place_hover_height_m: 0.15
+  release_retreat_offset_m: 0.10
+  place_settle_wait_s: 1.0
+  place_max_tilt_deg: 10.0
+  return_pos_tol_m: 0.11
+  return_yaw_tol_deg: 7.0
+  return_settle_wait_s: 1.0
+  recheck_replan_pos_thresh_m: 0.08
+  recheck_replan_yaw_thresh_deg: 12.0
+  contact_loss_grace_s: 0.5
+  safe_posture_base_xyz: [0.24, 0.28, 0.98]
+
+retries:
+  max_perceive_retries: 2
+  max_replan_stand_retries: 1
+
+timeouts_s:
+  PERCEIVE_BOX: 6.0
+  PLAN_STAND: 3.0
+  APPROACH_RACK: 35.0
+  RECHECK: 6.0
+  PRE_GRASP: 8.0
+  GRASP_CLOSE: 6.0
+  LIFT_BOX: 6.0
+  CLEAR_RACK: 25.0
+  TRANSPORT: 55.0
+  ALIGN_PLACE: 12.0
+  LOWER_BOX: 8.0
+  RELEASE_RETREAT: 20.0
+  VERIFY_RESULT: 6.0
+  RETURN_HOME: 45.0
+  SAFE_POSTURE: 6.0
+
+base_motion:
+  nominal_lin_vel_mps: 0.40
+  nominal_yaw_vel_rps: 0.80
+  carrying_lin_vel_mps: 0.22
+  carrying_yaw_vel_rps: 0.45
+  reach_pos_tol_m: 0.065
+  reach_yaw_tol_rad: 0.10
+  freebase_settle_hold_s: 0.35
+  freebase_nominal_fwd_cmd: 0.24
+  freebase_carrying_fwd_cmd: 0.18
+  freebase_carrying_bck_cmd: -0.38
+  freebase_max_lat_cmd: 0.16
+  freebase_max_yaw_cmd: 0.65
+
+head_gaze:
+  perceive_pitch_rad: 0.08
+  recheck_pitch_rad: 0.42
+  verify_pitch_rad: 0.30
+
+control:
+  base_mode: "freebase_amp_rl"
+  assistance_mode: "none"
+  weld_eq_name: "box_grasp_weld"
+  dls_lambda: 0.05
+  ik_rot_weight: 0.5
+  ik_max_iters: 30
+  ik_step_clip_rad: 0.05
+  ik_pos_tol_m: 0.003
+  ik_rot_tol_rad: 0.03
+  min_hand_gap_m: 0.14
+  max_hand_gap_m: 0.65
+  interp_close_duration_s: 1.2
+  interp_lift_duration_s: 1.0
+  min_contact_hold_s: 0.3
+  contact_force_thresh_n: 1.0
+  table_support_force_thresh_n: 2.0
+  base_level_alpha: 0.20
+  arm_obs_isolation: false
