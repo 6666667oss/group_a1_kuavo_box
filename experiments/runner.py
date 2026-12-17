@@ -17,6 +17,7 @@ import yaml
 
 from control.base_controller import BaseController
 from control.dual_arm_ik import DualArmIK
+from control.gait_controller import BipedalGaitController
 from control.grasp_controller import GraspController
 from control.trajectory import DualArmTrajectory
 from interfaces import BoxDetection, GraspFeedback, StandPose, TrialRecord
@@ -182,6 +183,10 @@ def run_episode(
         gc = GraspController(control_config=ctrl_cfg)
         gc.reset()
 
+        gait_ctrl = BipedalGaitController(control_config=ctrl_cfg)
+        gait_ctrl.reset()
+        prev_base_pose: StandPose = home_pose
+
         detector = BoxDetector(control_config=ctrl_cfg, scene_config=scene_cfg)
         checker = PlaceChecker(scene_config=scene_cfg, control_config=ctrl_cfg)
 
@@ -274,6 +279,23 @@ def run_episode(
                     last_waypoint = cmd.base_target
                 step_base = base_ctrl.compute_step_ctrl(cur_base, dt_s)
                 env.set_base_ctrl(step_base[0], step_base[1], step_base[2])
+
+            # 2b. 12-DOF 下肢无打滑步态规划与 6-DOF 腿部 IK 实时伺服
+            vx_w = (cur_base.x - prev_base_pose.x) / dt_s if tick > 0 else 0.0
+            vy_w = (cur_base.y - prev_base_pose.y) / dt_s if tick > 0 else 0.0
+            wz = wrap_angle_rad(cur_base.yaw - prev_base_pose.yaw) / dt_s if tick > 0 else 0.0
+            cy, sy = math.cos(cur_base.yaw), math.sin(cur_base.yaw)
+            vx_body = cy * vx_w + sy * vy_w
+            vy_body = -sy * vx_w + cy * vy_w
+            q_leg_l, q_leg_r = gait_ctrl.step(
+                vx_body=vx_body,
+                vy_body=vy_body,
+                omega_z=wz,
+                dt_s=dt_s,
+                carrying=fsm.carrying_box,
+            )
+            env.set_leg_ctrl(q_leg_l, q_leg_r)
+            prev_base_pose = cur_base
 
             base_status = None
             if cmd.base_target is not None:
@@ -630,6 +652,10 @@ def run_episode(
                         round(float(gt_step["center_world"][1]), 4),
                         round(float(gt_step["center_world"][2]), 4),
                         round(float(gt_step["tilt_deg"]), 2),
+                        round(float(rstate["q_left_leg"][3]), 4),
+                        round(float(rstate["q_right_leg"][3]), 4),
+                        round(float(rstate["l_foot_sole_pos"][2]), 4),
+                        round(float(rstate["r_foot_sole_pos"][2]), 4),
                     ]
                 )
 
@@ -802,6 +828,10 @@ def run_episode(
                         "gt_box_y",
                         "gt_box_z",
                         "gt_box_tilt_deg",
+                        "left_knee_rad",
+                        "right_knee_rad",
+                        "left_foot_z_m",
+                        "right_foot_z_m",
                     ]
                 )
                 w.writerows(traj_rows)

@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import mujoco
 import numpy as np
 
+from control.gait_controller import BipedalGaitController
 from interfaces import StandPose
 
 DEFAULT_LEFT_ARM_JOINTS = (
@@ -38,6 +39,22 @@ DEFAULT_BASE_JOINTS = ("base_x", "base_y", "base_yaw")
 DEFAULT_BASE_ACTUATORS = ("act_base_x", "act_base_y", "act_base_yaw")
 DEFAULT_HEAD_JOINTS = ("zhead_1_joint", "zhead_2_joint")
 DEFAULT_HEAD_ACTUATORS = ("act_zhead_1_joint", "act_zhead_2_joint")
+DEFAULT_LEFT_LEG_JOINTS = (
+    "leg_l1_joint",
+    "leg_l2_joint",
+    "leg_l3_joint",
+    "leg_l4_joint",
+    "leg_l5_joint",
+    "leg_l6_joint",
+)
+DEFAULT_RIGHT_LEG_JOINTS = (
+    "leg_r1_joint",
+    "leg_r2_joint",
+    "leg_r3_joint",
+    "leg_r4_joint",
+    "leg_r5_joint",
+    "leg_r6_joint",
+)
 DEFAULT_ARM_INIT_Q_LEFT = (-0.55, 0.20, 0.0, -1.10, 0.0, 0.0, 0.0)
 DEFAULT_ARM_INIT_Q_RIGHT = (-0.55, -0.20, 0.0, -1.10, 0.0, 0.0, 0.0)
 
@@ -76,6 +93,10 @@ class FactoryEnv:
         self.right_arm_joint_names = tuple(rm_cfg.get("right_arm_joints", DEFAULT_RIGHT_ARM_JOINTS))
         self.head_joint_names = tuple(rm_cfg.get("head_joints", DEFAULT_HEAD_JOINTS))
         self.head_actuator_names = tuple(rm_cfg.get("head_actuators", DEFAULT_HEAD_ACTUATORS))
+        self.left_leg_joint_names = tuple(rm_cfg.get("left_leg_joints", DEFAULT_LEFT_LEG_JOINTS))
+        self.right_leg_joint_names = tuple(rm_cfg.get("right_leg_joints", DEFAULT_RIGHT_LEG_JOINTS))
+        self.left_foot_sole_site_name: str = str(rm_cfg.get("left_foot_sole_site", "l_foot_sole"))
+        self.right_foot_sole_site_name: str = str(rm_cfg.get("right_foot_sole_site", "r_foot_sole"))
         self.left_ee_site_name: str = str(rm_cfg.get("left_ee_site", "ee_left"))
         self.right_ee_site_name: str = str(rm_cfg.get("right_ee_site", "ee_right"))
         self.base_body_name: str = str(rm_cfg.get("base_body", "base_link"))
@@ -110,6 +131,13 @@ class FactoryEnv:
         self._right_act_ids: list[int] = []
         self._head_qpos_adrs: list[int] = []
         self._head_act_ids: list[int] = []
+        self._left_leg_qpos_adrs: list[int] = []
+        self._right_leg_qpos_adrs: list[int] = []
+        self._left_leg_act_ids: list[int] = []
+        self._right_leg_act_ids: list[int] = []
+        self._left_foot_site_id: int = -1
+        self._right_foot_site_id: int = -1
+        self._leg_init_q_left, self._leg_init_q_right = BipedalGaitController.nominal_standing_q()
         self._base_body_id: int = -1
         self._box_body_id: int = -1
         self._box_qpos_adr: int = -1
@@ -158,6 +186,13 @@ class FactoryEnv:
 
         self._head_qpos_adrs = [self._resolve_joint_adr(n) for n in self.head_joint_names]
         self._head_act_ids = [self._resolve_actuator_id(n) for n in self.head_actuator_names]
+
+        self._left_leg_qpos_adrs = [self._resolve_joint_adr(n) for n in self.left_leg_joint_names]
+        self._right_leg_qpos_adrs = [self._resolve_joint_adr(n) for n in self.right_leg_joint_names]
+        self._left_leg_act_ids = [self._resolve_actuator_id(f"act_{n}") for n in self.left_leg_joint_names]
+        self._right_leg_act_ids = [self._resolve_actuator_id(f"act_{n}") for n in self.right_leg_joint_names]
+        self._left_foot_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, self.left_foot_sole_site_name)
+        self._right_foot_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, self.right_foot_sole_site_name)
 
         self._base_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, self.base_body_name)
         self._box_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, self.box_body_name)
@@ -227,6 +262,14 @@ class FactoryEnv:
         for adr, aid in zip(self._head_qpos_adrs, self._head_act_ids):
             data.qpos[adr] = 0.0
             data.ctrl[aid] = 0.0
+
+        for adr, aid, val in zip(self._left_leg_qpos_adrs, self._left_leg_act_ids, self._leg_init_q_left):
+            data.qpos[adr] = float(val)
+            data.ctrl[aid] = float(val)
+
+        for adr, aid, val in zip(self._right_leg_qpos_adrs, self._right_leg_act_ids, self._leg_init_q_right):
+            data.qpos[adr] = float(val)
+            data.ctrl[aid] = float(val)
 
         # 默认关闭门控 weld 辅助约束
         eq_name = str(self.control_config.get("control", {}).get("weld_eq_name", "box_grasp_weld"))
@@ -378,6 +421,16 @@ class FactoryEnv:
         data.ctrl[self._head_act_ids[0]] = float(yaw)
         data.ctrl[self._head_act_ids[1]] = float(pitch)
 
+    def set_leg_ctrl(self, q_left_leg: Sequence[float], q_right_leg: Sequence[float]) -> None:
+        """仅更新左右 6-DOF 下肢执行器（共 12-DOF），严禁改写底座、双臂与头部。"""
+        _, data = self._require_loaded()
+        if len(q_left_leg) != len(self._left_leg_act_ids) or len(q_right_leg) != len(self._right_leg_act_ids):
+            raise ValueError("左右腿控制角维度与配置执行器数不一致")
+        for aid, val in zip(self._left_leg_act_ids, q_left_leg):
+            data.ctrl[aid] = float(val)
+        for aid, val in zip(self._right_leg_act_ids, q_right_leg):
+            data.ctrl[aid] = float(val)
+
     def step(self, ctrl: Optional[np.ndarray] = None, n_substeps: Optional[int] = None) -> float:
         """写入控制量（若提供）并推进一个上层控制周期，返回重置后相对仿真时间（s）。"""
         model, data = self._require_loaded()
@@ -485,6 +538,18 @@ class FactoryEnv:
             "T_world_ee_right": T_wr,
             "q_left": np.array([data.qpos[adr] for adr in self._left_qpos_adrs], dtype=np.float64),
             "q_right": np.array([data.qpos[adr] for adr in self._right_qpos_adrs], dtype=np.float64),
+            "q_left_leg": np.array([data.qpos[adr] for adr in self._left_leg_qpos_adrs], dtype=np.float64),
+            "q_right_leg": np.array([data.qpos[adr] for adr in self._right_leg_qpos_adrs], dtype=np.float64),
+            "l_foot_sole_pos": (
+                data.site_xpos[self._left_foot_site_id].copy()
+                if self._left_foot_site_id >= 0
+                else np.zeros(3, dtype=np.float64)
+            ),
+            "r_foot_sole_pos": (
+                data.site_xpos[self._right_foot_site_id].copy()
+                if self._right_foot_site_id >= 0
+                else np.zeros(3, dtype=np.float64)
+            ),
             "head_q": np.array([data.qpos[adr] for adr in self._head_qpos_adrs], dtype=np.float64),
             "sim_time_s": self.sim_time_s,
             "collision_detected": self._check_arm_obstacle_collision(),
