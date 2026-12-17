@@ -1,19 +1,20 @@
 # 任务规划、双臂控制与状态机参数
 frozen: false
-version_tag: "v0.2-m3-m4-ready"
+version_tag: "v0.3-kuavo-s45-m1"
 
 simulation:
-  control_dt_s: 0.01                   # 100 Hz 上层控制周期（可按 MJCF 调整）
+  control_dt_s: 0.01                   # 100 Hz 上层控制周期（每 5 个 0.002 s 物理步运行一次）
+  n_substeps: 5
 
 perception:
-  hsv_lower: [100, 120, 60]            # 蓝色 HSV 下限（需按仿真光照微调）
+  hsv_lower: [100, 120, 60]            # 蓝色 HSV 下限
   hsv_upper: [135, 255, 255]           # 蓝色 HSV 上限
   min_mask_pixels: 300
   target_center_err_mean_m: 0.015      # 组内目标：均值 <= 1.5 cm
   target_center_err_max_m: 0.020       # 组内目标：最大 <= 2.0 cm
 
 planning:
-  stand_dist_range_m: [0.42, 0.52]     # 料架前候选站位距离范围
+  stand_dist_range_m: [0.42, 0.50]     # 料架前候选站位距离范围
   pre_grasp_offset_m: 0.08             # 预抱点相对箱体两侧面各向外偏置约 8 cm
   palm_contact_offset_m: 0.005         # 掌心贴合微偏置（防止碰撞体穿透过深）
   grasp_squeeze_m: 0.025               # 抱紧阶段相对接触面的内收压紧量（确保纯物理夹持法向力足够托起 1kg 箱）
@@ -30,6 +31,7 @@ planning:
   recheck_replan_pos_thresh_m: 0.06    # 到架复测若箱位偏差超 6 cm 触发重规划站位
   recheck_replan_yaw_thresh_deg: 12.0  # 到架复测若偏航超 12° 触发重规划站位
   contact_loss_grace_s: 0.5            # 搬运途中接触中断先停车复查，超时转 FAIL_SAFE
+  safe_posture_base_xyz: [0.28, 0.28, 0.98]  # 空手返程/收尾安全收臂相对 base 位姿
 
 retries:
   max_perceive_retries: 2              # 初识别最多额外重试 2 次
@@ -51,6 +53,19 @@ timeouts_s:
   VERIFY_RESULT: 5.0
   RETURN_HOME: 25.0
   SAFE_POSTURE: 5.0
+
+base_motion:
+  nominal_lin_vel_mps: 0.45            # 空手最大平面平移速度 (m/s)
+  nominal_yaw_vel_rps: 0.90            # 空手最大航向角速度 (rad/s)
+  carrying_lin_vel_mps: 0.22           # 持箱稳态转运平移速度 (m/s)
+  carrying_yaw_vel_rps: 0.45           # 持箱稳态转运转向速度 (rad/s)
+  reach_pos_tol_m: 0.015               # 站位平面到位阈值 (m)
+  reach_yaw_tol_rad: 0.03              # 站位航向到位阈值 (rad)
+
+head_gaze:
+  perceive_pitch_rad: 0.05             # 起点远距巡检俯角（叠加相机 32° 基础倾角）
+  recheck_pitch_rad: 0.40              # 料架前近距复测低头俯角
+  verify_pitch_rad: 0.28               # 工作台复核低头俯角
 
 control:
   # 按课程总计划书 §3.3/§4.1 自建 3-DOF 平面整体移动底座，隔离双臂控制；兼容切换 official_gait

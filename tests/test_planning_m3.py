@@ -81,8 +81,10 @@ def test_stand_planner_candidates_and_filtering() -> None:
             det = _make_detection(x=1.20, y=dy, z=0.89, yaw=math.radians(dyaw_deg))
             cands = planner.plan_rack_stand_candidates(det)
             assert len(cands) >= 1, f"dy={dy}, yaw={dyaw_deg} 应存在可行站位"
-            # 所有候选必须满足躯干离料架前缘 >= 0.20 m
-            assert all(0.95 - c.x >= 0.20 - 1e-6 for c in cands)
+            # 所有候选必须满足配置的躯干离料架前缘最小净空
+            front_x = float(scene_cfg["rack"]["front_edge_x_m"])
+            min_clear = float(scene_cfg["robot_workspace"]["min_torso_rack_clearance_m"])
+            assert all(front_x - c.x >= min_clear - 1e-6 for c in cands)
 
     # 极端超臂展深处箱体（x=1.80 m）时，站位会撞料架或够不到，必须全部筛掉
     unreachable_det = _make_detection(x=1.80, y=0.0, z=0.89, yaw=0.0)

@@ -29,6 +29,5 @@ experiments/results/*
 *.mkv
 *.log
 
-# 机器人模型目录先保留占位符，Day 2 按课程许可决定是否纳入版本控制
-robots/kuavo/*
-!robots/kuavo/.gitkeep
+# 乐聚官方 MIT 开源 Kuavo 模型资产随仓库保存，便于队友直接复现
+robots/kuavo/.gitkeep

@@ -7,50 +7,488 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
+import mujoco
 import numpy as np
+
+from interfaces import StandPose
+
+DEFAULT_LEFT_ARM_JOINTS = (
+    "zarm_l1_joint",
+    "zarm_l2_joint",
+    "zarm_l3_joint",
+    "zarm_l4_joint",
+    "zarm_l5_joint",
+    "zarm_l6_joint",
+    "zarm_l7_joint",
+)
+DEFAULT_RIGHT_ARM_JOINTS = (
+    "zarm_r1_joint",
+    "zarm_r2_joint",
+    "zarm_r3_joint",
+    "zarm_r4_joint",
+    "zarm_r5_joint",
+    "zarm_r6_joint",
+    "zarm_r7_joint",
+)
+DEFAULT_BASE_JOINTS = ("base_x", "base_y", "base_yaw")
+DEFAULT_BASE_ACTUATORS = ("act_base_x", "act_base_y", "act_base_yaw")
+DEFAULT_HEAD_JOINTS = ("zhead_1_joint", "zhead_2_joint")
+DEFAULT_HEAD_ACTUATORS = ("act_zhead_1_joint", "act_zhead_2_joint")
+DEFAULT_ARM_INIT_Q_LEFT = (-0.55, 0.20, 0.0, -1.10, 0.0, 0.0, 0.0)
+DEFAULT_ARM_INIT_Q_RIGHT = (-0.55, -0.20, 0.0, -1.10, 0.0, 0.0, 0.0)
+
+
+def _wrap_angle_rad(angle_rad: float) -> float:
+    wrapped = (angle_rad + math.pi) % (2.0 * math.pi) - math.pi
+    return math.pi if wrapped <= -math.pi else wrapped
 
 
 class FactoryEnv:
-    """Kuavo 周转箱搬运产线 MuJoCo 环境封装骨架。"""
+    """Kuavo 周转箱搬运产线 MuJoCo 环境封装。"""
 
-    def __init__(self, xml_path: str | Path, scene_config: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(
+        self,
+        xml_path: str | Path,
+        scene_config: Optional[Dict[str, Any]] = None,
+        control_config: Optional[Dict[str, Any]] = None,
+    ) -> None:
         self.xml_path = Path(xml_path)
         self.scene_config = scene_config or {}
-        self.model = None
-        self.data = None
+        self.control_config = control_config or {}
+        self.model: Optional[mujoco.MjModel] = None
+        self.data: Optional[mujoco.MjData] = None
         self.sim_time_s: float = 0.0
+        self._time_offset_s: float = 0.0
         self._loaded: bool = False
+        self._renderers: Dict[Tuple[int, int], mujoco.Renderer] = {}
+
+        sim_cfg = self.control_config.get("simulation", {})
+        self.n_substeps: int = int(sim_cfg.get("n_substeps", 5))
+
+        rm_cfg = self.scene_config.get("robot_model", {})
+        self.base_joint_names = tuple(rm_cfg.get("base_joints", DEFAULT_BASE_JOINTS))
+        self.base_actuator_names = tuple(rm_cfg.get("base_actuators", DEFAULT_BASE_ACTUATORS))
+        self.left_arm_joint_names = tuple(rm_cfg.get("left_arm_joints", DEFAULT_LEFT_ARM_JOINTS))
+        self.right_arm_joint_names = tuple(rm_cfg.get("right_arm_joints", DEFAULT_RIGHT_ARM_JOINTS))
+        self.head_joint_names = tuple(rm_cfg.get("head_joints", DEFAULT_HEAD_JOINTS))
+        self.head_actuator_names = tuple(rm_cfg.get("head_actuators", DEFAULT_HEAD_ACTUATORS))
+        self.left_ee_site_name: str = str(rm_cfg.get("left_ee_site", "ee_left"))
+        self.right_ee_site_name: str = str(rm_cfg.get("right_ee_site", "ee_right"))
+        self.base_body_name: str = str(rm_cfg.get("base_body", "base_link"))
+        self.box_body_name: str = str(rm_cfg.get("box_body", "blue_box"))
+        self.box_joint_name: str = str(rm_cfg.get("box_joint", "blue_box_freejoint"))
+        self.left_palm_geoms = tuple(rm_cfg.get("left_palm_geoms", ("left_palm_geom",)))
+        self.right_palm_geoms = tuple(rm_cfg.get("right_palm_geoms", ("right_palm_geom",)))
+        self.box_geoms = tuple(rm_cfg.get("box_geoms", ("blue_box_geom",)))
+        self.workbench_geoms = tuple(rm_cfg.get("workbench_geoms", ("workbench_top_geom",)))
+        self.obstacle_geoms = tuple(
+            rm_cfg.get(
+                "obstacle_geoms",
+                (
+                    "rack_post_fl",
+                    "rack_post_fr",
+                    "rack_post_bl",
+                    "rack_post_br",
+                    "rack_lower_shelf",
+                    "rack_pick_shelf",
+                    "workbench_top_geom",
+                ),
+            )
+        )
+        self.arm_init_q_left = np.asarray(rm_cfg.get("arm_init_q_left", DEFAULT_ARM_INIT_Q_LEFT), dtype=np.float64)
+        self.arm_init_q_right = np.asarray(rm_cfg.get("arm_init_q_right", DEFAULT_ARM_INIT_Q_RIGHT), dtype=np.float64)
+
+        self._base_qpos_adrs: list[int] = []
+        self._base_act_ids: list[int] = []
+        self._left_qpos_adrs: list[int] = []
+        self._right_qpos_adrs: list[int] = []
+        self._left_act_ids: list[int] = []
+        self._right_act_ids: list[int] = []
+        self._head_qpos_adrs: list[int] = []
+        self._head_act_ids: list[int] = []
+        self._base_body_id: int = -1
+        self._box_body_id: int = -1
+        self._box_qpos_adr: int = -1
+        self._box_dof_adr: int = -1
+        self._left_ee_site_id: int = -1
+        self._right_ee_site_id: int = -1
+        self._palm_geom_ids: set[int] = set()
+        self._obstacle_geom_ids: set[int] = set()
+        self._init_box_z_m: float = 0.0
+
+    def _require_loaded(self) -> Tuple[mujoco.MjModel, mujoco.MjData]:
+        if not self._loaded or self.model is None or self.data is None:
+            raise RuntimeError("FactoryEnv 尚未加载，请先调用 load()")
+        return self.model, self.data
+
+    def _resolve_joint_adr(self, name: str) -> int:
+        assert self.model is not None
+        jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, name)
+        if jid < 0:
+            raise ValueError(f"MJCF 中未找到关节: {name}")
+        return int(self.model.jnt_qposadr[jid])
+
+    def _resolve_actuator_id(self, name: str) -> int:
+        assert self.model is not None
+        aid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
+        if aid < 0:
+            raise ValueError(f"MJCF 中未找到执行器: {name}")
+        return int(aid)
 
     def load(self) -> None:
-        """加载 MJCF 模型与仿真数据结构（Day 2 接入实际 Kuavo + 产线模型）。"""
-        raise NotImplementedError("M1 待实现：使用 mujoco.MjModel.from_xml_path 加载场景并初始化渲染器")
+        """加载 MJCF 模型、缓存 ID 映射并初始化仿真数据。"""
+        self.close()
+        if not self.xml_path.exists():
+            raise FileNotFoundError(f"未找到场景 MJCF 文件: {self.xml_path}")
 
-    def reset(self, seed: int, run_set: str = "dev") -> Dict[str, Any]:
-        """按随机种子完整复位场景并施加料架安全区扰动。
+        self.model = mujoco.MjModel.from_xml_path(str(self.xml_path))
+        self.data = mujoco.MjData(self.model)
 
-        必须完成：
-        1. mj_resetData；
-        2. 使用 np.random.default_rng(seed) 生成 dx, dy, dyaw 并检查料架净空与防穿插；
-        3. 清空控制积分器、辅助约束、视觉缓存；
-        4. 前向步进直至箱体静止，记录实际初始位姿与起点。
-        """
-        raise NotImplementedError("M1 待实现：完整物理复位、安全区扰动与静置校验")
+        self._base_qpos_adrs = [self._resolve_joint_adr(n) for n in self.base_joint_names]
+        self._base_act_ids = [self._resolve_actuator_id(n) for n in self.base_actuator_names]
 
-    def step(self, ctrl: np.ndarray) -> float:
-        """写入控制量并推进一个控制周期，返回当前仿真时间（s）。"""
-        raise NotImplementedError("M1 待实现：写入关节控制量并调用 mj_step")
+        self._left_qpos_adrs = [self._resolve_joint_adr(n) for n in self.left_arm_joint_names]
+        self._right_qpos_adrs = [self._resolve_joint_adr(n) for n in self.right_arm_joint_names]
+        self._left_act_ids = [self._resolve_actuator_id(f"act_{n}") for n in self.left_arm_joint_names]
+        self._right_act_ids = [self._resolve_actuator_id(f"act_{n}") for n in self.right_arm_joint_names]
+
+        self._head_qpos_adrs = [self._resolve_joint_adr(n) for n in self.head_joint_names]
+        self._head_act_ids = [self._resolve_actuator_id(n) for n in self.head_actuator_names]
+
+        self._base_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, self.base_body_name)
+        self._box_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, self.box_body_name)
+        box_jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, self.box_joint_name)
+        if self._base_body_id < 0 or self._box_body_id < 0 or box_jid < 0:
+            raise ValueError("MJCF 中缺少 base_link / blue_box / blue_box_freejoint")
+        self._box_qpos_adr = int(self.model.jnt_qposadr[box_jid])
+        self._box_dof_adr = int(self.model.jnt_dofadr[box_jid])
+
+        self._left_ee_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, self.left_ee_site_name)
+        self._right_ee_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, self.right_ee_site_name)
+        if self._left_ee_site_id < 0 or self._right_ee_site_id < 0:
+            raise ValueError("MJCF 中缺少 ee_left / ee_right site")
+
+        self._palm_geom_ids = set()
+        for gn in self.left_palm_geoms + self.right_palm_geoms:
+            gid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, gn)
+            if gid >= 0:
+                self._palm_geom_ids.add(int(gid))
+
+        self._obstacle_geom_ids = set()
+        for gn in self.obstacle_geoms:
+            gid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, gn)
+            if gid >= 0:
+                self._obstacle_geom_ids.add(int(gid))
+
+        self._loaded = True
+        self._apply_nominal_robot_pose()
+        mujoco.mj_forward(self.model, self.data)
+        self._init_box_z_m = float(self.data.xpos[self._box_body_id][2])
+        self.sim_time_s = 0.0
+        self._time_offset_s = 0.0
+
+    def close(self) -> None:
+        """释放已打开的 MuJoCo 离屏渲染器资源。"""
+        for renderer in self._renderers.values():
+            try:
+                renderer.close()
+            except Exception:
+                pass
+        self._renderers.clear()
+
+    def _get_renderer(self, width: int, height: int) -> mujoco.Renderer:
+        model, _ = self._require_loaded()
+        key = (width, height)
+        if key not in self._renderers:
+            self._renderers[key] = mujoco.Renderer(model, height=height, width=width)
+        return self._renderers[key]
+
+    def _apply_nominal_robot_pose(self) -> None:
+        model, data = self._require_loaded()
+        ws_cfg = self.scene_config.get("robot_workspace", {})
+        home = [float(v) for v in ws_cfg.get("home_pose", [0.0, 0.0, 0.0])]
+
+        for adr, aid, val in zip(self._base_qpos_adrs, self._base_act_ids, home):
+            data.qpos[adr] = val
+            data.ctrl[aid] = val
+
+        for adr, aid, val in zip(self._left_qpos_adrs, self._left_act_ids, self.arm_init_q_left):
+            data.qpos[adr] = float(val)
+            data.ctrl[aid] = float(val)
+
+        for adr, aid, val in zip(self._right_qpos_adrs, self._right_act_ids, self.arm_init_q_right):
+            data.qpos[adr] = float(val)
+            data.ctrl[aid] = float(val)
+
+        for adr, aid in zip(self._head_qpos_adrs, self._head_act_ids):
+            data.qpos[adr] = 0.0
+            data.ctrl[aid] = 0.0
+
+        # 默认关闭门控 weld 辅助约束
+        eq_name = str(self.control_config.get("control", {}).get("weld_eq_name", "box_grasp_weld"))
+        eq_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_EQUALITY, eq_name)
+        if eq_id >= 0:
+            data.eq_active[eq_id] = 0
+
+    def _box_pose_is_safe(self, bx: float, by: float, yaw_rad: float) -> bool:
+        """检查扰动后的箱体完全支撑于料架顶面且与四根立柱保持净空。"""
+        rack_cfg = self.scene_config.get("rack", {})
+        rx, ry = [float(v) for v in rack_cfg.get("position_world", [1.20, 0.0, 0.0])[:2]]
+        front_x = float(rack_cfg.get("front_edge_x_m", 1.00))
+        half_x = abs(rx - front_x)
+        half_y = float(rack_cfg.get("half_width_y_m", 0.50))
+        pillar_margin = float(rack_cfg.get("pillar_margin_m", 0.08))
+
+        box_size = self.scene_config.get("blue_box", {}).get("size_m", [0.34, 0.24, 0.18])
+        # 局部 +X 深度为 W=0.24, +Y 跨度为 L=0.34
+        hx = 0.5 * float(box_size[1])
+        hy = 0.5 * float(box_size[0])
+        c, s = abs(math.cos(yaw_rad)), abs(math.sin(yaw_rad))
+        proj_hx = hx * c + hy * s
+        proj_hy = hx * s + hy * c
+
+        # 保证箱底不悬空超出层板前后缘，且横向远离立柱
+        if (bx - proj_hx) < (rx - half_x + 0.01) or (bx + proj_hx) > (rx + half_x - 0.01):
+            return False
+        if (by - proj_hy) < (ry - half_y + pillar_margin) or (by + proj_hy) > (ry + half_y - pillar_margin):
+            return False
+        return True
+
+    def reset(
+        self,
+        seed: int,
+        run_set: str = "dev",
+        fixed_baseline: bool = False,
+    ) -> Dict[str, Any]:
+        """按随机种子完整复位场景并施加料架安全区扰动。"""
+        model, data = self._require_loaded()
+        mujoco.mj_resetData(model, data)
+        self._apply_nominal_robot_pose()
+
+        rack_cfg = self.scene_config.get("rack", {})
+        rx, ry = [float(v) for v in rack_cfg.get("position_world", [1.20, 0.0, 0.0])[:2]]
+        shelf_h = float(rack_cfg.get("pick_shelf_height_m", 0.82))
+        box_size = self.scene_config.get("blue_box", {}).get("size_m", [0.34, 0.24, 0.18])
+        box_h = float(box_size[2])
+        nom_z = shelf_h + 0.5 * box_h
+
+        pert_cfg = self.scene_config.get("perturbation_bounds", {})
+        dx_bounds = [float(v) for v in pert_cfg.get("dx_m", [-0.06, 0.06])]
+        dy_bounds = [float(v) for v in pert_cfg.get("dy_m", [-0.12, 0.12])]
+        dyaw_bounds_deg = [float(v) for v in pert_cfg.get("dyaw_deg", [-20.0, 20.0])]
+
+        rng = np.random.default_rng(int(seed))
+        resample_count = 0
+        if fixed_baseline:
+            dx, dy, dyaw_rad = 0.0, 0.0, 0.0
+        else:
+            while True:
+                dx = float(rng.uniform(dx_bounds[0], dx_bounds[1]))
+                dy = float(rng.uniform(dy_bounds[0], dy_bounds[1]))
+                dyaw_rad = math.radians(float(rng.uniform(dyaw_bounds_deg[0], dyaw_bounds_deg[1])))
+                if self._box_pose_is_safe(rx + dx, ry + dy, dyaw_rad):
+                    break
+                resample_count += 1
+                if resample_count >= 50:
+                    dx = max(-0.03, min(0.03, dx))
+                    dy = max(-0.10, min(0.10, dy))
+                    break
+
+        bx = rx + dx
+        by = ry + dy
+        data.qpos[self._box_qpos_adr : self._box_qpos_adr + 7] = [
+            bx,
+            by,
+            nom_z,
+            math.cos(0.5 * dyaw_rad),
+            0.0,
+            0.0,
+            math.sin(0.5 * dyaw_rad),
+        ]
+        data.qvel[:] = 0.0
+        mujoco.mj_forward(model, data)
+
+        # 前向步进直至箱体和机器人静置稳定
+        settled = False
+        for step_i in range(250):
+            mujoco.mj_step(model, data)
+            if step_i >= 40:
+                lin_v = float(np.linalg.norm(data.qvel[self._box_dof_adr : self._box_dof_adr + 3]))
+                ang_v = float(np.linalg.norm(data.qvel[self._box_dof_adr + 3 : self._box_dof_adr + 6]))
+                if lin_v < 0.005 and ang_v < 0.02:
+                    settled = True
+                    break
+
+        self._time_offset_s = float(data.time)
+        self.sim_time_s = 0.0
+        self._init_box_z_m = float(data.xpos[self._box_body_id][2])
+        gt = self.get_ground_truth_for_eval()
+
+        return {
+            "seed": int(seed),
+            "run_set": str(run_set),
+            "fixed_baseline": bool(fixed_baseline),
+            "init_box_pose": gt["box_pose_list"],
+            "home_pose": self.get_robot_state()["base_pose"],
+            "resample_count": resample_count,
+            "settled": settled,
+        }
+
+    def set_base_ctrl(self, x: float, y: float, yaw: float) -> None:
+        """仅更新 3-DOF 平面底座执行器，严禁改写双臂与头部控制量。"""
+        _, data = self._require_loaded()
+        for aid, val in zip(self._base_act_ids, (x, y, yaw)):
+            data.ctrl[aid] = float(val)
+
+    def set_arm_ctrl(self, q_left: Sequence[float], q_right: Sequence[float]) -> None:
+        """仅更新左右 7-DOF 手臂执行器。"""
+        _, data = self._require_loaded()
+        if len(q_left) != len(self._left_act_ids) or len(q_right) != len(self._right_act_ids):
+            raise ValueError("左右臂控制角维度与配置执行器数不一致")
+        for aid, val in zip(self._left_act_ids, q_left):
+            data.ctrl[aid] = float(val)
+        for aid, val in zip(self._right_act_ids, q_right):
+            data.ctrl[aid] = float(val)
+
+    def set_head_ctrl(self, yaw: float = 0.0, pitch: float = 0.0) -> None:
+        """更新头部偏航与俯仰伺服目标。"""
+        _, data = self._require_loaded()
+        data.ctrl[self._head_act_ids[0]] = float(yaw)
+        data.ctrl[self._head_act_ids[1]] = float(pitch)
+
+    def step(self, ctrl: Optional[np.ndarray] = None, n_substeps: Optional[int] = None) -> float:
+        """写入控制量（若提供）并推进一个上层控制周期，返回重置后相对仿真时间（s）。"""
+        model, data = self._require_loaded()
+        if ctrl is not None:
+            ctrl_arr = np.asarray(ctrl, dtype=np.float64).reshape(-1)
+            if ctrl_arr.shape[0] != model.nu:
+                raise ValueError(f"ctrl 长度应为 {model.nu}，实际为 {ctrl_arr.shape[0]}")
+            data.ctrl[:] = ctrl_arr
+
+        steps = self.n_substeps if n_substeps is None else int(n_substeps)
+        for _ in range(steps):
+            mujoco.mj_step(model, data)
+
+        self.sim_time_s = float(data.time) - self._time_offset_s
+        return self.sim_time_s
 
     def get_camera(self, camera_id: str = "head_cam") -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
         """返回指定相机的同帧 (rgb, depth_m, extrinsics) 数据。"""
-        raise NotImplementedError("M1 待实现：渲染 RGB 与线性深度图并返回 R_world_cam, t_world_cam, fovy")
+        model, data = self._require_loaded()
+        cid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, camera_id)
+        if cid < 0:
+            raise ValueError(f"MJCF 中未找到相机: {camera_id}")
+
+        cam_cfg = self.scene_config.get("cameras", {}).get(camera_id, {})
+        width = int(cam_cfg.get("width", 640))
+        height = int(cam_cfg.get("height", 480))
+        renderer = self._get_renderer(width=width, height=height)
+
+        renderer.disable_depth_rendering()
+        renderer.update_scene(data, camera=camera_id)
+        rgb = renderer.render().copy()
+
+        renderer.enable_depth_rendering()
+        renderer.update_scene(data, camera=camera_id)
+        depth_m = renderer.render().astype(np.float64, copy=True)
+        renderer.disable_depth_rendering()
+
+        extrinsics = {
+            "camera_id": camera_id,
+            "R_world_cam": data.cam_xmat[cid].reshape(3, 3).copy(),
+            "t_world_cam": data.cam_xpos[cid].copy(),
+            "fovy_deg": float(model.cam_fovy[cid]),
+            "width": width,
+            "height": height,
+            "frame_time_s": self.sim_time_s,
+        }
+        return rgb, depth_m, extrinsics
+
+    def render_free_view(
+        self,
+        lookat: Sequence[float] = (0.55, -0.55, 0.85),
+        distance: float = 2.7,
+        azimuth: float = 132.0,
+        elevation: float = -24.0,
+        width: int = 640,
+        height: int = 480,
+    ) -> np.ndarray:
+        """渲染第三人称旁观视角 RGB 画面（仅用于可视化与演示录屏）。"""
+        _, data = self._require_loaded()
+        renderer = self._get_renderer(width=width, height=height)
+        cam = mujoco.MjvCamera()
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        cam.lookat[:] = np.asarray(lookat, dtype=np.float64).reshape(3)
+        cam.distance = float(distance)
+        cam.azimuth = float(azimuth)
+        cam.elevation = float(elevation)
+
+        renderer.disable_depth_rendering()
+        renderer.update_scene(data, camera=cam)
+        return renderer.render().copy()
+
+    def _check_arm_obstacle_collision(self) -> bool:
+        _, data = self._require_loaded()
+        for i in range(int(data.ncon)):
+            c = data.contact[i]
+            g1, g2 = int(c.geom1), int(c.geom2)
+            if (g1 in self._palm_geom_ids and g2 in self._obstacle_geom_ids) or (
+                g2 in self._palm_geom_ids and g1 in self._obstacle_geom_ids
+            ):
+                if c.dist < -0.004:  # 超过 4 mm 明显压入障碍物才记为异常碰撞
+                    return True
+        return False
 
     def get_robot_state(self) -> Dict[str, Any]:
-        """返回机器人自身位姿（world->base）、关节角、末端 site 与接触状态。"""
-        raise NotImplementedError("M1 待实现：读取机器人本体反馈与手-箱接触反馈")
+        """仅返回机器人本体位姿、关节角、末端 site 与安全接触监测，严禁泄露箱体真值。"""
+        _, data = self._require_loaded()
+        bx, by, byaw = [float(data.qpos[adr]) for adr in self._base_qpos_adrs]
+
+        T_wb = np.eye(4, dtype=np.float64)
+        T_wb[:3, :3] = data.xmat[self._base_body_id].reshape(3, 3)
+        T_wb[:3, 3] = data.xpos[self._base_body_id]
+
+        T_wl = np.eye(4, dtype=np.float64)
+        T_wl[:3, :3] = data.site_xmat[self._left_ee_site_id].reshape(3, 3)
+        T_wl[:3, 3] = data.site_xpos[self._left_ee_site_id]
+
+        T_wr = np.eye(4, dtype=np.float64)
+        T_wr[:3, :3] = data.site_xmat[self._right_ee_site_id].reshape(3, 3)
+        T_wr[:3, 3] = data.site_xpos[self._right_ee_site_id]
+
+        return {
+            "base_pose": StandPose(x=bx, y=by, yaw=_wrap_angle_rad(byaw)),
+            "T_world_base": T_wb,
+            "T_world_ee_left": T_wl,
+            "T_world_ee_right": T_wr,
+            "q_left": np.array([data.qpos[adr] for adr in self._left_qpos_adrs], dtype=np.float64),
+            "q_right": np.array([data.qpos[adr] for adr in self._right_qpos_adrs], dtype=np.float64),
+            "head_q": np.array([data.qpos[adr] for adr in self._head_qpos_adrs], dtype=np.float64),
+            "sim_time_s": self.sim_time_s,
+            "collision_detected": self._check_arm_obstacle_collision(),
+        }
 
     def get_ground_truth_for_eval(self) -> Dict[str, Any]:
-        """仅用于评测端或 debug_gt 模式：读取箱体真实位姿 [x, y, z, yaw] 与离架高度。"""
-        raise NotImplementedError("M1 待实现：仅在评测记录或 debug_gt 下读取箱体真值")
+        """仅供评测端或 debug_gt 模式使用：读取箱体真实位姿、倾斜角与离架高度。"""
+        _, data = self._require_loaded()
+        pos = data.xpos[self._box_body_id].copy()
+        R_wb = data.xmat[self._box_body_id].reshape(3, 3).copy()
+        yaw = math.atan2(float(R_wb[1, 0]), float(R_wb[0, 0]))
+        nz = max(-1.0, min(1.0, float(R_wb[2, 2])))
+        tilt_deg = math.degrees(math.acos(nz))
+        lin_v = float(np.linalg.norm(data.qvel[self._box_dof_adr : self._box_dof_adr + 3]))
+        ang_v = float(np.linalg.norm(data.qvel[self._box_dof_adr + 3 : self._box_dof_adr + 6]))
+        return {
+            "center_world": pos,
+            "yaw_world": yaw,
+            "R_world_box": R_wb,
+            "tilt_deg": tilt_deg,
+            "lift_height_m": float(pos[2] - self._init_box_z_m),
+            "lin_vel_norm": lin_v,
+            "ang_vel_norm": ang_v,
+            "box_pose_list": [float(pos[0]), float(pos[1]), float(pos[2]), float(yaw)],
+        }
