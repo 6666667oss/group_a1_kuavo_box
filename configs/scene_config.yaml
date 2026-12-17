@@ -16,7 +16,7 @@ frame_conventions:
 rack:
   position_world: [1.20, 0.0, 0.0]     # m
   facing_yaw_rad: 0.0                  # 机器人面向料架的朝向（+X 方向）
-  front_edge_x_m: 0.90                 # 料架前缘 X 坐标（中心 1.20 - 半深 0.30）
+  front_edge_x_m: 0.95                 # 料架前缘 X 坐标（总深 0.50 m，中心 1.20 - 半深 0.25）
   half_width_y_m: 0.50                 # 料架半宽（用于立柱/通道碰撞筛查）
   pillar_margin_m: 0.08                # 立柱额外安全边距
   clear_rack_dist_m: 0.38              # 抬箱后沿料架法向直退安全距离
@@ -39,7 +39,7 @@ workbench:
 
 robot_workspace:
   home_pose: [0.0, 0.0, 0.0]           # 起点 [x, y, yaw]
-  min_torso_rack_clearance_m: 0.28     # 机器人中心到料架前缘最小净空
+  min_torso_rack_clearance_m: 0.20     # 机器人中心到料架前缘最小净空（留出胸厚与间隙）
   shoulder_half_width_m: 0.22          # 双肩/双肘半宽（用于防碰筛查）
   reach_x_range_m: [0.22, 0.65]        # base 局部系前方可达 X 范围
   reach_y_abs_max_m: 0.48              # base 局部系横向最大可达 |Y|
