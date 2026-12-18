@@ -265,6 +265,8 @@ def run_episode(
         fb_tuck_bl0: Optional[np.ndarray] = None
         fb_tuck_br0: Optional[np.ndarray] = None
         fb_tuck_dx: float = 0.0
+        fb_tuck_dy: float = 0.0
+        fb_tuck_dz: float = 0.0
         fb_retreat_raise_active: bool = False
         fb_retreat_raise_start_s: float = 0.0
         fb_retreat_q_start: Optional[np.ndarray] = None
@@ -722,15 +724,21 @@ def run_episode(
                 verify_done_sent = False
 
             # 4. 双臂参考轨迹与持箱随动控制（严禁在底座移动中丢失双臂随动更新）
-            if env.is_freebase and fsm.state == TaskState.CLEAR_RACK and fb_tuck_active:
+            if env.is_freebase and fsm.state in (TaskState.CLEAR_RACK, TaskState.TRANSPORT) and fb_tuck_active:
                 if fb_tuck_bl0 is not None and fb_tuck_br0 is not None:
                     s_tuck = quintic_interp(now_s - fb_tuck_start_s, 1.2)
                     T_bl_upd = fb_tuck_bl0.copy()
                     T_br_upd = fb_tuck_br0.copy()
                     T_bl_upd[0, 3] += s_tuck * fb_tuck_dx
                     T_br_upd[0, 3] += s_tuck * fb_tuck_dx
+                    T_bl_upd[1, 3] += s_tuck * fb_tuck_dy
+                    T_br_upd[1, 3] += s_tuck * fb_tuck_dy
+                    T_bl_upd[2, 3] += s_tuck * fb_tuck_dz
+                    T_br_upd[2, 3] += s_tuck * fb_tuck_dz
                     gc.T_base_left_hold = T_bl_upd
                     gc.T_base_right_hold = T_br_upd
+                    if s_tuck >= 1.0 - 1e-6:
+                        fb_tuck_active = False
 
             traj_finished = False
             ik_converged = True
@@ -910,7 +918,10 @@ def run_episode(
                         fb_tuck_bl0 = gc.T_base_left_hold.copy()
                         fb_tuck_br0 = gc.T_base_right_hold.copy()
                         cur_xl = 0.5 * float(fb_tuck_bl0[0, 3] + fb_tuck_br0[0, 3])
-                        fb_tuck_dx = 0.27 - cur_xl
+                        cur_yl = 0.5 * float(fb_tuck_bl0[1, 3] + fb_tuck_br0[1, 3])
+                        fb_tuck_dx = 0.25 - cur_xl
+                        fb_tuck_dy = -cur_yl
+                        fb_tuck_dz = -0.020
                         last_waypoint = None
                 elif env.is_freebase and fsm.state == TaskState.TRANSPORT:
                     if len(fsm.waypoints) > 1:

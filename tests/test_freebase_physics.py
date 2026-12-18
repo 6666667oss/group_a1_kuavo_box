@@ -9,7 +9,11 @@ import mujoco
 import numpy as np
 import yaml
 
-from experiments.runner import EpisodeConfig, run_episode
+from control.dual_arm_ik import DualArmIK
+from control.grasp_controller import GraspController
+from experiments.runner import _FREEBASE_Q_READY_14, EpisodeConfig, run_episode
+from interfaces import BoxDetection
+from planning.grasp_points import GraspPointGenerator
 from planning.state_machine import TaskState
 from scene.env import FactoryEnv
 
@@ -156,7 +160,10 @@ def test_freebase_full_body_table_collision_blocks_penetration() -> None:
             rack_ids.add(int(mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, tname)))
 
         robot_body_ids = set()
-        for gname in body_cols + ("left_palm_geom", "right_palm_geom"):
+        hand_cols = tuple(scene_cfg["robot_model"]["left_palm_geoms"]) + tuple(
+            scene_cfg["robot_model"]["right_palm_geoms"]
+        )
+        for gname in body_cols + hand_cols:
             robot_body_ids.add(int(mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, gname)))
         for gid in range(env.model.ngeom):
             if int(env.model.geom_contype[gid]) == 2:
@@ -178,5 +185,132 @@ def test_freebase_full_body_table_collision_blocks_penetration() -> None:
 
         assert hit_rack is True, "直走迎向起始料架未能产生机器人与料架的真实刚体碰撞接触"
         assert max_base_x < 0.96, f"躯干疑似穿模穿过料架前缘(x=1.00 m): max_base_x={max_base_x:.3f} m"
+    finally:
+        env.close()
+
+
+def test_freebase_hand_box_zero_visual_penetration_and_real_contact() -> None:
+    """验证左右手 5 块手形碰撞体配置正确，纯物理无焊抱箱抬升时双掌接触力充分且手掌网格视觉零穿模。"""
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    xml_path = ROOT / scene_cfg["robot_model"]["xml_path"]
+
+    left_geoms = tuple(scene_cfg["robot_model"]["left_palm_geoms"])
+    right_geoms = tuple(scene_cfg["robot_model"]["right_palm_geoms"])
+    assert len(left_geoms) == 5 and len(right_geoms) == 5
+
+    env = FactoryEnv(xml_path=xml_path, scene_config=scene_cfg, control_config=ctrl_cfg)
+    env.load()
+    try:
+        assert env.model is not None and env.data is not None
+        m, d = env.model, env.data
+        for gname in left_geoms + right_geoms:
+            gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, gname)
+            assert gid >= 0, f"缺少手部刚体碰撞体: {gname}"
+            assert int(m.geom_contype[gid]) == 4, f"{gname} contype 应为 4"
+            assert int(m.geom_conaffinity[gid]) == 4, f"{gname} conaffinity 应为 4"
+
+        env.reset(seed=0, run_set="demo", fixed_baseline=True)
+        # 将机器人置入料架前标准站位，初始化双臂并站稳 0.5 s
+        d.qpos[0] = 0.79
+        d.qpos[1] = 0.0
+        d.qpos[2] = 0.87
+        d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+        for adr, val in zip(env._left_qpos_adrs + env._right_qpos_adrs, _FREEBASE_Q_READY_14):
+            d.qpos[adr] = float(val)
+        d.qvel[:] = 0.0
+        mujoco.mj_forward(m, d)
+        for _ in range(50):
+            env.step_freebase_control(0.0, 0.0, 0.0, 1.0, (0.0, 0.08), _FREEBASE_Q_READY_14)
+
+        box_bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "blue_box")
+        init_z = float(d.xpos[box_bid][2])
+        bp = d.xpos[box_bid].copy()
+        det = BoxDetection(
+            valid=True,
+            center_world=bp.tolist(),
+            yaw_world=0.0,
+            box_size=list(scene_cfg["blue_box"]["size_m"]),
+            confidence=1.0,
+            frame_time_s=0.0,
+            camera_id="head_cam",
+            source="camera_vision",
+        )
+        gpg = GraspPointGenerator(scene_config=scene_cfg, control_config=ctrl_cfg)
+        ik = DualArmIK(
+            control_config=ctrl_cfg,
+            left_joint_names=scene_cfg["robot_model"]["left_arm_joints"],
+            right_joint_names=scene_cfg["robot_model"]["right_arm_joints"],
+        )
+        gc = GraspController(control_config=ctrl_cfg)
+        gc.reset()
+
+        t_pre = gpg.make_pre_grasp_targets(det)
+        t_cls = gpg.make_close_targets(det)
+        t_lift = gpg.make_lift_targets(t_cls)
+
+        q_cur = _FREEBASE_Q_READY_14.copy()
+        res_pre = ik.solve(m, d, t_pre.T_frame_left, t_pre.T_frame_right, q_seed_left=q_cur[:7], q_seed_right=q_cur[7:])
+        q_pre = np.concatenate([res_pre.q_left, res_pre.q_right])
+        for i in range(80):
+            a = min(1.0, (i + 1) / 60.0)
+            env.step_freebase_control(0.0, 0.0, 0.0, 1.0, (0.0, 0.08), (1.0 - a) * q_cur + a * q_pre)
+
+        ql, qr = res_pre.q_left.copy(), res_pre.q_right.copy()
+        for i in range(120):
+            a = min(1.0, (i + 1) / 100.0)
+            tl = t_pre.T_frame_left.copy()
+            tr = t_pre.T_frame_right.copy()
+            tl[:3, 3] = (1.0 - a) * t_pre.T_frame_left[:3, 3] + a * t_cls.T_frame_left[:3, 3]
+            tr[:3, 3] = (1.0 - a) * t_pre.T_frame_right[:3, 3] + a * t_cls.T_frame_right[:3, 3]
+            res = ik.solve(m, d, tl, tr, q_seed_left=ql, q_seed_right=qr)
+            ql, qr = res.q_left, res.q_right
+            env.step_freebase_control(0.0, 0.0, 0.0, 1.0, (0.0, 0.08), np.concatenate([ql, qr]))
+
+        for i in range(100):
+            a = min(1.0, (i + 1) / 80.0)
+            tl = t_cls.T_frame_left.copy()
+            tr = t_cls.T_frame_right.copy()
+            tl[:3, 3] = (1.0 - a) * t_cls.T_frame_left[:3, 3] + a * t_lift.T_frame_left[:3, 3]
+            tr[:3, 3] = (1.0 - a) * t_cls.T_frame_right[:3, 3] + a * t_lift.T_frame_right[:3, 3]
+            res = ik.solve(m, d, tl, tr, q_seed_left=ql, q_seed_right=qr)
+            ql, qr = res.q_left, res.q_right
+            env.step_freebase_control(0.0, 0.0, 0.0, 1.0, (0.0, 0.08), np.concatenate([ql, qr]))
+
+        bp_end = d.xpos[box_bid].copy()
+        bR_end = d.xmat[box_bid].reshape(3, 3).copy()
+        lift_m = float(bp_end[2] - init_z)
+        tilt_deg = math.degrees(math.acos(float(np.clip(bR_end[2, 2], -1.0, 1.0))))
+        assert lift_m >= 0.10, f"蓝箱抬升不足: {lift_m:.4f} m"
+        assert tilt_deg < 5.0, f"蓝箱倾角过大: {tilt_deg:.2f} deg"
+
+        forces = gc.evaluate_mujoco_contacts(
+            model=m,
+            data=d,
+            left_hand_geoms=left_geoms,
+            right_hand_geoms=right_geoms,
+            box_geoms=tuple(scene_cfg["robot_model"]["box_geoms"]),
+        )
+        assert forces["left_force_n"] >= 10.0, f"左掌接触力不足: {forces['left_force_n']:.2f} N"
+        assert forces["right_force_n"] >= 10.0, f"右掌接触力不足: {forces['right_force_n']:.2f} N"
+
+        # 核验左右手视觉网格侵入蓝箱内部的最大深度 < 2.0 mm（彻底消除穿模）
+        box_half = np.array([0.12, 0.17, 0.09], dtype=np.float64)
+        max_vis_pen_mm = 0.0
+        for mesh_name in ("l_hand_pitch", "r_hand_pitch"):
+            mid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MESH, mesh_name)
+            assert mid >= 0
+            verts = m.mesh_vert[m.mesh_vertadr[mid] : m.mesh_vertadr[mid] + m.mesh_vertnum[mid]]
+            gids = [g for g in range(m.ngeom) if m.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH and m.geom_dataid[g] == mid]
+            assert len(gids) == 1
+            gid = gids[0]
+            vw = verts @ d.geom_xmat[gid].reshape(3, 3).T + d.geom_xpos[gid]
+            vb = (vw - bp_end) @ bR_end
+            margin = box_half - np.abs(vb)
+            inside = np.all(margin > 0.0, axis=1)
+            if inside.any():
+                pen_mm = float(np.min(margin[inside], axis=1).max() * 1000.0)
+                max_vis_pen_mm = max(max_vis_pen_mm, pen_mm)
+        assert max_vis_pen_mm < 2.0, f"手部视觉网格侵入蓝箱过多: {max_vis_pen_mm:.2f} mm"
     finally:
         env.close()

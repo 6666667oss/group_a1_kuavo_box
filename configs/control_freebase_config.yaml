@@ -15,14 +15,17 @@ perception:
 
 planning:
   stand_dist_range_m: [0.39, 0.43]
-  pre_grasp_offset_m: 0.08
+  pre_grasp_offset_m: 0.10
   palm_contact_offset_m: 0.005
-  grasp_squeeze_m: 0.036
-  grasp_z_offset_m: 0.0
-  lift_height_m: 0.18
+  grasp_squeeze_m: 0.038
+  grasp_x_offset_m: -0.028
+  grasp_z_offset_m: 0.072
+  grasp_pitch_deg: 0.0
+  grasp_toe_in_deg: 13.0
+  lift_height_m: 0.145
   lift_verify_range_m: [0.10, 0.15]
   place_hover_height_m: 0.15
-  release_retreat_offset_m: 0.10
+  release_retreat_offset_m: 0.12
   place_settle_wait_s: 1.0
   place_max_tilt_deg: 10.0
   return_pos_tol_m: 0.11

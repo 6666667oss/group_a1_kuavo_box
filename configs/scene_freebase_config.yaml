@@ -54,8 +54,18 @@ robot_model:
   right_foot_sole_site: "r_foot_sole"
   left_ee_site: "ee_left"
   right_ee_site: "ee_right"
-  left_palm_geoms: ["left_palm_geom"]
-  right_palm_geoms: ["right_palm_geom"]
+  left_palm_geoms:
+    - "left_palm_geom"
+    - "left_palm_heel_col"
+    - "left_thumb_base_col"
+    - "left_thumb_tip_col"
+    - "left_wrist_col"
+  right_palm_geoms:
+    - "right_palm_geom"
+    - "right_palm_heel_col"
+    - "right_thumb_base_col"
+    - "right_thumb_tip_col"
+    - "right_wrist_col"
   box_body: "blue_box"
   box_joint: "blue_box_freejoint"
   box_geoms: ["blue_box_geom"]

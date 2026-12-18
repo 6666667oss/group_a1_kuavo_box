@@ -21,7 +21,7 @@
     <default class="kuavo_palm">
       <!-- 仅与物体/料架/工作台 (bit 4) 碰撞 -->
       <geom type="box" contype="4" conaffinity="4" condim="6" group="3"
-            friction="2.6 0.38 0.05" solref="0.007 1.0" solimp="0.98 0.995 0.0005"/>
+            friction="2.6 0.38 0.05" solref="0.007 1.0" solimp="0.99 0.998 0.0002"/>
     </default>
     <default class="kuavo_body_col">
       <!-- 躯干/大小腿/上下臂/头部刚体碰撞体：contype=8 conaffinity=1，绝不自碰撞，与地面(1)及料架/工作台(conaffinity=15)真实碰撞 -->
@@ -203,8 +203,12 @@
                     <inertial pos="0.00481393 0.00873606 -0.0837543" quat="0.773545 0.00191573 -0.00427249 0.633725" mass="0.712412" diaginertia="0.00133239 0.00112502 0.000373427"/>
                     <joint name="zarm_l7_joint" pos="0 0 0" axis="0 1 0" range="-0.698132 0.698132"/>
                     <geom class="kuavo_visual" rgba="0.20 0.22 0.25 1" mesh="l_hand_pitch"/>
-                    <geom name="left_palm_geom" class="kuavo_palm" pos="0 0 -0.158" size="0.065 0.025 0.062" rgba="0.9 0.45 0.2 0.25"/>
-                    <site name="ee_left" pos="0 -0.025 -0.158" quat="0.7071068 0 0.7071068 0" size="0.012" rgba="0 1 0 0.8"/>
+                    <geom name="left_palm_geom" class="kuavo_palm" pos="-0.002 0.010 -0.188" size="0.043 0.020 0.064" rgba="0.9 0.45 0.2 0.25"/>
+                    <geom name="left_palm_heel_col" class="kuavo_palm" pos="-0.016 0.005 -0.090" size="0.028 0.031 0.036" rgba="0.9 0.45 0.2 0.25"/>
+                    <geom name="left_thumb_base_col" class="kuavo_palm" type="capsule" fromto="0.008 -0.026 -0.082  0.040 -0.047 -0.098" size="0.0170" rgba="0.9 0.45 0.2 0.25"/>
+                    <geom name="left_thumb_tip_col" class="kuavo_palm" type="capsule" fromto="0.040 -0.047 -0.098  0.053 -0.058 -0.163" size="0.0140" rgba="0.9 0.45 0.2 0.25"/>
+                    <geom name="left_wrist_col" class="kuavo_palm" type="cylinder" pos="0.000 0.004 -0.014" size="0.036 0.044" rgba="0.9 0.45 0.2 0.25"/>
+                    <site name="ee_left" pos="-0.002 -0.010 -0.188" quat="0.7071068 0 0.7071068 0" size="0.012" group="3" rgba="0 1 0 0.8"/>
                   </body>
                 </body>
               </body>
@@ -244,8 +248,12 @@
                     <inertial pos="0.00481393 -0.00870857 -0.0836411" quat="0.631284 0.000713926 0.000542849 0.775551" mass="0.712412" diaginertia="0.00131607 0.00110836 0.000374168"/>
                     <joint name="zarm_r7_joint" pos="0 0 0" axis="0 1 0" range="-0.698132 0.698132"/>
                     <geom class="kuavo_visual" rgba="0.20 0.22 0.25 1" mesh="r_hand_pitch"/>
-                    <geom name="right_palm_geom" class="kuavo_palm" pos="0 0 -0.158" size="0.065 0.025 0.062" rgba="0.9 0.45 0.2 0.25"/>
-                    <site name="ee_right" pos="0 0.025 -0.158" quat="0.7071068 0 0.7071068 0" size="0.012" rgba="0 1 0 0.8"/>
+                    <geom name="right_palm_geom" class="kuavo_palm" pos="-0.002 -0.010 -0.188" size="0.043 0.020 0.064" rgba="0.9 0.45 0.2 0.25"/>
+                    <geom name="right_palm_heel_col" class="kuavo_palm" pos="-0.016 -0.005 -0.090" size="0.028 0.031 0.036" rgba="0.9 0.45 0.2 0.25"/>
+                    <geom name="right_thumb_base_col" class="kuavo_palm" type="capsule" fromto="0.008 0.026 -0.082  0.040 0.047 -0.098" size="0.0170" rgba="0.9 0.45 0.2 0.25"/>
+                    <geom name="right_thumb_tip_col" class="kuavo_palm" type="capsule" fromto="0.040 0.047 -0.098  0.053 0.058 -0.163" size="0.0140" rgba="0.9 0.45 0.2 0.25"/>
+                    <geom name="right_wrist_col" class="kuavo_palm" type="cylinder" pos="0.000 -0.004 -0.014" size="0.036 0.044" rgba="0.9 0.45 0.2 0.25"/>
+                    <site name="ee_right" pos="-0.002 0.010 -0.188" quat="0.7071068 0 0.7071068 0" size="0.012" group="3" rgba="0 1 0 0.8"/>
                   </body>
                 </body>
               </body>

@@ -75,4 +75,18 @@
   <equality>
     <weld name="box_grasp_weld" body1="zarm_l7_link" body2="blue_box" active="false" solref="0.01 1" solimp="0.95 0.99 0.001"/>
   </equality>
+
+  <contact>
+    <!-- 局部增强手部10块碰撞体与蓝箱的切向静摩擦刚度，消除软接触粘性蠕变下滑且不影响双脚地面动力学 -->
+    <pair geom1="left_palm_geom" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_heel_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_base_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_tip_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_wrist_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_geom" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_heel_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_base_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_tip_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_wrist_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+  </contact>
 </mujoco>

@@ -30,6 +30,20 @@ def rot_z(yaw_rad: float) -> np.ndarray:
     )
 
 
+def rot_y(pitch_rad: float) -> np.ndarray:
+    """绕 Y 轴旋转 pitch_rad（弧度）的 3x3 旋转矩阵。"""
+    c = math.cos(pitch_rad)
+    s = math.sin(pitch_rad)
+    return np.array(
+        [
+            [c, 0.0, s],
+            [0.0, 1.0, 0.0],
+            [-s, 0.0, c],
+        ],
+        dtype=np.float64,
+    )
+
+
 def make_transform(R: np.ndarray, t: Sequence[float]) -> np.ndarray:
     """由 3x3 旋转矩阵与 3D 平移向量构建 4x4 齐次变换矩阵。"""
     T = np.eye(4, dtype=np.float64)
@@ -64,7 +78,10 @@ class GraspPointGenerator:
         self.pre_grasp_offset_m: float = float(plan_cfg.get("pre_grasp_offset_m", 0.08))
         self.palm_contact_offset_m: float = float(plan_cfg.get("palm_contact_offset_m", 0.005))
         self.grasp_squeeze_m: float = float(plan_cfg.get("grasp_squeeze_m", 0.008))
+        self.grasp_x_offset_m: float = float(plan_cfg.get("grasp_x_offset_m", 0.0))
         self.grasp_z_offset_m: float = float(plan_cfg.get("grasp_z_offset_m", 0.0))
+        self.grasp_pitch_deg: float = float(plan_cfg.get("grasp_pitch_deg", 0.0))
+        self.grasp_toe_in_deg: float = float(plan_cfg.get("grasp_toe_in_deg", 0.0))
         self.lift_height_m: float = float(plan_cfg.get("lift_height_m", 0.12))
         self.place_hover_height_m: float = float(plan_cfg.get("place_hover_height_m", 0.10))
         self.release_retreat_offset_m: float = float(plan_cfg.get("release_retreat_offset_m", 0.10))
@@ -73,13 +90,16 @@ class GraspPointGenerator:
         self.close_duration_s: float = float(ctrl_cfg.get("interp_close_duration_s", 1.2))
         self.lift_duration_s: float = float(ctrl_cfg.get("interp_lift_duration_s", 1.0))
 
+        # 若未显式传入末端偏置矩阵，则根据可选的指尖内收与手腕俯仰配置构造（两角为0时严格退化为单位阵）
+        R_l_default = rot_z(-math.radians(self.grasp_toe_in_deg)) @ rot_y(math.radians(self.grasp_pitch_deg))
+        R_r_default = rot_z(math.radians(self.grasp_toe_in_deg)) @ rot_y(math.radians(self.grasp_pitch_deg))
         self.R_ee_left_offset = (
-            np.eye(3, dtype=np.float64)
+            R_l_default
             if R_ee_left_offset is None
             else np.asarray(R_ee_left_offset, dtype=np.float64).reshape(3, 3)
         )
         self.R_ee_right_offset = (
-            np.eye(3, dtype=np.float64)
+            R_r_default
             if R_ee_right_offset is None
             else np.asarray(R_ee_right_offset, dtype=np.float64).reshape(3, 3)
         )
@@ -110,8 +130,8 @@ class GraspPointGenerator:
         z_off = self.grasp_z_offset_m if z_offset_m is None else float(z_offset_m)
         y_dist = half_span + lateral_offset_m
 
-        T_box_left = make_transform(self.R_ee_left_offset, [0.0, y_dist, z_off])
-        T_box_right = make_transform(self.R_ee_right_offset, [0.0, -y_dist, z_off])
+        T_box_left = make_transform(self.R_ee_left_offset, [self.grasp_x_offset_m, y_dist, z_off])
+        T_box_right = make_transform(self.R_ee_right_offset, [self.grasp_x_offset_m, -y_dist, z_off])
         return T_world_box @ T_box_left, T_world_box @ T_box_right
 
     def make_pre_grasp_targets(self, detection: BoxDetection) -> DualArmTargets:
