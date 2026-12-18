@@ -50,7 +50,7 @@ group_a1_kuavo_box/
 │   ├── presentation_outline.md  # 16 页结课答辩 PPT 大纲与 Demo Day 10 分钟脚本
 │   ├── repro_checklist.md       # Day 19 异机复现核查表与个人分工签字模板
 │   └── figures/                 # 精选实测诊断曲线与视觉叠加图
-├── tests/                       # 34 项契约、模块单元、12-DOF 步态、全身桌体碰撞、手箱零穿模与全链路端到端测试
+├── tests/                       # 35 项契约、模块单元、12-DOF 步态、全身桌体碰撞、手箱零穿模、防倒车保护与全链路端到端测试
 ├── requirements.txt             # Python 依赖（Python 3.10 + MuJoCo 3.2.7 + ONNX Runtime 1.23.2）
 └── README.md
 ```
@@ -93,7 +93,7 @@ conda create -p D:\conda-envs\kuavo_a1 python=3.10 -y
 # 2. 安装精确锁定的依赖版本
 pip install -r requirements.txt
 
-# 3. 运行全量契约、M1–M5 单元、双足步态、全身桌体碰撞、手箱零穿模与全链路闭环测试（预期 34 passed）
+# 3. 运行全量契约、M1–M5 单元、双足步态、全身桌体碰撞、手箱零穿模、防倒车保护与全链路闭环测试（预期 35 passed）
 pytest -v
 
 # 4. [默认] 全真物理自由浮动双足（freebase + AMP-RL + 纯视觉 + 纯物理）固定基准位完整演示与录屏
@@ -134,7 +134,7 @@ python -m experiments.analyze_yhand --input yhand_exp/yhand_trials.csv --out-dir
 - **第三方模型与开源资源来源**：详见 [robots/MODEL_SOURCES.md](robots/MODEL_SOURCES.md)（乐聚官方 MIT 开源 Kuavo `biped_s45`，commit `a022a9c`）。
 - **抓取辅助与移动机制披露**：
   - 当前默认抓取模式：`assistance_mode: none`（纯物理抱取优先，预留 `gated_weld` 门控兜底）；在 `zarm_l7_link` / `zarm_r7_link` 装配贴合官方手部 STL 外形的左右手各 5 块 `condim="6"` 刚体碰撞体（四指掌面、掌根、两段大拇指胶囊、圆柱手腕），配合手—箱局部 `<pair>` 切向静摩擦刚度 `solreffriction="0.0015 1.0"`、13° 自然内收抓姿与 `CLEAR_RACK` 胸前对称居中收臂，在无任何吸附约束下消除手部穿模并消除持箱粘性下滑。
-  - 当前默认全真物理移动与平衡模式（`--physics-mode freebase`）：基于 `robots/kuavo/kuavo_s45_freebase.xml` 与官方 `policy_v45_amp.onnx`，移除一切底座平面引导约束，使用 **真实 6-DOF 自由浮动 `<freejoint/>` + 26 个鞋底地面碰撞体 + 10 处全身连杆碰撞体 + 500 Hz 纯力矩电机 PD 与双臂重力前馈补偿 + 50 Hz AMP-RL 自平衡步行**；固定基准位（`42.19 s`, `lift=0.1286 m`, `oob=0.0 m`）与随机种子 `seed=1/2/3`（`40.89 s / 52.60 s / 39.50 s`, `oob=0.0 m / tilt=0.0°`, 平均足底支反力 `572.2–575.0 N`）均全 5 阶段 `SUCCESS`。
+  - 当前默认全真物理移动与平衡模式（`--physics-mode freebase`）：基于 `robots/kuavo/kuavo_s45_freebase.xml` 与官方 `policy_v45_amp.onnx`，移除一切底座平面引导约束，使用 **真实 6-DOF 自由浮动 `<freejoint/>` + 26 个鞋底地面碰撞体 + 10 处全身连杆碰撞体 + 500 Hz 纯力矩电机 PD 与双臂重力前馈补偿 + 50 Hz AMP-RL 自平衡步行**，并在 `FreebaseNavigator` 中内置离架刹稳门禁、防向后溜车动态恢复解锁与双向急刹保护；固定基准位（离线 `37.69 s` / 1.0x `--viewer` `37.57 s`, `lift=0.1286–0.1307 m`, `oob=0.0 m`）与随机种子 `seed=1/2/3`（`62.60 s / 45.06 s / 41.22 s`, `oob=0.0 m / tilt=0.0°`, 平均足底支反力 `572.5–575.8 N`）均全 5 阶段 `SUCCESS`。
   - 同时保留 `planar` 兼容基线（`--physics-mode planar`，按课程总计划书 §3.3/§4.1 保留 12-DOF 真实下肢迈步 + 3-DOF 平面防倾倒引导），`dev_seeds.yaml` 10/10 与边界压测 `9/9` 均持续通过。
 - **已知限制与当前实测状态**：
   - 仿真阶段全链路（M1–M5，含 12-DOF 真实双足迈步）已在固定基准位（`26.41 s`, 离架 `0.1410 m`）、开发扰动集 `configs/dev_seeds.yaml`（`10/10` 自主成功，`26.528 s ± 0.307 s`，远距视觉均值 `8.60 mm`/近距 `2.41 mm`）以及确定性极限边界 `run_boundary_stress.py`（`B01–B09` 纯物理 `9/9` + `B10 gated_weld` 抬升 `0.1443 m` 闭环验证）完成实测，详见 [结课项目报告](docs/project_report.md)；

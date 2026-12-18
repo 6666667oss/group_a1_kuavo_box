@@ -10,9 +10,10 @@ import numpy as np
 import yaml
 
 from control.dual_arm_ik import DualArmIK
+from control.freebase_navigator import FreebaseNavigator
 from control.grasp_controller import GraspController
 from experiments.runner import _FREEBASE_Q_READY_14, EpisodeConfig, run_episode
-from interfaces import BoxDetection
+from interfaces import BoxDetection, StandPose
 from planning.grasp_points import GraspPointGenerator
 from planning.state_machine import TaskState
 from scene.env import FactoryEnv
@@ -314,3 +315,71 @@ def test_freebase_hand_box_zero_visual_penetration_and_real_contact() -> None:
         assert max_vis_pen_mm < 2.0, f"手部视觉网格侵入蓝箱过多: {max_vis_pen_mm:.2f} mm"
     finally:
         env.close()
+
+
+def test_freebase_navigator_prevents_backward_runaway_and_requires_settle() -> None:
+    """验证持箱倒退离架未刹稳禁止切换，以及前向搬运出现向后溜车/失控时能解锁恢复或立定急刹。"""
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    nav = FreebaseNavigator(control_config=ctrl_cfg)
+
+    # 1. CLEAR_RACK (back_only=True, carrying=True)：走廊内高速倒退时必须继续立定刹车且不得提前 reached
+    cur_rack = StandPose(0.42, 0.0, 0.0)
+    nav.reset(current_pose=cur_rack)
+    nav.set_target(
+        StandPose(0.40, 0.0, 0.0),
+        carrying=True,
+        arm_raised=True,
+        pos_tol_m=0.095,
+        yaw_tol_rad=0.14,
+        back_only=True,
+    )
+    t_s = 0.0
+    for i in range(50):  # 0.50 s > settle_hold_s (0.35 s)
+        t_s = (i + 1) * 0.01
+        vx, vy, wz, stance = nav.compute_velocity_cmd(cur_rack, t_s, body_vx_mps=-0.40)
+        assert stance == 1.0 and (vx, vy, wz) == (0.0, 0.0, 0.0)
+        assert nav.get_status(cur_rack, t_s).reached is False
+
+    # 速度降至 -0.05 m/s 并稳定保持 >= 0.35 s 后才允许报告 reached
+    for j in range(15):
+        t_s += 0.01
+        nav.compute_velocity_cmd(cur_rack, t_s, body_vx_mps=-0.05)
+    for j in range(40):
+        t_s += 0.01
+        nav.compute_velocity_cmd(cur_rack, t_s, body_vx_mps=-0.05)
+    assert nav.get_status(cur_rack, t_s).reached is True
+
+    # 2. TRANSPORT (back_only=False, carrying=True)：轻度向后溜车解锁前向恢复上限；重度倒车触发立定急刹
+    cur_tr = StandPose(0.0, 0.0, -0.5 * math.pi)
+    nav.reset(current_pose=cur_tr)
+    nav.set_target(
+        StandPose(0.0, -1.05, -0.5 * math.pi),
+        carrying=True,
+        arm_raised=True,
+        pos_tol_m=0.075,
+        yaw_tol_rad=0.12,
+        back_only=False,
+    )
+    t_tr = 0.0
+    vx_cmd_slip = 0.0
+    stance_slip = 1.0
+    for _ in range(15):
+        t_tr += 0.01
+        vx_cmd_slip, _, _, stance_slip = nav.compute_velocity_cmd(cur_tr, t_tr, body_vx_mps=-0.12)
+    assert stance_slip == 0.0
+    assert vx_cmd_slip > 0.12, f"轻度向后溜车未能破除饱和上限发出正向恢复指令: vx_cmd={vx_cmd_slip:.3f}"
+
+    # 施加重度向后失控速度 -0.35 m/s 触发 _vx_lp < -0.24 急刹，并在后续 0.30 s 内保持 stance=1.0
+    brake_triggered = False
+    for _ in range(15):
+        t_tr += 0.01
+        vx_b, vy_b, wz_b, stance_b = nav.compute_velocity_cmd(cur_tr, t_tr, body_vx_mps=-0.35)
+        if stance_b == 1.0 and (vx_b, vy_b, wz_b) == (0.0, 0.0, 0.0):
+            brake_triggered = True
+            break
+    assert brake_triggered is True, "向后失控速度低于 -0.24 m/s 未触发立定急刹"
+
+    for _ in range(25):  # 0.25 s < 0.35 s 急刹锁定期
+        t_tr += 0.01
+        vx_hold, vy_hold, wz_hold, stance_hold = nav.compute_velocity_cmd(cur_tr, t_tr, body_vx_mps=0.0)
+        assert stance_hold == 1.0 and (vx_hold, vy_hold, wz_hold) == (0.0, 0.0, 0.0)

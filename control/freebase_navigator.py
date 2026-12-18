@@ -97,8 +97,8 @@ class FreebaseNavigator:
         self.yaw_tol_rad = self.default_yaw_tol_rad if yaw_tol_rad is None else float(yaw_tol_rad)
 
         if self.carrying:
-            self._arm_bias = -0.16
-            self._vx_max = 0.04
+            self._arm_bias = -0.15
+            self._vx_max = 0.09
         elif self.arm_raised:
             self._arm_bias = -0.02
             self._vx_max = 0.24
@@ -164,15 +164,21 @@ class FreebaseNavigator:
             in_inner = (dist <= self.pos_tol_m) and (abs(e_yaw) <= self.yaw_tol_rad)
             in_outer = (dist <= self.pos_tol_m * 1.30) and (abs(e_yaw) <= self.yaw_tol_rad * 1.30)
 
+        # 持箱倒退离架到位后，须先立定刹稳(|_vx_lp| < 0.12 m/s)才开始计时切换，严禁带着倒车初速冲入 TRANSPORT
+        vel_settled = (not (self._back_only and self.carrying)) or (abs(self._vx_lp) < 0.12)
+
         if in_inner:
-            if self._in_tol_since_s is None:
-                self._in_tol_since_s = float(sim_time_s)
-            if (float(sim_time_s) - self._in_tol_since_s) >= hold_req:
-                self._reached_stable = True
+            if vel_settled:
+                if self._in_tol_since_s is None:
+                    self._in_tol_since_s = float(sim_time_s)
+                if (float(sim_time_s) - self._in_tol_since_s) >= hold_req:
+                    self._reached_stable = True
+            else:
+                self._in_tol_since_s = None
             return 0.0, 0.0, 0.0, 1.0
 
         if self._in_tol_since_s is not None and in_outer:
-            if (float(sim_time_s) - self._in_tol_since_s) >= hold_req:
+            if vel_settled and (float(sim_time_s) - self._in_tol_since_s) >= hold_req:
                 self._reached_stable = True
             return 0.0, 0.0, 0.0, 1.0
         self._in_tol_since_s = None
@@ -206,6 +212,10 @@ class FreebaseNavigator:
         if self.carrying and (not is_backing) and ((self._vx_lp > 0.28) or (dist < 0.30 and self._vx_lp > 0.15)):
             self._brake_until_s = float(sim_time_s) + 0.25
             return 0.0, 0.0, 0.0, 1.0
+        # 非后退持箱期出现向后失控滑行 (vx_lp < -0.24 m/s) 时，立即触发 0.35 s 立定急刹清零倒退动量
+        if self.carrying and (not is_backing) and self._vx_lp < -0.24:
+            self._brake_until_s = float(sim_time_s) + 0.35
+            return 0.0, 0.0, 0.0, 1.0
 
         max_wz = 0.85 if self._is_return_mode else 0.75
         is_pure_turn = False
@@ -235,6 +245,10 @@ class FreebaseNavigator:
                 v_des = float(np.clip(0.70 * ex_b, -0.22, 0.20))
                 vy_cmd = float(np.clip(0.95 * ey_b, -0.22, 0.22))
                 wz_cmd = float(np.clip(1.65 * e_yaw, -max_wz, max_wz))
+            elif self.carrying:
+                v_des = float(np.clip(0.55 * ex_b, -0.18, 0.08))
+                vy_cmd = float(np.clip(0.90 * ey_b, -0.22, 0.22))
+                wz_cmd = float(np.clip(1.6 * e_yaw, -max_wz, max_wz))
             else:
                 v_des = float(np.clip(0.55 * ex_b, -0.18, 0.08))
                 vy_cmd = float(np.clip(0.80 * ey_b, -0.18, 0.18))
@@ -244,13 +258,21 @@ class FreebaseNavigator:
                 v_des = float(np.clip(0.82 * ex_b, -0.26, 0.22))
                 vy_cmd = float(np.clip(1.05 * ey_b, -0.24, 0.24))
                 wz_cmd = float(np.clip(1.4 * e_yaw, -max_wz, max_wz))
+            elif self.carrying:
+                v_des = float(np.clip(0.75 * ex_b, -0.25, 0.16))
+                vy_cmd = float(np.clip(1.15 * ey_b, -0.26, 0.26))
+                wz_cmd = float(np.clip(1.3 * e_yaw, -max_wz, max_wz))
             else:
                 v_des = float(np.clip(0.75 * ex_b, -0.25, 0.16))
                 vy_cmd = float(np.clip(0.95 * ey_b, -0.20, 0.20))
                 wz_cmd = float(np.clip(1.3 * e_yaw, -max_wz, max_wz))
 
         vx_min_eff = -0.28 if (is_pure_turn and self.carrying) else -0.50
-        vx_cmd = float(np.clip(v_des + self._arm_bias + 0.70 * (v_des - self._vx_lp), vx_min_eff, self._vx_max))
+        # 非后退持箱期若正在向后溜车 (vx_lp < -0.06)，动态放开前向恢复上限至 0.28 并提高阻尼增益破除饱和死锁
+        back_slip = self.carrying and (not is_backing) and self._vx_lp < -0.06
+        vx_max_eff = 0.28 if back_slip else self._vx_max
+        kv = 1.00 if back_slip else 0.70
+        vx_cmd = float(np.clip(v_des + self._arm_bias + kv * (v_des - self._vx_lp), vx_min_eff, vx_max_eff))
         return vx_cmd, vy_cmd, wz_cmd, 0.0
 
     def get_status(
