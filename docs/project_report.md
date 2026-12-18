@@ -3,6 +3,8 @@
 > **项目定位**：智能产线 A→B→C 展示线第一环（A1 组，5 人团队）  
 > **代码基线**：`b4a2845` ｜ **配置快照**：`scene_config: v0.4-kuavo-s45-biped-gait` / `control_config: v0.4-kuavo-s45-biped-gait`  
 > **运行环境**：Windows 11 + Python 3.10.22 + MuJoCo 3.2.7 + NumPy 1.26.4 + OpenCV 4.10.0.84
+>
+> **更新提示（2026-12-18）**：本报告正文仍保留 `b4a2845` 的 planar 基线叙述；最新代码已默认 `freebase`，并完成场景美化（蓝色周转箱改为 2×3 六料格结构，新增纯视觉厂房/输送线装饰）。场景改动、合并后 37 passed 与视觉回归实测见 [scene_beautify_report.md](scene_beautify_report.md)。
 
 ---
 

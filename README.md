@@ -33,24 +33,33 @@ group_a1_kuavo_box/
 │   ├── kuavo/                   # Kuavo biped_s45 STL/MJCF（freebase_amp_rl 与 planar_3dof）及 ONNX 策略
 │   └── MODEL_SOURCES.md         # 模型/权重来源、许可证与本组修改记录
 ├── scene/                       # [M1] 产线 MJCF 场景（freebase & planar）与 MuJoCo 环境封装
+│   ├── factory_scene.xml        # planar 兼容基线场景
+│   ├── factory_scene_freebase.xml # freebase 默认全真物理场景
+│   ├── factory_decor.xml        # 纯视觉厂房/输送线/标识装饰（全部 contype=0）
+│   ├── assets/                  # 自生成标识/警示/墙板纹理与 generate_assets.py
+│   └── env.py                   # MuJoCo 环境封装
 ├── perception/                  # [M2] 蓝色分割、深度反投影、位姿估计与放置核验
 ├── planning/                    # [M3] 站位规划、抓点生成与 18 状态 FSM
 ├── control/                     # [M1+M4] AMP-RL 500 Hz 力矩步态、三档自由浮动导航、双臂DLS-IK与抓取控制
+├── experiments/                 # [M5] 闭环执行、批跑、边界压测、结果分析与视觉评估
 │   ├── analyze_results.py       # [M5] 表 B.1 自动汇总、感知/控制曲线与报告导出
 │   ├── analyze_yhand.py         # [M5] 1 号 Yhand Mini 表 C.1 统计与对照出图
+│   ├── eval_scene_vision.py     # [M5] 美化后 planar/freebase 多扰动位姿视觉回归评估
 │   ├── run_boundary_stress.py   # [M5] 9 项纯物理极限边界 + 1 项 gated_weld 压测
 │   ├── run_batch_trials.py      # [M5] 自动化随机批跑（含正式种子锁定门禁）
 │   ├── run_single_demo.py       # [M5] 单次任务演示（支持 --dx/--dy/--dyaw 与录屏）
+│   ├── runner.py                # [M5] 18 状态闭环执行器与证据落盘
 │   └── results/                 # 存放原始 CSV、日志、失败截图与演示视频
 ├── yhand_exp/
 │   ├── yhand_trials.csv         # 1 号 Yhand Mini 20 次实验表 C.1 与媒体索引
 │   └── media_index.md
 ├── docs/                        # 结课报告、PPT 提纲、复现检查表、精选图与联调日志
 │   ├── project_report.md        # 结课项目报告正文（含表 B.1 / 边界压测 / 精选图）
+│   ├── scene_beautify_report.md # 场景美化与视觉回归验证报告
 │   ├── presentation_outline.md  # 16 页结课答辩 PPT 大纲与 Demo Day 10 分钟脚本
 │   ├── repro_checklist.md       # Day 19 异机复现核查表与个人分工签字模板
 │   └── figures/                 # 精选实测诊断曲线与视觉叠加图
-├── tests/                       # 35 项契约、模块单元、12-DOF 步态、全身桌体碰撞、手箱零穿模、防倒车保护与全链路端到端测试
+├── tests/                       # 37 项契约、模块单元、12-DOF 步态、全身桌体碰撞、手箱零穿模、防倒车保护、场景美化与全链路端到端测试
 ├── requirements.txt             # Python 依赖（Python 3.10 + MuJoCo 3.2.7 + ONNX Runtime 1.23.2）
 └── README.md
 ```
@@ -62,6 +71,8 @@ group_a1_kuavo_box/
 | **M3 任务规划** | 待定 | `planning/`、状态机与异常恢复 | `feat/m3-planning-fsm` |
 | **M4 运动与控制** | 待定 | `control/`（双臂 IK、插值、抓取与辅助） | `feat/m4-dual-arm-control` |
 | **M5 集成与实验** | 待定 | `interfaces.py`、`experiments/`、`yhand_exp/`、`docs/` | `feat/m5-experiments-yhand` |
+
+> **场景美化（2026-12-18）**：蓝色周转箱由实心方块升级为带底板/外壁/加强圈/1 纵 2 横隔板的 **2×3 六料格注塑箱**（外廓 0.24×0.34×0.18 m、质量 1.0 kg 与惯量不变，12 个结构碰撞体全部纳入 `box_geoms` 接触统计）；同时加入纯视觉的厂房墙面、标识、输送线、警示地面、料架斜撑/下层料盒与工作台抽屉柜等（全部 `contype=0/conaffinity=0`，不参与物理）。视觉回归：freebase 远距均值 `7.14 mm` / 近距 `2.21 mm`，32/32 工况有效；合并后全量测试 **37 passed**。详见 [docs/scene_beautify_report.md](docs/scene_beautify_report.md)。
 
 ---
 
@@ -93,7 +104,7 @@ conda create -p D:\conda-envs\kuavo_a1 python=3.10 -y
 # 2. 安装精确锁定的依赖版本
 pip install -r requirements.txt
 
-# 3. 运行全量契约、M1–M5 单元、双足步态、全身桌体碰撞、手箱零穿模、防倒车保护与全链路闭环测试（预期 35 passed）
+# 3. 运行全量契约、M1–M5 单元、双足步态、全身桌体碰撞、手箱零穿模、防倒车保护、场景美化与全链路闭环测试（预期 37 passed）
 pytest -v
 
 # 4. [默认] 全真物理自由浮动双足（freebase + AMP-RL + 纯视觉 + 纯物理）固定基准位完整演示与录屏
@@ -121,6 +132,9 @@ python -m experiments.analyze_results --input experiments/results/formal_trials.
 
 # 9. 1 号 Yhand Mini 表 C.1 实物数据统计与对照出图（待线下写入 20 条实测后运行）
 python -m experiments.analyze_yhand --input yhand_exp/yhand_trials.csv --out-dir yhand_exp/report
+
+# 10. 场景美化后的视觉回归评估（planar/freebase × 远/近距 × 8 个扰动位姿；WSL/Linux 需先设置 MUJOCO_GL=glfw）
+python -m experiments.eval_scene_vision --output-dir experiments/results/scene_vision_eval
 ```
 
 ### 复位方法

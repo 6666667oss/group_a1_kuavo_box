@@ -201,7 +201,10 @@ class FreebaseNavigator:
             and dist < 0.95
             and abs(e_yaw) < 1.90
         )
-        is_backing = self._back_only or smart_back or (ex_b < -0.04 and abs(ey_b) < 0.30 and abs(e_yaw) < 0.35 and dist < 0.72)
+        # back_only 只在目标仍位于机体后方（ex_b < 0）时进入纯倒退分支；若已越过目标，则退出该分支，
+        # 改为普通导航转向/前行回收侧向误差，避免持箱离架在目标后方持续后溜而超时。
+        back_only_active = self._back_only and ex_b < 0.0
+        is_backing = back_only_active or smart_back or (ex_b < -0.04 and abs(ey_b) < 0.30 and abs(e_yaw) < 0.35 and dist < 0.72)
 
         # 双向防前冲立定稳姿保护（Speed Governor：后退前冲刹停 + 前行超速刹停）
         if float(sim_time_s) < self._brake_until_s:
