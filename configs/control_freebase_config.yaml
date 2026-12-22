@@ -93,5 +93,5 @@ control:
   min_contact_hold_s: 0.3
   contact_force_thresh_n: 1.0
   table_support_force_thresh_n: 2.0
-  base_level_alpha: 0.20
-  arm_obs_isolation: false
+  base_level_alpha: 0.08
+  arm_obs_isolation: true

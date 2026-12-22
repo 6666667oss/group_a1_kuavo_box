@@ -331,6 +331,7 @@ def run_episode(
             if env.is_freebase:
                 assert freebase_nav is not None
                 body_vx_now = float(rstate.get("base_body_vx", 0.0))
+                body_vy_now = float(rstate.get("base_body_vy", 0.0))
                 if cmd.stop_base or cmd.base_target is None:
                     freebase_nav.stop(current_pose=cur_base)
                     last_waypoint = None
@@ -352,7 +353,7 @@ def run_episode(
                         last_waypoint = cmd.base_target
                     if fb_approach_phase == "pre_stand":
                         fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
-                            cur_base, now_s, body_vx_mps=body_vx_now
+                            cur_base, now_s, body_vx_mps=body_vx_now, body_vy_mps=body_vy_now
                         )
                         pre_st = freebase_nav.get_status(cur_base, now_s - fsm.state_enter_time_s)
                         if pre_st.reached:
@@ -393,7 +394,7 @@ def run_episode(
                             )
                             last_waypoint = cmd.base_target
                         fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
-                            cur_base, now_s, body_vx_mps=body_vx_now
+                            cur_base, now_s, body_vx_mps=body_vx_now, body_vy_mps=body_vy_now
                         )
                 elif fsm.state == TaskState.CLEAR_RACK and fb_tuck_active:
                     freebase_nav.stop(current_pose=cur_base)
@@ -469,7 +470,7 @@ def run_episode(
                         )
                         last_waypoint = cmd.base_target
                     fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
-                        cur_base, now_s, body_vx_mps=body_vx_now
+                        cur_base, now_s, body_vx_mps=body_vx_now, body_vy_mps=body_vy_now
                     )
             else:
                 assert base_ctrl is not None and gait_ctrl is not None

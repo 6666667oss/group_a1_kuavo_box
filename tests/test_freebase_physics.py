@@ -383,3 +383,64 @@ def test_freebase_navigator_prevents_backward_runaway_and_requires_settle() -> N
         t_tr += 0.01
         vx_hold, vy_hold, wz_hold, stance_hold = nav.compute_velocity_cmd(cur_tr, t_tr, body_vx_mps=0.0)
         assert stance_hold == 1.0 and (vx_hold, vy_hold, wz_hold) == (0.0, 0.0, 0.0)
+
+
+def test_freebase_walking_stability_and_command_smoothness() -> None:
+    """验证导航指令斜率限幅无阶跃冲击、连续转向无跳变，以及官方手臂观测隔离下端臂行走姿态平稳。"""
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    assert ctrl_cfg["control"]["arm_obs_isolation"] is True
+
+    # 1. 验证 FreebaseNavigator 起步与转向过渡期间 10ms 单步变化严格受斜率限幅约束
+    nav = FreebaseNavigator(control_config=ctrl_cfg)
+    cur = StandPose(0.0, 0.0, 0.0)
+    nav.reset(current_pose=cur)
+    nav.set_target(StandPose(0.0, -1.5, -0.5 * math.pi), carrying=True, arm_raised=True)
+    cmds = []
+    for i in range(60):
+        t_s = (i + 1) * 0.01
+        # 模拟机身平滑右转跨越纯转区 -> 余弦衰减弧线区 -> 直行区
+        yaw_sim = -0.025 * i
+        pose_i = StandPose(0.0, 0.0, yaw_sim)
+        cmds.append(nav.compute_velocity_cmd(pose_i, t_s, body_vx_mps=0.0, body_vy_mps=0.0))
+    arr = np.asarray(cmds, dtype=np.float64)
+    assert np.all(arr[:, 3] == 0.0)
+    max_dvx = float(np.max(np.abs(np.diff(arr[:, 0]))))
+    max_dvy = float(np.max(np.abs(np.diff(arr[:, 1]))))
+    max_dwz = float(np.max(np.abs(np.diff(arr[:, 2]))))
+    assert max_dvx <= 0.025, f"cmd_vx 单步跳变过大: {max_dvx:.4f}"
+    assert max_dvy <= 0.025, f"cmd_vy 单步跳变过大: {max_dvy:.4f}"
+    assert max_dwz <= 0.025, f"cmd_wz 单步跳变过大: {max_dwz:.4f}"
+
+    # 2. 验证 arm_obs_isolation=True 端臂静立与行走时无大角度前倾与高频滚转晃动
+    xml_path = ROOT / scene_cfg["robot_model"]["xml_path"]
+    env = FactoryEnv(xml_path=xml_path, scene_config=scene_cfg, control_config=ctrl_cfg)
+    env.load()
+    try:
+        env.reset(seed=0, run_set="demo", fixed_baseline=True)
+        assert env.model is not None and env.data is not None
+        env.data.qpos[0] = -1.5
+        env.data.qpos[1] = 1.5
+        mujoco.mj_forward(env.model, env.data)
+
+        pitches_deg = []
+        rolls_deg = []
+        wx_list = []
+        for k in range(200):  # 2.0 s 端臂斜坡起步前向步行
+            ramp = min(1.0, (k + 1) / 40.0)
+            env.step_freebase_control(0.15 * ramp, 0.0, 0.0, 0.0, (0.0, 0.08), _FREEBASE_Q_READY_14)
+            if k >= 50:
+                R = env.data.xmat[env._base_body_id].reshape(3, 3)
+                sy = math.sqrt(float(R[0, 0] ** 2 + R[1, 0] ** 2))
+                roll_d = math.degrees(math.atan2(float(R[2, 1]), float(R[2, 2])))
+                pitch_d = math.degrees(math.atan2(float(-R[2, 0]), sy))
+                rolls_deg.append(abs(roll_d))
+                pitches_deg.append(abs(pitch_d))
+                wx_list.append(float(env.data.qvel[3]))
+
+        assert max(pitches_deg) < 2.5, f"端臂行走躯干俯仰角过大: max={max(pitches_deg):.2f} deg"
+        assert max(rolls_deg) < 2.5, f"端臂行走躯干滚转角过大: max={max(rolls_deg):.2f} deg"
+        wx_rms = float(np.sqrt(np.mean(np.square(wx_list))))
+        assert wx_rms < 0.11, f"端臂行走滚转角速度抖动过大: wx_rms={wx_rms:.4f} rad/s"
+    finally:
+        env.close()

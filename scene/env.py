@@ -708,8 +708,10 @@ class FactoryEnv:
             vx_w = float(data.qvel[self._base_free_dof_adr])
             vy_w = float(data.qvel[self._base_free_dof_adr + 1])
             base_body_vx = float(math.cos(byaw) * vx_w + math.sin(byaw) * vy_w)
+            base_body_vy = float(-math.sin(byaw) * vx_w + math.cos(byaw) * vy_w)
         else:
             base_body_vx = 0.0
+            base_body_vy = 0.0
 
         return {
             "base_pose": StandPose(x=bx, y=by, yaw=_wrap_angle_rad(byaw)),
@@ -721,6 +723,7 @@ class FactoryEnv:
             "q_left_arm": q_left_arm,
             "q_right_arm": q_right_arm,
             "base_body_vx": base_body_vx,
+            "base_body_vy": base_body_vy,
             "q_left_leg": np.array([data.qpos[adr] for adr in self._left_leg_qpos_adrs], dtype=np.float64),
             "q_right_leg": np.array([data.qpos[adr] for adr in self._right_leg_qpos_adrs], dtype=np.float64),
             "l_foot_sole_pos": (
