@@ -130,6 +130,9 @@ def test_freebase_full_body_table_collision_blocks_penetration() -> None:
         assert env.model is not None and env.data is not None
         body_cols = (
             "torso_col",
+            "torso_shoulder_col",
+            "torso_waist_col",
+            "torso_pelvis_col",
             "l_thigh_col",
             "r_thigh_col",
             "l_shin_col",
@@ -198,7 +201,7 @@ def test_freebase_hand_box_zero_visual_penetration_and_real_contact() -> None:
 
     left_geoms = tuple(scene_cfg["robot_model"]["left_palm_geoms"])
     right_geoms = tuple(scene_cfg["robot_model"]["right_palm_geoms"])
-    assert len(left_geoms) == 5 and len(right_geoms) == 5
+    assert len(left_geoms) == 9 and len(right_geoms) == 9
 
     env = FactoryEnv(xml_path=xml_path, scene_config=scene_cfg, control_config=ctrl_cfg)
     env.load()
