@@ -1,0 +1,86 @@
+{
+  "planar/far": {
+    "n": 8,
+    "valid": 8,
+    "center_err_mm": {
+      "mean": 7.666,
+      "max": 8.624
+    },
+    "yaw_err_deg": {
+      "mean": 0.004,
+      "max": 0.009
+    },
+    "left_grasp_err_mm": {
+      "mean": 7.662,
+      "max": 8.637
+    },
+    "right_grasp_err_mm": {
+      "mean": 7.67,
+      "max": 8.611
+    },
+    "confidence_min": 0.9304
+  },
+  "planar/near": {
+    "n": 8,
+    "valid": 8,
+    "center_err_mm": {
+      "mean": 2.453,
+      "max": 2.788
+    },
+    "yaw_err_deg": {
+      "mean": 0.004,
+      "max": 0.009
+    },
+    "left_grasp_err_mm": {
+      "mean": 2.45,
+      "max": 2.777
+    },
+    "right_grasp_err_mm": {
+      "mean": 2.456,
+      "max": 2.798
+    },
+    "confidence_min": 0.9692
+  },
+  "freebase/far": {
+    "n": 8,
+    "valid": 8,
+    "center_err_mm": {
+      "mean": 7.138,
+      "max": 8.304
+    },
+    "yaw_err_deg": {
+      "mean": 0.004,
+      "max": 0.009
+    },
+    "left_grasp_err_mm": {
+      "mean": 7.135,
+      "max": 8.315
+    },
+    "right_grasp_err_mm": {
+      "mean": 7.142,
+      "max": 8.294
+    },
+    "confidence_min": 0.9331
+  },
+  "freebase/near": {
+    "n": 8,
+    "valid": 8,
+    "center_err_mm": {
+      "mean": 2.208,
+      "max": 2.397
+    },
+    "yaw_err_deg": {
+      "mean": 0.015,
+      "max": 0.092
+    },
+    "left_grasp_err_mm": {
+      "mean": 2.234,
+      "max": 2.383
+    },
+    "right_grasp_err_mm": {
+      "mean": 2.181,
+      "max": 2.411
+    },
+    "confidence_min": 0.972
+  }
+}

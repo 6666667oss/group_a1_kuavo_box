@@ -1,0 +1,184 @@
+{
+  "record": {
+    "trial_id": 1,
+    "seed": 0,
+    "init_box_pose": [
+      1.2,
+      3.572576141381847e-17,
+      0.9099639861126803,
+      9.280884135347835e-21
+    ],
+    "run_set": "demo",
+    "version": "5bf5a7e|v0.5-kuavo-s45-freebase-rl|v0.5-kuavo-s45-freebase-rl",
+    "perception": "SUCCESS",
+    "grasp": "SUCCESS",
+    "transport": "SUCCESS",
+    "place": "SUCCESS",
+    "return_home": "SUCCESS",
+    "duration_s": 51.2,
+    "human_intervention": 0,
+    "fail_stage": "NONE",
+    "note": "completed",
+    "assistance": "none",
+    "evidence_dir": "experiments/results/scene_beautify_demo",
+    "observation_source": "camera_vision"
+  },
+  "final_state": "DONE",
+  "offline_checks": {
+    "reset_info": {
+      "seed": 0,
+      "resample_count": 0,
+      "settled": true,
+      "init_box_pose": [
+        1.2,
+        3.572576141381847e-17,
+        0.9099639861126803,
+        9.280884135347835e-21
+      ]
+    },
+    "max_lift_height_m": 0.1624,
+    "transport_min_box_z_m": 1.0518,
+    "transport_max_tilt_deg": 4.26,
+    "place_gt_inside": true,
+    "place_gt_oob_m": 0.0,
+    "place_gt_tilt_deg": 0.0,
+    "place_gt_center": [
+      0.0027,
+      -1.4911,
+      0.89
+    ],
+    "return_pos_err_m": 0.0697,
+    "return_yaw_err_deg": 2.659,
+    "perception_errors_m": [
+      0.00724,
+      0.00144
+    ],
+    "physics_mode": "freebase_amp_rl",
+    "min_base_height_m": 0.8458,
+    "max_base_tilt_deg": 10.08,
+    "mean_foot_ground_force_n": 574.7
+  },
+  "perception_records": [
+    {
+      "state": "PERCEIVE_BOX",
+      "time_s": 0.31,
+      "camera_id": "head_cam",
+      "valid": true,
+      "confidence": 0.9338,
+      "center_err_m": 0.00724,
+      "yaw_err_deg": 0.0,
+      "left_grasp_err_m": 0.00724,
+      "right_grasp_err_m": 0.00724
+    },
+    {
+      "state": "RECHECK",
+      "time_s": 5.3,
+      "camera_id": "head_cam",
+      "valid": true,
+      "confidence": 0.9781,
+      "center_err_m": 0.00144,
+      "yaw_err_deg": 0.0,
+      "left_grasp_err_m": 0.00144,
+      "right_grasp_err_m": 0.00144
+    }
+  ],
+  "assist_events": [],
+  "transition_log": [
+    {
+      "time_s": 0.0,
+      "from": "INIT",
+      "to": "PERCEIVE_BOX",
+      "reason": "记录起点并开始视觉识别"
+    },
+    {
+      "time_s": 0.3100000000000003,
+      "from": "PERCEIVE_BOX",
+      "to": "PLAN_STAND",
+      "reason": "获得有效箱体观测"
+    },
+    {
+      "time_s": 0.3200000000000003,
+      "from": "PLAN_STAND",
+      "to": "APPROACH_RACK",
+      "reason": "站位规划完成"
+    },
+    {
+      "time_s": 4.859999999999632,
+      "from": "APPROACH_RACK",
+      "to": "RECHECK",
+      "reason": "到达料架前站位，请求二次复测"
+    },
+    {
+      "time_s": 5.299999999999583,
+      "from": "RECHECK",
+      "to": "PRE_GRASP",
+      "reason": "更新双侧预抱目标"
+    },
+    {
+      "time_s": 6.309999999999472,
+      "from": "PRE_GRASP",
+      "to": "GRASP_CLOSE",
+      "reason": "双手到达预抱点，开始平滑闭合"
+    },
+    {
+      "time_s": 7.519999999999348,
+      "from": "GRASP_CLOSE",
+      "to": "LIFT_BOX",
+      "reason": "双侧接触稳定，开始竖直抬箱"
+    },
+    {
+      "time_s": 8.529999999999685,
+      "from": "LIFT_BOX",
+      "to": "CLEAR_RACK",
+      "reason": "箱体抬离料架，开始直退离架"
+    },
+    {
+      "time_s": 11.940000000000824,
+      "from": "CLEAR_RACK",
+      "to": "TRANSPORT",
+      "reason": "已退出料架，开始持箱转运"
+    },
+    {
+      "time_s": 32.179999999993974,
+      "from": "TRANSPORT",
+      "to": "ALIGN_PLACE",
+      "reason": "到达工作台前，对齐目标区长边"
+    },
+    {
+      "time_s": 33.38999999999545,
+      "from": "ALIGN_PLACE",
+      "to": "LOWER_BOX",
+      "reason": "对正完成，下降落台"
+    },
+    {
+      "time_s": 34.19999999999644,
+      "from": "LOWER_BOX",
+      "to": "RELEASE_RETREAT",
+      "reason": "台面已承重，松手撤臂并后退"
+    },
+    {
+      "time_s": 38.4200000000016,
+      "from": "RELEASE_RETREAT",
+      "to": "VERIFY_RESULT",
+      "reason": "静置 1 s 完成，开始放置核验"
+    },
+    {
+      "time_s": 38.670000000001906,
+      "from": "VERIFY_RESULT",
+      "to": "RETURN_HOME",
+      "reason": "放置核验通过，空手返程"
+    },
+    {
+      "time_s": 50.190000000015985,
+      "from": "RETURN_HOME",
+      "to": "SAFE_POSTURE",
+      "reason": "返回起点，恢复安全姿态"
+    },
+    {
+      "time_s": 51.20000000001722,
+      "from": "SAFE_POSTURE",
+      "to": "DONE",
+      "reason": "安全姿态稳定 1 s，任务完成"
+    }
+  ]
+}

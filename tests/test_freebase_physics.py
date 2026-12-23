@@ -387,6 +387,23 @@ def test_freebase_navigator_prevents_backward_runaway_and_requires_settle() -> N
         vx_hold, vy_hold, wz_hold, stance_hold = nav.compute_velocity_cmd(cur_tr, t_tr, body_vx_mps=0.0)
         assert stance_hold == 1.0 and (vx_hold, vy_hold, wz_hold) == (0.0, 0.0, 0.0)
 
+    # 3. CLEAR_RACK 已越过目标（目标位于机体前方）且存在侧向偏差时，应退出纯倒退分支并平滑转向目标
+    cur_past = StandPose(0.37, -0.40, 0.0)
+    nav.reset(current_pose=cur_past)
+    nav.set_target(
+        StandPose(0.37, 0.0, 0.0),
+        carrying=True,
+        arm_raised=True,
+        pos_tol_m=0.095,
+        yaw_tol_rad=0.14,
+        back_only=True,
+    )
+    wz_recover = 0.0
+    for k in range(35):
+        _, _, wz_recover, stance_recover = nav.compute_velocity_cmd(cur_past, (k + 1) * 0.01, body_vx_mps=0.0)
+    assert stance_recover == 0.0
+    assert wz_recover > 0.35, f"越过目标后仍停留在纯倒退分支，未转向回收侧向误差: wz={wz_recover:.3f}"
+
 
 def test_freebase_walking_stability_and_command_smoothness() -> None:
     """验证导航指令斜率限幅无阶跃冲击、连续转向无跳变，以及官方手臂观测隔离下端臂行走姿态平稳。"""

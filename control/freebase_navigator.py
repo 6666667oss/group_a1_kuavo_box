@@ -308,17 +308,22 @@ class FreebaseNavigator:
             and dist < 0.95
             and abs(e_yaw) < 1.90
         )
+        # back_only 只在目标仍位于机体后方（ex_b < 0）时进入纯倒退分支；若已越过目标，则退出该分支，
+        # 改为普通导航转向/前行回收侧向误差，避免持箱离架在目标后方持续后溜而超时。
+        back_only_active = self._back_only and ex_b < 0.0
 
         # 带滞回的后退判定（防止 ex_b 在 0 附近抖动切换）
-        if self._back_only or smart_back:
+        if back_only_active or smart_back:
             self._backing_latched = True
+        elif self._back_only and ex_b >= 0.0:
+            self._backing_latched = False
         elif not self._backing_latched:
             if ex_b < -0.06 and abs(ey_b) < 0.28 and abs(e_yaw) < 0.32 and dist < 0.68:
                 self._backing_latched = True
         else:
             if ex_b > -0.01 or abs(ey_b) > 0.38 or abs(e_yaw) > 0.45 or dist > 0.78:
                 self._backing_latched = False
-        is_backing = self._back_only or smart_back or self._backing_latched
+        is_backing = back_only_active or smart_back or self._backing_latched
 
         # 异常失控立定安全保护（正常巡航因已收紧前馈上限+提前减速，几乎零触发；仅作真实失控兜底）
         if float(sim_time_s) < self._brake_until_s:

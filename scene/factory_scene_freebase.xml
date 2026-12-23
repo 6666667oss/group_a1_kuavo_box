@@ -8,7 +8,7 @@
     - 起始料架与目标工作台: contype=4, conaffinity=15 (与地面 bit1、双脚 bit2、双掌/蓝箱 bit4、机身/腿/臂/头 bit8 全部刚体碰撞)
     - 机身刚体碰撞体(躯干/大小腿/上下臂/头): contype=8, conaffinity=1 (绝不自碰撞，与地面及料架/工作台全碰撞)
   -->
-  <compiler angle="radian" autolimits="true" meshdir="../robots/kuavo/meshes/"/>
+  <compiler angle="radian" autolimits="true" meshdir="../robots/kuavo/meshes/" texturedir="assets"/>
   <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" solver="Newton" iterations="60"/>
 
   <include file="../robots/kuavo/kuavo_s45_freebase.xml"/>
@@ -17,6 +17,19 @@
     <texture type="skybox" builtin="gradient" rgb1="0.88 0.91 0.96" rgb2="0.65 0.72 0.80" width="256" height="256"/>
     <texture name="floor_tex" type="2d" builtin="checker" rgb1="0.86 0.87 0.89" rgb2="0.78 0.80 0.83" width="256" height="256"/>
     <material name="floor_mat" texture="floor_tex" texrepeat="12 12" reflectance="0.05"/>
+    <!-- 厂房/标识装饰纹理（scene/assets 下 PNG，可由 generate_assets.py 重新生成） -->
+    <texture name="wall_tex" type="2d" file="wall_panel.png"/>
+    <texture name="hazard_tex" type="2d" file="hazard_stripe.png"/>
+    <texture name="sign_a1_tex" type="2d" file="sign_a1_cell.png"/>
+    <texture name="sign_rack_tex" type="2d" file="sign_rack.png"/>
+    <texture name="sign_bench_tex" type="2d" file="sign_bench.png"/>
+    <texture name="sign_conveyor_tex" type="2d" file="sign_conveyor.png"/>
+    <material name="wall_mat" texture="wall_tex" texrepeat="4 2" reflectance="0.02"/>
+    <material name="hazard_mat" texture="hazard_tex" texrepeat="2 1"/>
+    <material name="sign_a1_mat" texture="sign_a1_tex" texrepeat="1 1"/>
+    <material name="sign_rack_mat" texture="sign_rack_tex" texrepeat="1 1"/>
+    <material name="sign_bench_mat" texture="sign_bench_tex" texrepeat="1 1"/>
+    <material name="sign_conveyor_mat" texture="sign_conveyor_tex" texrepeat="1 1"/>
   </asset>
 
   <worldbody>
@@ -36,20 +49,100 @@
             contype="4" conaffinity="15" friction="1.0 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.56 0.58 0.62 1"/>
     </body>
 
-    <!-- 蓝色周转箱：1.0 kg，6-DOF freejoint -->
+    <!--
+      蓝色周转箱（真实注塑料格箱造型）：外廓 0.24(X) × 0.34(Y) × 0.18(Z) m，1.0 kg，6-DOF freejoint。
+      结构 = 底板 + 四周外壁 + 顶部加强圈 + 1 纵 2 横隔板 → 2×3 共 6 个料格。
+      所有结构件使用原 blue_box 的碰撞参数（contype=4, conaffinity=5, condim=6），
+      通过 box_geoms 列表全部纳入手掌接触/台面承重统计；筋条、把手槽、标签与内衬为纯视觉件（不碰撞）。
+    -->
     <body name="blue_box" pos="1.20 0.0 0.91">
       <freejoint name="blue_box_freejoint"/>
-      <geom name="blue_box_geom"
-            type="box"
-            size="0.12 0.17 0.09"
-            mass="1.0"
-            contype="4"
-            conaffinity="5"
-            condim="6"
-            friction="1.8 0.25 0.05"
-            solref="0.007 1.0"
-            solimp="0.98 0.995 0.0005"
-            rgba="0.08 0.32 0.92 1.0"/>
+      <!-- 保持原实心箱的 1.0 kg 总质量与转动惯量，避免抓取/抬升动力学基线漂移 -->
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.0123333333 0.0075 0.0144333333"/>
+
+      <!-- 底板（保留 blue_box_geom 名称，底面 z=-0.09） -->
+      <geom name="blue_box_geom" type="box" pos="0 0 -0.084" size="0.12 0.17 0.006"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+
+      <!-- 四周外壁：壁厚 12 mm，外表面严格保持 0.24 × 0.34 m 包络 -->
+      <geom name="blue_box_wall_xp" type="box" pos="0.114 0 0" size="0.006 0.17 0.078"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+      <geom name="blue_box_wall_xn" type="box" pos="-0.114 0 0" size="0.006 0.17 0.078"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+      <geom name="blue_box_wall_yp" type="box" pos="0 0.164 0" size="0.108 0.006 0.078"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+      <geom name="blue_box_wall_yn" type="box" pos="0 -0.164 0" size="0.108 0.006 0.078"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+
+      <!-- 顶部加强圈：外沿与箱壁齐平，内收 22 mm，顶面 z=+0.09 -->
+      <geom name="blue_box_rim_xp" type="box" pos="0.109 0 0.084" size="0.011 0.17 0.006"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+      <geom name="blue_box_rim_xn" type="box" pos="-0.109 0 0.084" size="0.011 0.17 0.006"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+      <geom name="blue_box_rim_yp" type="box" pos="0 0.159 0.084" size="0.098 0.011 0.006"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+      <geom name="blue_box_rim_yn" type="box" pos="0 -0.159 0.084" size="0.098 0.011 0.006"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+
+      <!-- 内部料格隔板：1 块纵向（沿 Y）+ 2 块横向（沿 X），顶面 z=+0.078 -->
+      <geom name="blue_box_div_long" type="box" pos="0 0 0" size="0.003 0.147 0.078"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+      <geom name="blue_box_div_cross_n" type="box" pos="0 -0.05 0" size="0.097 0.003 0.078"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+      <geom name="blue_box_div_cross_p" type="box" pos="0 0.05 0" size="0.097 0.003 0.078"
+            contype="4" conaffinity="5" condim="6" friction="1.8 0.25 0.05"
+            solref="0.007 1.0" solimp="0.98 0.995 0.0005" rgba="0.08 0.32 0.92 1.0"/>
+
+      <!-- 纯视觉细节：内衬、外侧加强筋、把手槽、标签（不参与碰撞，不影响检测与抓取） -->
+      <geom name="blue_box_floor_liner" type="box" pos="0 0 -0.0765" size="0.097 0.147 0.0015"
+            contype="0" conaffinity="0" rgba="0.025 0.12 0.42 1.0"/>
+      <geom name="blue_box_rib_xp_1" type="box" pos="0.1215 -0.125 0" size="0.0015 0.006 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_xp_2" type="box" pos="0.1215 -0.045 0" size="0.0015 0.006 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_xp_3" type="box" pos="0.1215 0.045 0" size="0.0015 0.006 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_xp_4" type="box" pos="0.1215 0.125 0" size="0.0015 0.006 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_xn_1" type="box" pos="-0.1215 -0.125 0" size="0.0015 0.006 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_xn_2" type="box" pos="-0.1215 -0.045 0" size="0.0015 0.006 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_xn_3" type="box" pos="-0.1215 0.045 0" size="0.0015 0.006 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_xn_4" type="box" pos="-0.1215 0.125 0" size="0.0015 0.006 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_yp_1" type="box" pos="-0.075 0.1715 0" size="0.006 0.0015 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_yp_2" type="box" pos="0 0.1715 0" size="0.006 0.0015 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_yp_3" type="box" pos="0.075 0.1715 0" size="0.006 0.0015 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_yn_1" type="box" pos="-0.075 -0.1715 0" size="0.006 0.0015 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_yn_2" type="box" pos="0 -0.1715 0" size="0.006 0.0015 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_rib_yn_3" type="box" pos="0.075 -0.1715 0" size="0.006 0.0015 0.062"
+            contype="0" conaffinity="0" rgba="0.05 0.24 0.72 1.0"/>
+      <geom name="blue_box_handle_xp" type="box" pos="0.1235 0 0.030" size="0.0008 0.030 0.011"
+            contype="0" conaffinity="0" rgba="0.015 0.04 0.10 1.0"/>
+      <geom name="blue_box_handle_xn" type="box" pos="-0.1235 0 0.030" size="0.0008 0.030 0.011"
+            contype="0" conaffinity="0" rgba="0.015 0.04 0.10 1.0"/>
+      <geom name="blue_box_label" type="box" pos="-0.1210 0 -0.026" size="0.0008 0.035 0.020"
+            contype="0" conaffinity="0" rgba="0.93 0.94 0.92 1.0"/>
+      <geom name="blue_box_label_band" type="box" pos="-0.1214 0 -0.010" size="0.0006 0.035 0.004"
+            contype="0" conaffinity="0" rgba="0.88 0.36 0.12 1.0"/>
     </body>
 
     <!-- 目标工作台：中心 (0.0, -1.50, 0.0)，顶面 z=0.80 m -->
@@ -69,6 +162,9 @@
             rgba="0.95 0.78 0.10 0.95"/>
     </body>
 
+    <!-- 纯视觉厂房与产线装饰（全部 contype=0/conaffinity=0，不影响物理、接触力与视觉分割） -->
+    <include file="factory_decor.xml"/>
+
     <camera name="aux_rack_cam" pos="0.40 -0.65 1.55" xyaxes="0.6307 -0.7760 0 0.4093 0.3327 0.8495" fovy="58"/>
   </worldbody>
 
@@ -77,24 +173,132 @@
   </equality>
 
   <contact>
-    <!-- 局部增强手部18块仿生碰撞体与蓝箱的切向静摩擦刚度，消除软接触粘性蠕变下滑且不影响双脚地面动力学 -->
+    <!-- 局部增强手部18块仿生碰撞体与2×3料格蓝箱外壁/加强圈/底板的切向静摩擦刚度，消除软接触粘性蠕变下滑且不影响双脚地面动力学 -->
+    <pair geom1="left_palm_geom" geom2="blue_box_wall_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_geom" geom2="blue_box_rim_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_geom" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_geom" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_geom" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_geom" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="left_palm_geom" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_heel_col" geom2="blue_box_wall_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_heel_col" geom2="blue_box_rim_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_heel_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_heel_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_heel_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_palm_heel_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="left_palm_heel_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_index_col" geom2="blue_box_wall_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_index_col" geom2="blue_box_rim_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_index_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_index_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_index_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_index_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="left_index_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_middle_col" geom2="blue_box_wall_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_middle_col" geom2="blue_box_rim_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_middle_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_middle_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_middle_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_middle_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="left_middle_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_ring_col" geom2="blue_box_wall_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_ring_col" geom2="blue_box_rim_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_ring_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_ring_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_ring_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_ring_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="left_ring_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_pinky_col" geom2="blue_box_wall_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_pinky_col" geom2="blue_box_rim_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_pinky_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_pinky_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_pinky_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_pinky_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="left_pinky_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_base_col" geom2="blue_box_wall_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_base_col" geom2="blue_box_rim_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_base_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_base_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_base_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_base_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="left_thumb_base_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_tip_col" geom2="blue_box_wall_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_tip_col" geom2="blue_box_rim_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_tip_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_tip_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_tip_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_thumb_tip_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="left_thumb_tip_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_wrist_col" geom2="blue_box_wall_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_wrist_col" geom2="blue_box_rim_yp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_wrist_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_wrist_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_wrist_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="left_wrist_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="left_wrist_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_geom" geom2="blue_box_wall_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_geom" geom2="blue_box_rim_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_geom" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_geom" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_geom" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_geom" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="right_palm_geom" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_heel_col" geom2="blue_box_wall_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_heel_col" geom2="blue_box_rim_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_heel_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_heel_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_heel_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_palm_heel_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="right_palm_heel_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_index_col" geom2="blue_box_wall_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_index_col" geom2="blue_box_rim_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_index_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_index_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_index_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_index_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="right_index_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_middle_col" geom2="blue_box_wall_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_middle_col" geom2="blue_box_rim_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_middle_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_middle_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_middle_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_middle_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="right_middle_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_ring_col" geom2="blue_box_wall_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_ring_col" geom2="blue_box_rim_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_ring_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_ring_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_ring_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_ring_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="right_ring_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_pinky_col" geom2="blue_box_wall_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_pinky_col" geom2="blue_box_rim_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_pinky_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_pinky_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_pinky_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_pinky_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="right_pinky_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_base_col" geom2="blue_box_wall_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_base_col" geom2="blue_box_rim_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_base_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_base_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_base_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_base_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="right_thumb_base_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_tip_col" geom2="blue_box_wall_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_tip_col" geom2="blue_box_rim_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_tip_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_tip_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_tip_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_thumb_tip_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="right_thumb_tip_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_wrist_col" geom2="blue_box_wall_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_wrist_col" geom2="blue_box_rim_yn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_wrist_col" geom2="blue_box_wall_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_wrist_col" geom2="blue_box_rim_xn" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_wrist_col" geom2="blue_box_wall_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
+    <pair geom1="right_wrist_col" geom2="blue_box_rim_xp" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
     <pair geom1="right_wrist_col" geom2="blue_box_geom" condim="6" friction="2.6 2.6 0.38 0.05 0.05" solref="0.007 1.0" solreffriction="0.0015 1.0" solimp="0.99 0.998 0.0002"/>
   </contact>
 </mujoco>

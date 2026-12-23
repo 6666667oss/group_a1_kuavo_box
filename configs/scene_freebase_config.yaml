@@ -76,7 +76,20 @@ robot_model:
     - "right_wrist_col"
   box_body: "blue_box"
   box_joint: "blue_box_freejoint"
-  box_geoms: ["blue_box_geom"]
+  # 蓝色周转箱为 2×3 料格结构：底板/外壁/加强圈/隔板全部参与手掌接触与台面承重统计
+  box_geoms:
+    - "blue_box_geom"
+    - "blue_box_wall_xp"
+    - "blue_box_wall_xn"
+    - "blue_box_wall_yp"
+    - "blue_box_wall_yn"
+    - "blue_box_rim_xp"
+    - "blue_box_rim_xn"
+    - "blue_box_rim_yp"
+    - "blue_box_rim_yn"
+    - "blue_box_div_long"
+    - "blue_box_div_cross_n"
+    - "blue_box_div_cross_p"
   workbench_geoms: ["workbench_top_geom"]
   obstacle_geoms:
     - "rack_post_fl"
