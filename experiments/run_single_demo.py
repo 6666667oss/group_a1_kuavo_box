@@ -34,7 +34,11 @@ def parse_args() -> argparse.Namespace:
         help="覆盖配置中的抓取辅助模式（none 纯物理 / gated_weld 门控辅助）",
     )
     parser.add_argument("--record-video", action="store_true", help="保存第三人称+head_cam画中画演示视频 demo.mp4")
-    parser.add_argument("--viewer", action="store_true", help="启动 MuJoCo 3D 实时交互可视化窗口观看全流程")
+    parser.add_argument(
+        "--viewer",
+        action="store_true",
+        help="启动 MuJoCo 3D 实时交互可视化窗口观看全流程（支持 R/Backspace 键重新开始、Space/P 键暂停/继续）",
+    )
     parser.add_argument("--speed", type=float, default=1.0, help="实时窗口播放倍速（默认 1.0 倍速）")
     parser.add_argument(
         "--hold-end",

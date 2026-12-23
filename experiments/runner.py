@@ -6,6 +6,7 @@ import csv
 import json
 import math
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -78,6 +79,48 @@ class EpisodeOutcome:
     perception_errors_m: List[float]
     events_path: Optional[Path]
     video_path: Optional[Path]
+
+
+class _ViewerControl:
+    """Thread-safe keyboard state for MuJoCo passive viewer (R/Backspace restart, Space/P pause)."""
+
+    _GLFW_KEY_SPACE = 32
+    _GLFW_KEY_BACKSPACE = 259
+    _RESTART_KEYS = frozenset({ord("R"), ord("r"), _GLFW_KEY_BACKSPACE})
+    _PAUSE_KEYS = frozenset({_GLFW_KEY_SPACE, ord("P"), ord("p")})
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._restart_requested = False
+        self._paused = False
+
+    def on_key(self, keycode: int) -> None:
+        with self._lock:
+            if keycode in self._RESTART_KEYS:
+                self._restart_requested = True
+                self._paused = False
+                print("[live_viewer] 收到重新开始指令（R/Backspace），正在准备从头重置...", flush=True)
+            elif keycode in self._PAUSE_KEYS:
+                self._paused = not self._paused
+                if self._paused:
+                    print("[live_viewer] 已暂停（按 Space/P 继续，按 R 重新开始）", flush=True)
+                else:
+                    print("[live_viewer] 继续运行...", flush=True)
+
+    @property
+    def restart_requested(self) -> bool:
+        with self._lock:
+            return self._restart_requested
+
+    @property
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    def reset_for_run(self) -> None:
+        with self._lock:
+            self._restart_requested = False
+            self._paused = False
 
 
 def get_git_commit_short(repo_root: Path) -> str:
@@ -165,17 +208,43 @@ def run_episode(
     version_str = f"{git_commit}|{scene_cfg.get('version_tag', 'v0')}|{ctrl_cfg.get('version_tag', 'v0')}"
 
     env.load()
-    video_writer: Optional[cv2.VideoWriter] = None
-    video_path: Optional[Path] = None
+    assert env.model is not None and env.data is not None
     viewer: Any = None
+    viewer_ctrl: Optional[_ViewerControl] = None
+    active_video_writer: Optional[cv2.VideoWriter] = None
 
-    try:
-        reset_info = env.reset(
-            seed=episode_cfg.seed,
-            run_set=episode_cfg.run_set,
-            fixed_baseline=episode_cfg.fixed_baseline,
-            custom_offset=episode_cfg.custom_offset,
-        )
+    def _release_video_writer() -> None:
+        nonlocal active_video_writer
+        if active_video_writer is not None:
+            active_video_writer.release()
+            active_video_writer = None
+
+    def _execute_episode_once() -> Tuple[Optional[EpisodeOutcome], bool]:
+        nonlocal active_video_writer
+        if viewer_ctrl is not None:
+            viewer_ctrl.reset_for_run()
+
+        _release_video_writer()
+        video_writer: Optional[cv2.VideoWriter] = None
+        video_path: Optional[Path] = None
+        restarted_mid_run = False
+
+        if viewer is not None:
+            with viewer.lock():
+                reset_info = env.reset(
+                    seed=episode_cfg.seed,
+                    run_set=episode_cfg.run_set,
+                    fixed_baseline=episode_cfg.fixed_baseline,
+                    custom_offset=episode_cfg.custom_offset,
+                )
+            viewer.sync()
+        else:
+            reset_info = env.reset(
+                seed=episode_cfg.seed,
+                run_set=episode_cfg.run_set,
+                fixed_baseline=episode_cfg.fixed_baseline,
+                custom_offset=episode_cfg.custom_offset,
+            )
         init_box_pose = list(reset_info["init_box_pose"])
         home_pose: StandPose = reset_info["home_pose"]
         init_box_z_m = float(init_box_pose[2])
@@ -234,6 +303,7 @@ def run_episode(
             video_path = evidence_dir / "demo.mp4"
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             video_writer = cv2.VideoWriter(str(video_path), fourcc, 25.0, (640, 480))
+            active_video_writer = video_writer
 
         traj_rows: List[List[Any]] = []
         perception_errors_m: List[float] = []
@@ -277,28 +347,28 @@ def run_episode(
         max_ticks = int(episode_cfg.max_sim_time_s / dt_s)
         assert env.model is not None and env.data is not None
 
-        if episode_cfg.live_viewer:
-            import mujoco.viewer
-
-            viewer = mujoco.viewer.launch_passive(env.model, env.data)
-            with viewer.lock():
-                viewer.cam.lookat[:] = [0.55, -0.55, 0.85]
-                viewer.cam.distance = 2.7
-                viewer.cam.azimuth = 132.0
-                viewer.cam.elevation = -24.0
-            viewer.sync()
-            print(
-                "[live_viewer] 已启动 MuJoCo 3D 交互窗口（鼠标左键旋转、右键平移、滚轮缩放，左侧 Camera 可切换 head_cam）",
-                flush=True,
-            )
-
         step_wall_dt = dt_s / max(0.1, float(episode_cfg.realtime_scale))
         next_wall_s = time.perf_counter()
 
         for tick in range(max_ticks):
-            if viewer is not None and not viewer.is_running():
-                print("[live_viewer] 用户已关闭可视化窗口，停止本次演示。", flush=True)
-                break
+            if viewer is not None:
+                if not viewer.is_running():
+                    print("[live_viewer] 用户已关闭可视化窗口，停止本次演示。", flush=True)
+                    break
+                if viewer_ctrl is not None and viewer_ctrl.restart_requested:
+                    restarted_mid_run = True
+                    break
+                if viewer_ctrl is not None and viewer_ctrl.paused:
+                    while viewer.is_running() and viewer_ctrl.paused and not viewer_ctrl.restart_requested:
+                        viewer.sync()
+                        time.sleep(0.03)
+                    next_wall_s = time.perf_counter()
+                    if not viewer.is_running():
+                        print("[live_viewer] 用户已关闭可视化窗口，停止本次演示。", flush=True)
+                        break
+                    if viewer_ctrl.restart_requested:
+                        restarted_mid_run = True
+                        break
             rstate = env.get_robot_state()
             now_s = float(rstate["sim_time_s"])
             cur_base: StandPose = rstate["base_pose"]
@@ -1031,6 +1101,10 @@ def run_episode(
         else:
             fsm.trigger_fail_safe("超过最大仿真总时长上限", env.sim_time_s)
 
+        if restarted_mid_run and viewer is not None and viewer.is_running():
+            _release_video_writer()
+            return None, True
+
         if fsm.state == TaskState.FAIL_SAFE and frames_dir is not None:
             rgb_fail, _, _ = env.get_camera("head_cam")
             cv2.imwrite(str(frames_dir / "fail_frame.png"), cv2.cvtColor(rgb_fail, cv2.COLOR_RGB2BGR))
@@ -1192,28 +1266,37 @@ def run_episode(
             }
             events_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
+        _release_video_writer()
+
+        restart_after_hold = False
         if viewer is not None and viewer.is_running():
             viewer.sync()
             hold_s = float(episode_cfg.hold_at_end_s)
             if hold_s < 0.0:
                 print(
-                    f"[live_viewer] 全流程已完成（state={fsm.state.value}），窗口保持打开（手动关闭窗口即可退出）...",
+                    f"[live_viewer] 全流程已完成（state={fsm.state.value}），按 R / Backspace 重新开始运动，关闭窗口退出...",
                     flush=True,
                 )
                 while viewer.is_running():
+                    if viewer_ctrl is not None and viewer_ctrl.restart_requested:
+                        restart_after_hold = True
+                        break
                     viewer.sync()
-                    time.sleep(0.05)
+                    time.sleep(0.03)
             elif hold_s > 0.0:
                 print(
-                    f"[live_viewer] 全流程已完成（state={fsm.state.value}），画面保留 {hold_s:.1f} s（可自由旋转查看或提前关闭）...",
+                    f"[live_viewer] 全流程已完成（state={fsm.state.value}），画面保留 {hold_s:.1f} s（按 R / Backspace 重新开始，可自由旋转查看或提前关闭）...",
                     flush=True,
                 )
                 hold_start = time.perf_counter()
                 while viewer.is_running() and (time.perf_counter() - hold_start) < hold_s:
+                    if viewer_ctrl is not None and viewer_ctrl.restart_requested:
+                        restart_after_hold = True
+                        break
                     viewer.sync()
-                    time.sleep(0.05)
+                    time.sleep(0.03)
 
-        return EpisodeOutcome(
+        outcome = EpisodeOutcome(
             record=record,
             final_state=fsm.state,
             offline_checks=offline_checks,
@@ -1221,12 +1304,47 @@ def run_episode(
             events_path=events_path,
             video_path=video_path,
         )
+        return outcome, restart_after_hold
+
+    try:
+        if episode_cfg.live_viewer:
+            import mujoco.viewer
+
+            viewer_ctrl = _ViewerControl()
+            viewer = mujoco.viewer.launch_passive(
+                env.model,
+                env.data,
+                key_callback=viewer_ctrl.on_key,
+            )
+            with viewer.lock():
+                viewer.cam.lookat[:] = [0.55, -0.55, 0.85]
+                viewer.cam.distance = 2.7
+                viewer.cam.azimuth = 132.0
+                viewer.cam.elevation = -24.0
+            viewer.sync()
+            print(
+                "[live_viewer] 已启动 MuJoCo 3D 交互窗口（鼠标左键旋转、右键平移、滚轮缩放；"
+                "快捷键：R / Backspace 重新开始运动，Space / P 暂停/继续，Esc 或关窗退出；左侧 Camera 可切换 head_cam）",
+                flush=True,
+            )
+
+        last_outcome: Optional[EpisodeOutcome] = None
+        while True:
+            outcome, should_restart = _execute_episode_once()
+            if outcome is not None:
+                last_outcome = outcome
+            if should_restart and viewer is not None and viewer.is_running():
+                print("[live_viewer] 正在重置场景与全链路控制器，重新开始运动...", flush=True)
+                continue
+            break
+
+        assert last_outcome is not None
+        return last_outcome
     finally:
         if viewer is not None:
             try:
                 viewer.close()
             except Exception:
                 pass
-        if video_writer is not None:
-            video_writer.release()
+        _release_video_writer()
         env.close()
