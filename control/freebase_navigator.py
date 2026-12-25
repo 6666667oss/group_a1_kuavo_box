@@ -97,6 +97,14 @@ class FreebaseNavigator:
         self._settle_hold_override: Optional[float] = None
         self._smart_return: bool = False
         self._is_return_mode: bool = False
+        self._force_near: bool = False
+        self._dynamic_settle: bool = False
+        self._max_settle_speed_mps: float = 0.08
+        self._max_settle_wz_rps: float = 0.12
+        self._max_settle_tilt_deg: float = 3.5
+        self._speed_cap_mps: Optional[float] = None
+        self._wz_cap_rps: Optional[float] = None
+        self._max_short_ex_m: Optional[float] = None
 
         # 三档物理标定参数：cmd_vx_ff = _arm_bias + _vx_ff_gain * v_des
         self._arm_bias: float = 0.0
@@ -106,6 +114,7 @@ class FreebaseNavigator:
         self._vx_min: float = -0.22
 
         self._in_tol_since_s: Optional[float] = None
+        self._braking_in_zone: bool = False
         self._reached_stable: bool = False
         self._vx_lp: float = 0.0
         self._vy_lp: float = 0.0
@@ -148,6 +157,14 @@ class FreebaseNavigator:
         self._settle_hold_override = None
         self._smart_return = False
         self._is_return_mode = False
+        self._force_near = False
+        self._dynamic_settle = False
+        self._max_settle_speed_mps = 0.08
+        self._max_settle_wz_rps = 0.12
+        self._max_settle_tilt_deg = 3.5
+        self._speed_cap_mps = None
+        self._wz_cap_rps = None
+        self._max_short_ex_m = None
         self._arm_bias = 0.0
         self._turn_bias = 0.0
         self._vx_ff_gain = 0.50
@@ -156,6 +173,7 @@ class FreebaseNavigator:
         self.pos_tol_m = self.default_pos_tol_m
         self.yaw_tol_rad = self.default_yaw_tol_rad
         self._in_tol_since_s = None
+        self._braking_in_zone = False
         self._reached_stable = False
         self._vx_lp = 0.0
         self._vy_lp = 0.0
@@ -187,6 +205,12 @@ class FreebaseNavigator:
         settle_hold_s: Optional[float] = None,
         smart_return: bool = False,
         lateral_tol_m: Optional[float] = None,
+        force_near: bool = False,
+        dynamic_settle: bool = False,
+        max_settle_speed_mps: float = 0.08,
+        max_settle_wz_rps: float = 0.12,
+        max_settle_tilt_deg: float = 3.5,
+        max_short_ex_m: Optional[float] = None,
     ) -> None:
         """设置新目标站位；保留真实速度滤波器、输出斜率状态与急刹保护生命周期，仅重置目标相关状态。"""
         self.target_pose = StandPose(x=float(target_pose.x), y=float(target_pose.y), yaw=float(target_pose.yaw))
@@ -198,6 +222,14 @@ class FreebaseNavigator:
         self._settle_hold_override = None if settle_hold_s is None else float(settle_hold_s)
         self._smart_return = bool(smart_return)
         self._is_return_mode = bool(smart_return)
+        self._force_near = bool(force_near)
+        self._dynamic_settle = bool(dynamic_settle)
+        self._max_settle_speed_mps = float(max_settle_speed_mps)
+        self._max_settle_wz_rps = float(max_settle_wz_rps)
+        self._max_settle_tilt_deg = float(max_settle_tilt_deg)
+        self._speed_cap_mps = None
+        self._wz_cap_rps = None
+        self._max_short_ex_m = None if max_short_ex_m is None else float(max_short_ex_m)
         self.pos_tol_m = self.default_pos_tol_m if pos_tol_m is None else float(pos_tol_m)
         self.yaw_tol_rad = self.default_yaw_tol_rad if yaw_tol_rad is None else float(yaw_tol_rad)
 
@@ -242,14 +274,44 @@ class FreebaseNavigator:
 
         # 仅重置目标到位与局部模式状态，保留真实速度估计与急刹保护生命周期
         self._in_tol_since_s = None
+        self._braking_in_zone = False
         self._reached_stable = False
-        self._near_mode = False
+        self._near_mode = bool(force_near)
         self._backing_latched = bool(back_only)
+
+    def set_arm_raise_blend(self, s_raise: float) -> None:
+        """按五次抬臂进度 s in [0, 1] 连续插值空手前馈偏置与增益，实现低速行进间无阶跃端臂。"""
+        if self.carrying:
+            return
+        s = float(np.clip(s_raise, 0.0, 1.0))
+        self.arm_raised = s >= 0.5
+        if self.arm_obs_isolation:
+            self._arm_bias = 0.062 * s
+            self._turn_bias = 0.040 * s
+            self._vx_ff_gain = 0.50 + (0.42 - 0.50) * s
+            self._vx_max = self.cfg_nominal_fwd_cmd + (0.165 - self.cfg_nominal_fwd_cmd) * s
+            self._vx_min = -0.22 + (-0.16 - (-0.22)) * s
+        else:
+            self._arm_bias = -0.02 * s
+            self._turn_bias = -0.02 * s
+            self._vx_ff_gain = 0.52 + (0.55 - 0.52) * s
+            self._vx_max = 0.26 + (0.20 - 0.26) * s
+            self._vx_min = -0.28 + (-0.32 - (-0.28)) * s
+
+    def set_speed_caps(
+        self,
+        max_lin_vel_mps: Optional[float] = None,
+        max_wz_rps: Optional[float] = None,
+    ) -> None:
+        """设置或清除动作重叠期间的临时线速度/偏航角速度上限（设为 None 清除）。"""
+        self._speed_cap_mps = None if max_lin_vel_mps is None else max(0.0, float(max_lin_vel_mps))
+        self._wz_cap_rps = None if max_wz_rps is None else max(0.0, float(max_wz_rps))
 
     def stop(self, current_pose: Optional[StandPose] = None) -> None:
         """切换站立静止命令（cmd_stance = 1.0），保留真实速度估计与急刹状态生命周期。"""
         self.stopped = True
         self._in_tol_since_s = None
+        self._braking_in_zone = False
         self._reached_stable = False
         self._reset_cmd_filter()
 
@@ -418,7 +480,7 @@ class FreebaseNavigator:
             vy_bias = self.cfg_carrying_lat_bias if (self.arm_obs_isolation and not is_pure_turn) else 0.0
             vy_over = max(0.0, abs(self._vy_lp) - 0.16) * (1.0 if self._vy_lp >= 0.0 else -1.0)
         elif self.arm_raised and near_mode:
-            kd_vy = 0.34
+            kd_vy = 0.22
             lat_lim = self.cfg_max_lat_cmd
             vy_bias = 0.0
             vy_over = 0.0
@@ -467,11 +529,26 @@ class FreebaseNavigator:
         else:
             vx_min_eff = self._vx_min
         bias_eff = self._turn_bias if is_pure_turn else self._arm_bias
-        # 持箱倒退标定斜率高于前向（消除 v_des=-0.10 时因前向偏置导致 cmd_vx>0 反向前冲的物理失配，并加速 CLEAR_RACK 稳健离架）
+        # 持箱/空手端臂倒退标定斜率高于前向（消除 v_des=-0.06/-0.10 时因正向偏置导致 cmd_vx>0 反向前冲的物理失配）
         is_carrying_rev = self.carrying and self.arm_obs_isolation and (v_des < 0.0)
-        ff_gain_eff = 0.72 if is_carrying_rev else self._vx_ff_gain
-        kv_eff = 0.55 if (is_carrying_rev and is_backing) else kv
-        vx_ff = bias_eff + ff_gain_eff * v_des
+        is_raised_rev = (not self.carrying) and self.arm_raised and self.arm_obs_isolation and (v_des < 0.0)
+        if is_carrying_rev:
+            if self._back_only and self._speed_cap_mps is not None:
+                ff_gain_eff = 0.80
+                kv_eff = 0.55
+                vx_ff = 0.020 + ff_gain_eff * v_des
+            else:
+                ff_gain_eff = 0.72
+                kv_eff = 0.55 if is_backing else kv
+                vx_ff = bias_eff + ff_gain_eff * v_des
+        elif is_raised_rev:
+            ff_gain_eff = 0.80
+            kv_eff = 0.50
+            vx_ff = 0.020 + ff_gain_eff * v_des
+        else:
+            ff_gain_eff = self._vx_ff_gain
+            kv_eff = kv
+            vx_ff = bias_eff + ff_gain_eff * v_des
         vx_cmd_raw = float(
             np.clip(
                 vx_ff
@@ -542,27 +619,34 @@ class FreebaseNavigator:
             in_inner = (-self.pos_tol_m <= ex_b <= 0.28) and (abs(ey_b) <= lat_in) and (abs(e_yaw) <= 0.22)
             in_outer = (-self.pos_tol_m * 1.30 <= ex_b <= 0.35) and (abs(ey_b) <= lat_out) and (abs(e_yaw) <= 0.28)
         else:
-            in_inner = (dist <= self.pos_tol_m) and (abs(e_yaw) <= self.yaw_tol_rad)
-            in_outer = (dist <= self.pos_tol_m * 1.30) and (abs(e_yaw) <= self.yaw_tol_rad * 1.30)
+            not_too_short = (self._max_short_ex_m is None) or (ex_b <= self._max_short_ex_m)
+            in_inner = (dist <= self.pos_tol_m) and (abs(e_yaw) <= self.yaw_tol_rad) and not_too_short
+            outer_k = 1.25 if self._is_return_mode else (1.40 if self._dynamic_settle else 1.30)
+            in_outer = (dist <= self.pos_tol_m * outer_k) and (abs(e_yaw) <= self.yaw_tol_rad * 1.30)
 
-        # 持箱倒退离架到位后，须先立定刹稳(|vx| < 0.12 m/s)才开始计时切换，严禁带着倒车初速冲入 TRANSPORT
-        vel_settled = (not (self._back_only and self.carrying)) or (
-            abs(self._vx_lp) < 0.12 and abs(self._vx_fast_lp) < 0.12
-        )
+        # 持箱倒退离架到位后须先立定刹稳(|vx| < 0.12 m/s)；启用 dynamic_settle 时须满足低频合速/偏航角速度/机身倾角收敛
+        if self._back_only and self.carrying:
+            vel_settled = abs(self._vx_lp) < 0.12 and abs(self._vx_fast_lp) < 0.12
+        elif self._dynamic_settle:
+            speed_lp = math.hypot(self._vx_lp, self._vy_lp)
+            tilt_ok = (self._base_tilt_lp_deg is None) or (self._base_tilt_lp_deg < self._max_settle_tilt_deg)
+            vel_settled = (
+                speed_lp < self._max_settle_speed_mps
+                and abs(self._wz_lp) < self._max_settle_wz_rps
+                and tilt_ok
+            )
+        else:
+            vel_settled = True
 
         if in_inner:
+            self._braking_in_zone = True
+        elif not in_outer:
+            self._braking_in_zone = False
+
+        if in_inner or (self._braking_in_zone and in_outer):
             if vel_settled:
                 if self._in_tol_since_s is None:
                     self._in_tol_since_s = float(sim_time_s)
-                if (float(sim_time_s) - self._in_tol_since_s) >= hold_req:
-                    self._reached_stable = True
-            else:
-                self._in_tol_since_s = None
-            self._reset_cmd_filter()
-            return 0.0, 0.0, 0.0, 1.0
-
-        if self._in_tol_since_s is not None and in_outer:
-            if vel_settled:
                 if (float(sim_time_s) - self._in_tol_since_s) >= hold_req:
                     self._reached_stable = True
             else:
@@ -575,7 +659,10 @@ class FreebaseNavigator:
         # 迟滞进入近距全向精调模式（进入近距后一次性锁存关闭返程短退）
         near_enter = 0.38 if self._is_return_mode else 0.34
         near_exit = 0.62 if self._is_return_mode else 0.50
-        if dist < near_enter:
+        if self._force_near:
+            self._near_mode = True
+            self._smart_return = False
+        elif dist < near_enter:
             self._near_mode = True
             self._smart_return = False
         elif dist > near_exit:
@@ -591,18 +678,22 @@ class FreebaseNavigator:
         )
         back_only_active = self._back_only and ex_b < 0.0
 
-        # 带滞回的后退判定
-        if back_only_active or smart_back:
-            self._backing_latched = True
-        elif self._back_only and ex_b >= 0.0:
+        # 带滞回的后退判定（force_near 全向微移时直接使用平滑比例近距控制，不切入硬倒退分支）
+        if self._force_near:
             self._backing_latched = False
-        elif not self._backing_latched:
-            if ex_b < -0.06 and abs(ey_b) < 0.28 and abs(e_yaw) < 0.32 and dist < 0.68:
-                self._backing_latched = True
+            is_backing = False
         else:
-            if ex_b > -0.01 or abs(ey_b) > 0.38 or abs(e_yaw) > 0.45 or dist > 0.78:
+            if back_only_active or smart_back:
+                self._backing_latched = True
+            elif self._back_only and ex_b >= 0.0:
                 self._backing_latched = False
-        is_backing = back_only_active or smart_back or self._backing_latched
+            elif not self._backing_latched:
+                if ex_b < -0.06 and abs(ey_b) < 0.28 and abs(e_yaw) < 0.32 and dist < 0.68:
+                    self._backing_latched = True
+            else:
+                if ex_b > -0.01 or abs(ey_b) > 0.38 or abs(e_yaw) > 0.45 or dist > 0.78:
+                    self._backing_latched = False
+            is_backing = back_only_active or smart_back or self._backing_latched
 
         # 温和优雅的转向角速度上限
         if self.carrying:
@@ -617,8 +708,8 @@ class FreebaseNavigator:
 
         is_pure_turn = False
         if smart_back:
-            v_des = float(np.clip(0.48 * ex_b, -0.24, -0.08))
-            vy_des = float(np.clip(0.50 * ey_b, -0.14, 0.14))
+            v_des = float(np.clip(0.58 * ex_b, -0.26, -0.09))
+            vy_des = float(np.clip(0.55 * ey_b, -0.15, 0.15))
             wz_raw = 0.0
         elif is_backing:
             v_des = float(np.clip(0.55 * ex_b, -0.22, 0.06 if self._back_only else -0.05))
@@ -660,14 +751,20 @@ class FreebaseNavigator:
                 is_pure_turn = True
             yaw_scale = max(0.35, math.cos(min(abs(e_yaw), 1.0)))
             if self.carrying:
-                v_lim, vy_lim, kp_vx, kp_vy = min(0.15, max(0.06, v_brake)), 0.17, 0.70, 0.85
+                v_lim, vy_lim, kp_vx, kp_vy = min(0.15, max(0.06, v_brake)), 0.17, 0.82, 0.90
             elif self.arm_raised:
-                v_lim, vy_lim, kp_vx, kp_vy = min(0.15, max(0.06, v_brake)), 0.18, 0.75, 0.90
+                v_lim, vy_lim, kp_vx, kp_vy = min(0.15, max(0.06, v_brake)), 0.22, 0.75, 1.25
             else:
-                v_lim, vy_lim, kp_vx, kp_vy = min(0.20, max(0.06, v_brake)), 0.22, 0.85, 1.15
+                v_lim, vy_lim, kp_vx, kp_vy = min(0.22, max(0.06, v_brake)), 0.22, 0.95, 1.20
             v_des = float(np.clip(kp_vx * ex_b, -v_lim, v_lim)) * yaw_scale
             vy_des = float(np.clip(kp_vy * ey_b, -vy_lim, vy_lim))
             wz_raw = float(np.clip(1.02 * e_yaw, -max_wz, max_wz))
+
+        if self._speed_cap_mps is not None:
+            v_des = float(np.clip(v_des, -self._speed_cap_mps, self._speed_cap_mps))
+            vy_des = float(np.clip(vy_des, -self._speed_cap_mps, self._speed_cap_mps))
+        if self._wz_cap_rps is not None:
+            wz_raw = float(np.clip(wz_raw, -self._wz_cap_rps, self._wz_cap_rps))
 
         return self._track_velocity_and_guard(
             v_des=v_des,
@@ -708,6 +805,12 @@ class FreebaseNavigator:
 
         is_pure_turn = abs(v_des) < 0.03 and abs(wz_raw) > 0.10
         is_backing = v_des < -0.02
+        if self._speed_cap_mps is not None:
+            v_des = float(np.clip(v_des, -self._speed_cap_mps, self._speed_cap_mps))
+            vy_des = float(np.clip(vy_des, -self._speed_cap_mps, self._speed_cap_mps))
+        if self._wz_cap_rps is not None:
+            wz_raw = float(np.clip(wz_raw, -self._wz_cap_rps, self._wz_cap_rps))
+
         return self._track_velocity_and_guard(
             v_des=float(v_des),
             vy_des=float(vy_des),

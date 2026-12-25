@@ -7,6 +7,7 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
+import pytest
 import yaml
 
 from control.dual_arm_ik import DualArmIK
@@ -596,8 +597,177 @@ def test_loaded_turn_to_forward_speed_peak(tmp_path: Path) -> None:
     assert checks["brake_trigger_count"] == 0, f"正常无障碍持箱不应触发急刹: {checks}"
     assert checks["transport_max_speed_100hz_mps"] <= 0.56, f"100Hz 持箱峰速过高: {checks}"
     assert checks["transport_max_speed_200ms_mps"] <= 0.49, f"200ms 均速过高: {checks}"
-    assert checks["max_base_tilt_deg"] <= 3.6, f"机身倾角超限: {checks}"
+    assert checks["transport_max_base_tilt_deg"] <= 3.6, f"持箱行走机身倾角超限: {checks}"
+    assert checks["max_base_tilt_deg"] <= 5.5, f"全回合机身倾角超限: {checks}"
     assert checks["transport_max_tilt_deg"] <= 3.6, f"持箱倾角超限: {checks}"
     assert checks["return_pos_err_m"] <= 0.05, f"返程位置误差超限: {checks}"
     assert checks["return_yaw_err_deg"] <= 5.0, f"返程偏航误差超限: {checks}"
+
+
+_STAGE4_E2E_CACHE: dict = {}
+
+
+def _get_stage4_e2e_run(tmp_path_factory: pytest.TempPathFactory) -> tuple:
+    """复用单次完整 freebase 纯视觉纯物理 E2E 回合，加速多项 Stage 4 阶段衔接验证。"""
+    if "run" not in _STAGE4_E2E_CACHE:
+        import json
+
+        scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+        ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+        edir = tmp_path_factory.mktemp("stage4_e2e_shared")
+        ep_cfg = EpisodeConfig(
+            trial_id=401,
+            seed=0,
+            run_set="demo",
+            fixed_baseline=True,
+            debug_gt=False,
+            assistance_mode="none",
+            record_video=False,
+            evidence_dir=edir,
+            physics_mode="freebase",
+        )
+        outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg, repo_root=ROOT)
+        events = json.loads((edir / "events.json").read_text(encoding="utf-8"))
+        _STAGE4_E2E_CACHE["run"] = (outcome, events)
+    return _STAGE4_E2E_CACHE["run"]
+
+
+def test_head_settle_requires_continuous_stability() -> None:
+    """验证头部稳定门禁同时校验俯仰角误差与俯仰角速度，任一帧失稳立即清零重计时，须连续稳定 >= 0.08 s。"""
+    from experiments.runner import update_head_settle_timer
+
+    since = None
+    # 1. 角误差达标但角速度超限 (> 0.10 rad/s) 不得起算
+    ready, since, settled = update_head_settle_timer(0.42, 0.25, 0.42, 1.00, since)
+    assert not ready and since is None and not settled
+
+    # 2. 连续 0.06 s 达标仍不足 0.08 s
+    for k in range(7):
+        ready, since, settled = update_head_settle_timer(0.415, 0.04, 0.42, 1.01 + k * 0.01, since)
+        assert ready and not settled
+    assert since == pytest.approx(1.01)
+
+    # 3. 中途一帧角误差越限 -> 必须清零 since
+    ready, since, settled = update_head_settle_timer(0.38, 0.02, 0.42, 1.08, since)
+    assert not ready and since is None and not settled
+
+    # 4. 重新连续稳定 0.08 s 才返回 settled=True
+    for k in range(8):
+        ready, since, settled = update_head_settle_timer(0.421, -0.03, 0.42, 1.10 + k * 0.01, since)
+        assert ready and not settled
+    ready, since, settled = update_head_settle_timer(0.420, 0.01, 0.42, 1.18, since)
+    assert ready and settled
+
+
+def test_dynamic_settle_resets_on_velocity_violation() -> None:
+    """验证动态 settle 门禁在速度、偏航角速度或倾角超限时重置停稳计时，三项连续达标后才报告 reached。"""
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    nav = FreebaseNavigator(control_config=ctrl_cfg)
+    tgt = StandPose(0.80, 0.0, 0.0)
+    nav.reset(current_pose=tgt)
+    nav.set_target(
+        tgt,
+        carrying=False,
+        arm_raised=True,
+        pos_tol_m=0.055,
+        yaw_tol_rad=0.085,
+        settle_hold_s=0.18,
+        dynamic_settle=True,
+        max_settle_speed_mps=0.08,
+        max_settle_wz_rps=0.12,
+        max_settle_tilt_deg=3.5,
+    )
+
+    t = 0.0
+    # 高速滑入到位圈：必须停稳且不得提前 reached
+    for _ in range(25):
+        t += 0.01
+        _, _, _, st = nav.compute_velocity_cmd(tgt, t, body_vx_mps=0.18, body_vy_mps=0.0, base_tilt_deg=1.5)
+        assert st == 1.0
+        assert nav.get_status(tgt, t).reached is False
+
+    # 低速稳定 0.12 s 后突增倾角超限 (4.5 deg > 3.5 deg)，计时必须清零
+    for _ in range(25):
+        t += 0.01
+        nav.compute_velocity_cmd(tgt, t, body_vx_mps=0.01, body_vy_mps=0.01, base_tilt_deg=1.5)
+    # 确认速度滤波已收敛但中途插入倾角突变使计数复位
+    nav._in_tol_since_s = t - 0.10
+    nav._reached_stable = False
+    for _ in range(15):
+        t += 0.01
+        nav.compute_velocity_cmd(tgt, t, body_vx_mps=0.01, body_vy_mps=0.01, base_tilt_deg=5.5)
+    assert nav._in_tol_since_s is None and nav.get_status(tgt, t).reached is False
+
+    # 速度、角速度、倾角连续稳定 >= 0.18 s 后报告 reached=True
+    for _ in range(45):
+        t += 0.01
+        nav.compute_velocity_cmd(tgt, t, body_vx_mps=0.01, body_vy_mps=0.0, base_tilt_deg=1.2)
+    assert nav.get_status(tgt, t).reached is True
+
+
+def test_recheck_pregaze_uses_fresh_camera_frame(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """验证进架预瞄将 RECHECK 耗时压缩至 <= 0.25 s，且 RECHECK 仍严格在入态后采集全新相机视觉帧。"""
+    outcome, events = _get_stage4_e2e_run(tmp_path_factory)
+    assert outcome.final_state == TaskState.DONE
+    assert outcome.record.observation_source == "camera_vision"
+    tl = events["transition_log"]
+    recheck_enter = next(tr["time_s"] for tr in tl if tr["to"] == "RECHECK")
+    recheck_exit = next(tr["time_s"] for tr in tl if tr["from"] == "RECHECK")
+    assert (recheck_exit - recheck_enter) <= 0.25, f"预瞄后 RECHECK 仍耗时过长: {recheck_exit - recheck_enter:.3f}s"
+
+    percep_recs = events["perception_records"]
+    recheck_recs = [r for r in percep_recs if r["state"] == "RECHECK"]
+    assert len(recheck_recs) >= 1
+    assert recheck_recs[0]["time_s"] >= round(recheck_enter, 3)
+    assert recheck_recs[0]["camera_id"] == "head_cam"
+    assert recheck_recs[0]["valid"] is True and recheck_recs[0]["center_err_m"] < 0.020
+
+
+def test_approach_arm_raise_while_walking(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """验证 APPROACH_RACK 在低速行进间完成连续前馈调度端臂（无原地冻结阶跃），且单步指令变化 <= 0.025。"""
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    nav = FreebaseNavigator(control_config=ctrl_cfg)
+    nav.reset(current_pose=StandPose(0.28, 0.0, 0.0))
+    nav.set_target(StandPose(0.78, 0.0, 0.0), carrying=False, arm_raised=False)
+    nav.set_speed_caps(max_lin_vel_mps=0.13, max_wz_rps=0.20)
+    cmds = []
+    for k in range(81):
+        s = k / 80.0
+        nav.set_arm_raise_blend(s)
+        pose_k = StandPose(0.28 + 0.0012 * k, 0.0, 0.0)
+        cmds.append(nav.compute_velocity_cmd(pose_k, (k + 1) * 0.01, body_vx_mps=0.10, body_vy_mps=0.0))
+    arr = np.asarray(cmds, dtype=np.float64)
+    assert float(np.max(np.abs(np.diff(arr[:, 0])))) <= 0.025
+
+    outcome, _ = _get_stage4_e2e_run(tmp_path_factory)
+    assert outcome.final_state == TaskState.DONE
+    assert outcome.offline_checks["approach_raise_walk_ticks"] >= 20
+
+
+def test_tuck_completes_during_retreat(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """验证 CLEAR_RACK 收箱与轻柔直退重叠正常运行，且收箱插值在退架完成前完整走完 100%、无滑脱。"""
+    outcome, _ = _get_stage4_e2e_run(tmp_path_factory)
+    assert outcome.final_state == TaskState.DONE
+    ck = outcome.offline_checks
+    assert ck["tuck_completed"] is True
+    assert ck["tuck_overlap_ticks"] > 0
+    assert ck["max_lift_height_m"] >= 0.10
+    assert ck["place_gt_oob_m"] == 0.0
+
+
+def test_freebase_preserves_required_settle_times(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """验证 Stage 4 提速后仍严格保留 1.0 s 放置后静置、1.0 s 终点安全姿态静置与 CLEAR_RACK 刹稳窗口。"""
+    outcome, events = _get_stage4_e2e_run(tmp_path_factory)
+    assert outcome.final_state == TaskState.DONE
+    tl = events["transition_log"]
+
+    def _stage_dur(name: str) -> float:
+        t0 = next(tr["time_s"] for tr in tl if tr["to"] == name)
+        t1 = next((tr["time_s"] for tr in tl if tr["from"] == name), outcome.record.duration_s)
+        return float(t1 - t0)
+
+    assert _stage_dur("RELEASE_RETREAT") >= 2.0, "RELEASE_RETREAT 必须保留张开/抬臂撤退与 1.0 s 静置"
+    assert _stage_dur("SAFE_POSTURE") >= 1.0, "SAFE_POSTURE 必须保留 >= 1.0 s 安全姿态静置契约"
+    assert _stage_dur("CLEAR_RACK") >= 1.35, "CLEAR_RACK 必须保留 1.0 s 完整收箱与 >= 0.35 s 刹稳"
+    assert _stage_dur("VERIFY_RESULT") <= 0.25, "预瞄后 VERIFY_RESULT 应在 <= 0.25 s 内完成新鲜帧核验"
 

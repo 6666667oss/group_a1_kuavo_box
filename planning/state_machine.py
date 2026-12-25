@@ -121,6 +121,7 @@ class TaskStateMachine:
         self.contact_loss_grace_s: float = float(plan_cfg.get("contact_loss_grace_s", 0.5))
 
         ctrl_cfg = self.config.get("control", {})
+        self.base_mode: str = str(ctrl_cfg.get("base_mode", "planar_3dof"))
         self.assistance_mode: str = str(ctrl_cfg.get("assistance_mode", "none"))
 
         self.state: TaskState = TaskState.INIT
@@ -476,7 +477,8 @@ class TaskStateMachine:
             if grasp_feedback is not None:
                 raw_support = bool(grasp_feedback.extra.get("table_support_confirmed", False)) if grasp_feedback.extra else False
                 support_ok = raw_support and ((now_s - self.state_enter_time_s) >= 0.4)
-                if grasp_feedback.targets_reached or support_ok:
+                allow_traj_only = self.base_mode != "freebase_amp_rl"
+                if support_ok or (allow_traj_only and grasp_feedback.targets_reached):
                     if grasp_feedback.assistance_active:
                         self.assist_release_requested = True
                         return self.state

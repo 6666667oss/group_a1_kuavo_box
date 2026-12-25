@@ -62,13 +62,13 @@ base_motion:
   return_lin_vel_mps: 0.30
   nominal_yaw_vel_rps: 0.56
   carrying_lin_vel_mps: 0.19
-  carrying_yaw_vel_rps: 0.48
+  carrying_yaw_vel_rps: 0.50
   reach_pos_tol_m: 0.065
   reach_yaw_tol_rad: 0.10
   freebase_settle_hold_s: 0.35
   freebase_nominal_fwd_cmd: 0.210
   freebase_carrying_fwd_cmd: 0.140
-  freebase_carrying_bck_cmd: -0.14
+  freebase_carrying_bck_cmd: -0.15
   freebase_max_lat_cmd: 0.22
   freebase_carrying_max_lat_cmd: 0.17
   freebase_carrying_lat_bias: 0.0
@@ -96,6 +96,11 @@ head_gaze:
   perceive_pitch_rad: 0.08
   recheck_pitch_rad: 0.42
   verify_pitch_rad: 0.30
+  preaim_rack_dist_m: 0.25
+  preaim_verify_dist_m: 0.15
+  settle_pos_tol_rad: 0.025
+  settle_vel_tol_rps: 0.10
+  settle_hold_s: 0.08
 
 control:
   base_mode: "freebase_amp_rl"
@@ -114,6 +119,7 @@ control:
   min_contact_hold_s: 0.3
   contact_force_thresh_n: 1.0
   table_support_force_thresh_n: 2.0
+  table_support_hold_s: 0.08
   base_level_alpha: 0.08
   arm_obs_isolation: true
 

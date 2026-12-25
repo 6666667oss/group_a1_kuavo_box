@@ -415,6 +415,7 @@ class ArmSweepChecker:
         # 禁止沿朝向正向 (+df) 逼近工作台/料架，仅允许原地横向微移或轻度后退 (-df)
         fwd_offsets = [0.0, -0.08, -0.14]
         candidates: List[Tuple[float, StandPose]] = []
+        base_obs_dists = [math.hypot(o.x - base_pose.x, o.y - base_pose.y) for o in obstacles]
         for sign in (pref_sign, -pref_sign):
             for dl in lat_offsets:
                 if dl == 0.0 and sign != pref_sign:
@@ -423,16 +424,32 @@ class ArmSweepChecker:
                     cx = base_pose.x + sign * dl * lx + df * fx
                     cy = base_pose.y + sign * dl * ly + df * fy
                     cand = StandPose(x=cx, y=cy, yaw=base_pose.yaw)
-                    # 检查底座到工作台/料架的垂臂前伸安全净空（>= 0.38 m，防止垂臂时手掌/手指碰台面）
-                    rect_ok = True
-                    for rect in static_rects:
-                        dx_r = abs(cx - rect.cx) - rect.hx
-                        dy_r = abs(cy - rect.cy) - rect.hy
-                        dist_r = math.hypot(max(dx_r, 0.0), max(dy_r, 0.0)) + min(max(dx_r, dy_r), 0.0)
-                        if dist_r < 0.38:
-                            rect_ok = False
+                    # 检查整条微移路径（含终点）对静态桌架与走廊障碍的安全性，严禁穿越障碍到另一侧
+                    path_ok = True
+                    for alpha in (0.25, 0.50, 0.75, 1.0):
+                        px_a = base_pose.x + alpha * (cx - base_pose.x)
+                        py_a = base_pose.y + alpha * (cy - base_pose.y)
+                        for rect in static_rects:
+                            dx_r = abs(px_a - rect.cx) - rect.hx
+                            dy_r = abs(py_a - rect.cy) - rect.hy
+                            dist_r = math.hypot(max(dx_r, 0.0), max(dy_r, 0.0)) + min(max(dx_r, dy_r), 0.0)
+                            if dist_r < 0.38:
+                                path_ok = False
+                                break
+                        if not path_ok:
                             break
-                    if not rect_ok:
+                        for obs, d0 in zip(obstacles, base_obs_dists):
+                            d_a = math.hypot(px_a - obs.x, py_a - obs.y)
+                            gap_a = d_a - obs.radius - 0.31
+                            gap_0 = d0 - obs.radius - 0.31
+                            # 微移路径不得比当前更靠近障碍物超过 2 cm；若起点已偏近允许单调远离退出，终点须 >= 0.05 m
+                            min_req_a = 0.05 if alpha >= 0.99 else min(0.05, gap_0 - 0.01)
+                            if d_a < d0 - 0.02 or gap_a < min_req_a:
+                                path_ok = False
+                                break
+                        if not path_ok:
+                            break
+                    if not path_ok:
                         continue
                     dist_move = math.hypot(cx - base_pose.x, cy - base_pose.y)
                     candidates.append((dist_move, cand))
@@ -1166,6 +1183,7 @@ class LocalMPPIAvoidance:
             (v_min, 0.7 * vy_max, 0.0),
             (v_min, -0.7 * vy_max, 0.0),
             (0.5 * v_max, 0.0, 0.0),
+            (0.85 * v_max, 0.0, 0.0),
             (0.4 * v_max, 0.7 * vy_max, 0.0),
             (0.4 * v_max, -0.7 * vy_max, 0.0),
             (0.0, 0.0, wz_max),
@@ -1174,7 +1192,7 @@ class LocalMPPIAvoidance:
             (0.6 * v_min, 0.0, -0.7 * wz_max),
         ]
         for vx_c, vy_c, wz_c in cmds:
-            for dur_steps in (8, 16):
+            for dur_steps in (8, 16, H):
                 seq = np.zeros((H, 3), dtype=np.float64)
                 seq[:dur_steps, 0] = vx_c
                 seq[:dur_steps, 1] = vy_c
@@ -1573,12 +1591,13 @@ class LocalMPPIAvoidance:
         )
         best_feasible_idx = int(np.argmin(np.where(feasible_mask, cost, np.inf))) if feasible_count > 0 else -1
 
+        # 仅当动态障碍距横穿当前位置还有 > 1.0 s 逃离裕量时优先离道逃逸；若 <= 1.0 s 已贴近则立即触发 CONTACT_STOP 急停
+        can_lane_escape = has_dynamic_raw and (g_stop < 0.02) and (cur_cross_t > 1.0)
         want_dynamic_stop = False
         if has_dynamic_raw:
-            if not np.any(safe_non_stop_dyn):
-                # 无安全非停避让解时立即停让（避免冲撞动态障碍）
+            if (not np.any(safe_non_stop_dyn)) and (not can_lane_escape):
                 want_dynamic_stop = True
-            elif best_feasible_idx == stop_prim_idx:
+            elif best_feasible_idx == stop_prim_idx and (not can_lane_escape):
                 want_dynamic_stop = True
             elif stop_is_safe and (
                 (cur_cross_gap < 0.28 and cur_cross_t <= 2.6)
@@ -1621,8 +1640,8 @@ class LocalMPPIAvoidance:
                 self._contact_clear_since_s = None
 
         if self._contact_stop_active:
-            # 若停让期间站位不再安全（如动态障碍直冲而来），且存在可行避让/退出轨迹，立即退出停让进入避让或 RECOVERY
-            if g_stop < 0.02 and np.any(safe_non_stop_dyn):
+            # 若停让期间站位不再安全且尚有 > 1.0 s 离道裕量（或存在安全非停解），立即解除停让转入避让或离道 RECOVERY
+            if g_stop < 0.02 and (np.any(safe_non_stop_dyn) or can_lane_escape):
                 self._contact_stop_active = False
                 self._contact_clear_since_s = None
             else:
@@ -1652,10 +1671,11 @@ class LocalMPPIAvoidance:
                 self._last_decision = dec
                 return dec
 
-        # 5. 硬可行性无解（0/K 可行）时的严格安全降级链：CONTACT_STOP（仅动态让行或急停安全且可自解）-> RECOVERY -> FAIL_SAFE
-        if not np.any(feasible_non_stop):
-            # 5a. 存在动态障碍且急停制动轨迹不导致真实几何碰撞时，优先进入 CONTACT_STOP 让行等待动态障碍驶离
-            if has_dynamic_eff and min_all_gap[stop_prim_idx] >= 0.0 and end_cross_gap[stop_prim_idx] >= 0.0:
+        # 5. 硬可行性无解（0/K 可行）或身处动态横穿道内且具备离道时间裕量时的严格安全降级链：安全 CONTACT_STOP -> RECOVERY（含动态离道）-> FAIL_SAFE
+        need_lane_escape = can_lane_escape and (not np.any(safe_non_stop_dyn))
+        if (not np.any(feasible_non_stop)) or need_lane_escape:
+            # 5a. 存在动态障碍且急停制动轨迹在 7.5 s 横穿窗内安全（或已距横穿 <= 1.0 s 无逃离时间）时进入 CONTACT_STOP 让行
+            if has_dynamic_eff and (not need_lane_escape) and ((min_all_gap[stop_prim_idx] >= 0.02 and end_cross_gap[stop_prim_idx] >= 0.02) or cur_cross_t <= 1.0):
                 self._contact_stop_active = True
                 self._contact_stop_hold_until_s = max(self._contact_stop_hold_until_s, t_now + self.cfg.contact_stop_min_hold_s)
                 self._contact_clear_since_s = None
@@ -1704,9 +1724,21 @@ class LocalMPPIAvoidance:
                 )
                 r_end_circ = np.minimum(r_end_circ, g_e)
             r_score = np.minimum(r_min_all, r_end_cross) + 0.5 * r_end_circ
-            valid_rec = (r_end_circ > cur_safety_gap + 0.015) & (r_min_all >= min(cur_safety_gap - 0.005, 0.0) - 1e-6) & (r_end_cross >= 0.0)
+            valid_static_rec = (
+                (r_end_circ > cur_safety_gap + 0.015)
+                & (r_min_all >= min(cur_safety_gap - 0.005, 0.0) - 1e-6)
+                & (r_end_cross >= 0.0)
+            )
+            valid_dyn_escape = (
+                need_lane_escape
+                & (r_end_cross > cur_cross_gap + 0.035)
+                & (r_min_all >= -0.01)
+            )
+            valid_rec = valid_static_rec | valid_dyn_escape
             if np.any(valid_rec):
-                r_best = int(np.argmax(np.where(valid_rec, r_score, -np.inf)))
+                # 动态离道逃逸时优先最大化终点 7.5 s 横穿净空，尽快侧移/前移脱离横穿带
+                rank_score = (r_end_cross + 0.3 * r_min_all) if need_lane_escape else r_score
+                r_best = int(np.argmax(np.where(valid_rec, rank_score, -np.inf)))
                 cmd_r = rec_U[r_best, 0, :].copy()
                 self._last_cmd = cmd_r.copy()
                 self._warm_u = rec_U[r_best].copy()
