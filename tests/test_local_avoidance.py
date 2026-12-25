@@ -126,6 +126,9 @@ def test_freebase_e2e_static_avoidance_zero_collision(tmp_path: Path) -> None:
     assert outcome.final_state == TaskState.DONE, f"static 避障未完成 DONE: {outcome.final_state}, note={rec.note}"
     assert (rec.perception, rec.grasp, rec.transport, rec.place, rec.return_home) == ("SUCCESS",) * 5
     assert checks["avoidance_mode"] == "static"
+    assert checks["avoidance_sensor"] == "head_lidar_livox_mid360"
+    assert checks["lidar_scans_count"] > 100
+    assert checks["lidar_pos_err_mean_m"] is not None and checks["lidar_pos_err_mean_m"] < 0.06
     assert checks["avoidance_active_ticks"] > 100
     assert checks["obstacle_collision_count"] == 0, f"发生碰撞: {checks['obstacle_collision_count']}"
     assert checks["place_gt_inside"] is True
@@ -156,6 +159,9 @@ def test_freebase_e2e_dynamic_avoidance_zero_collision(tmp_path: Path) -> None:
     assert outcome.final_state == TaskState.DONE, f"dynamic 避障未完成 DONE: {outcome.final_state}, note={rec.note}"
     assert (rec.perception, rec.grasp, rec.transport, rec.place, rec.return_home) == ("SUCCESS",) * 5
     assert checks["avoidance_mode"] == "dynamic"
+    assert checks["avoidance_sensor"] == "head_lidar_livox_mid360"
+    assert checks["lidar_scans_count"] > 100
+    assert checks["lidar_detected_dynamic_ticks"] > 100
     assert checks["avoidance_active_ticks"] > 100
     assert checks["contact_stop_ticks"] > 0, "动态横穿障碍应触发 CONTACT_STOP 让行"
     assert checks["obstacle_collision_count"] == 0, f"发生碰撞: {checks['obstacle_collision_count']}"
@@ -175,6 +181,8 @@ def test_path_visualizer_renders_to_mujoco_scene_without_affecting_head_cam() ->
     env.load()
     try:
         env.reset(seed=0, run_set="demo", fixed_baseline=True)
+        # 预热一次离屏 OpenGL 上下文，确保稳态下逐像素对比无首帧抗锯齿抖动
+        env.get_camera("head_cam")
         head_before, _, _ = env.get_camera("head_cam")
         plain_view = env.render_free_view(width=320, height=240, path_vis=None)
 
@@ -188,7 +196,6 @@ def test_path_visualizer_renders_to_mujoco_scene_without_affecting_head_cam() ->
                 rollout_velocity_xy(StandPose(0.40, 0.0, -1.5), 0.22, 0.05, 0.25),
                 rollout_velocity_xy(StandPose(0.40, 0.0, -1.5), 0.22, -0.05, -0.10),
             ],
-            trail_xy=[(0.0, 0.0), (0.40, 0.0)],
             avoid_mode="MPPI_DETOUR",
             robot_xy=(0.40, 0.0),
         )
@@ -196,8 +203,60 @@ def test_path_visualizer_renders_to_mujoco_scene_without_affecting_head_cam() ->
         head_after, _, _ = env.get_camera("head_cam")
 
         assert vis_view.shape == plain_view.shape
-        assert not np.array_equal(vis_view, plain_view), "叠加全局/局部路径后第三人称画面应可见明显变化"
-        assert np.array_equal(head_before, head_after), "路径可视化不应干扰 head_cam 视觉输入"
+        vis_diff_max = int(np.max(np.abs(vis_view.astype(np.int16) - plain_view.astype(np.int16))))
+        head_diff_max = int(np.max(np.abs(head_before.astype(np.int16) - head_after.astype(np.int16))))
+        assert vis_diff_max > 40, f"叠加全局/局部路径后第三人称画面应可见明显变化: max_diff={vis_diff_max}"
+        assert head_diff_max <= 1, f"路径可视化不应干扰 head_cam 视觉输入: max_diff={head_diff_max}"
     finally:
         env.close()
+
+
+def test_kuavo4pro_head_lidar_scan_and_obstacle_tracker() -> None:
+    """验证 Kuavo 4 Pro 头顶 Livox Mid-360 射线扫描、静态柱定位精度与动态目标多帧测速。"""
+    import mujoco
+    from perception.lidar_obstacle_tracker import LidarObstacleTracker
+    from scene.env import FactoryEnv
+
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    env = FactoryEnv(xml_path=ROOT / scene_cfg["robot_model"]["xml_path"], scene_config=scene_cfg, control_config=ctrl_cfg)
+    env.load()
+    try:
+        env.reset(seed=0, run_set="demo", fixed_baseline=True)
+        assert env.model is not None and env.data is not None
+        sid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_SITE, "head_lidar_site")
+        assert sid >= 0, "Kuavo 4 Pro 头部应配置 head_lidar_site"
+
+        tracker = LidarObstacleTracker.from_scene_config(scene_cfg)
+        pose = env.get_robot_state()["base_pose"]
+
+        # 1. 静态障碍柱：验证纯点云聚类圆心定位误差 < 0.05 m 且不误判为动态
+        env.set_corridor_obstacle_pose(0.44, -0.52, 0.0)
+        mujoco.mj_forward(env.model, env.data)
+        for k in range(5):
+            scan = env.get_head_lidar_scan(add_noise=True)
+            assert scan["num_hits"] > 100
+            res = tracker.update(scan["points_world"], scan["origin_world"], pose, sim_time_s=0.1 * k, carrying=False)
+        assert len(res.obstacles) == 1
+        obs_st = res.obstacles[0]
+        err_st = math.hypot(obs_st.x - 0.44, obs_st.y - (-0.52))
+        assert err_st < 0.05, f"静态障碍激光定位误差过大: {err_st:.3f} m"
+        assert obs_st.is_dynamic is False
+
+        # 2. 动态障碍（0.28 m/s 沿 +x 移动）：验证多帧跟踪在 0.5 s 内准确识别 is_dynamic 且估速方向正确
+        tracker.reset()
+        for k in range(6):
+            t_s = 0.1 * k
+            ox = -0.60 + 0.28 * t_s
+            env.set_corridor_obstacle_pose(ox, -0.50, 0.0)
+            mujoco.mj_forward(env.model, env.data)
+            scan = env.get_head_lidar_scan(add_noise=True)
+            res = tracker.update(scan["points_world"], scan["origin_world"], pose, sim_time_s=t_s, carrying=False)
+        assert len(res.obstacles) == 1
+        obs_dyn = res.obstacles[0]
+        assert obs_dyn.is_dynamic is True, f"动态目标未被识别为动态: vx={obs_dyn.vx:.3f}, vy={obs_dyn.vy:.3f}"
+        assert 0.14 < obs_dyn.vx < 0.42, f"动态目标 vx 估计异常: {obs_dyn.vx:.3f}"
+    finally:
+        env.close()
+
 

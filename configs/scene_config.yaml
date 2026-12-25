@@ -131,6 +131,19 @@ cameras:
     height: 480
     fovy_deg: 58.0
 
+head_lidar:
+  model: "Livox Mid-360"
+  site_name: "head_lidar_site"
+  mounting: "head_top_inverted"        # 实机 Kuavo 4 Pro 头顶倒装，竖直 -52°~+7° 全覆盖走廊与地面
+  hfov_deg: 360.0
+  vfov_deg: [-52.0, 7.0]
+  min_range_m: 0.10
+  max_range_m: 40.0
+  scan_rate_hz: 10.0
+  num_azimuth: 144
+  num_rings: 12
+  range_noise_std_m: 0.008
+
 perturbation_bounds:
   dx_m: [-0.06, 0.06]
   dy_m: [-0.12, 0.12]

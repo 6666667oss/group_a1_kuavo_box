@@ -225,6 +225,12 @@
           <geom pos="0.117357 0.0176534 0.152372" quat="0.970296 0 0.241922 0" class="kuavo_visual" rgba="0.18 0.20 0.22 1" mesh="camera"/>
           <!-- head_cam 基础俯角 32°（配合 zhead_2_joint 可下俯至 62°） -->
           <camera name="head_cam" pos="0.125 0.0 0.15" xyaxes="0 -1 0 0.529919 0 0.848048" fovy="58"/>
+          <!-- Kuavo 4 Pro 实机头顶 3D 激光雷达（Livox Mid-360：65×65×60 mm，360°×59° 倒装下视覆盖走廊与地面） -->
+          <geom name="head_lidar_mount" type="cylinder" pos="0.028 0.0 0.198" size="0.026 0.006" contype="0" conaffinity="0" group="1" density="0" rgba="0.22 0.24 0.28 1"/>
+          <geom name="head_lidar_base" type="cylinder" pos="0.028 0.0 0.214" size="0.0325 0.012" contype="0" conaffinity="0" group="1" density="0" rgba="0.16 0.18 0.21 1"/>
+          <geom name="head_lidar_window" type="cylinder" pos="0.028 0.0 0.236" size="0.0315 0.014" contype="0" conaffinity="0" group="1" density="0" rgba="0.05 0.07 0.10 1"/>
+          <geom name="head_lidar_cap" type="cylinder" pos="0.028 0.0 0.254" size="0.0325 0.005" contype="0" conaffinity="0" group="1" density="0" rgba="0.24 0.27 0.31 1"/>
+          <site name="head_lidar_site" pos="0.028 0.0 0.236" size="0.008" rgba="0.1 0.9 0.3 0.0"/>
         </body>
       </body>
     </body>

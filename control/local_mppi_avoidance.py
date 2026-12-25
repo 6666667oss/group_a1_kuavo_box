@@ -79,6 +79,8 @@ class AvoidanceDecision:
     used_primitive: bool = False
     best_traj_xy: Tuple[Tuple[float, float], ...] = ()
     candidate_trajs_xy: Tuple[Tuple[Tuple[float, float], ...], ...] = ()
+    candidate_colliding: Tuple[bool, ...] = ()
+    candidate_scores: Tuple[float, ...] = ()
     detour_waypoints_xy: Tuple[Tuple[float, float], ...] = ()
     guide_target_xy: Optional[Tuple[float, float]] = None
 
@@ -309,6 +311,73 @@ class LocalMPPIAvoidance:
         self._committed_side = chosen_side
         self._detour_waypoints = list(chosen_wps)
         return self._detour_waypoints[0], True
+
+    def _compute_ordered_fan(
+        self,
+        pose: StandPose,
+        guide_target: StandPose,
+        obstacles: Sequence[CircleObstacle],
+        carrying: bool,
+        num_arcs: int = 19,
+        n_steps: int = 12,
+        dt_fan: float = 0.22,
+    ) -> Tuple[Tuple[Tuple[Tuple[float, float], ...], ...], Tuple[bool, ...], Tuple[float, ...]]:
+        """生成规整对称的常曲率弧线采样扇面（19 条等角间距平滑圆弧），按真实双圆包络与障碍物逐点校核碰撞并截断。"""
+        v_fan = 0.24 if carrying else 0.28
+        wz_grid = np.linspace(-0.85, 0.85, num_arcs, dtype=np.float64)
+        t_steps = np.arange(1, n_steps + 1, dtype=np.float64) * dt_fan
+
+        # 向量化常曲率弧线积分：(N, S)
+        yaw_seq = float(pose.yaw) + wz_grid[:, None] * t_steps[None, :]
+        yaw_mid = float(pose.yaw) + wz_grid[:, None] * (t_steps[None, :] - 0.5 * dt_fan)
+        fx = float(pose.x) + np.cumsum(v_fan * np.cos(yaw_mid) * dt_fan, axis=1)
+        fy = float(pose.y) + np.cumsum(v_fan * np.sin(yaw_mid) * dt_fan, axis=1)
+
+        # 用与 MPPI 完全一致的双圆持箱包络 + 动静障碍预测逐点检测碰撞掩膜
+        hit_mask = np.zeros((num_arcs, n_steps), dtype=bool)
+        min_gap_all = np.full((num_arcs, n_steps), np.inf, dtype=np.float64)
+        for rect in self.static_rects:
+            g_r = self._rect_signed_gap(fx, fy, rect, 0.16)
+            hit_mask |= g_r < 0.02
+            min_gap_all = np.minimum(min_gap_all, g_r)
+        for obs in obstacles:
+            if obs.is_dynamic:
+                ox = obs.x + obs.vx * t_steps[None, :]
+                oy = obs.y + obs.vy * t_steps[None, :]
+                g_o = self._footprint_circle_gap(fx, fy, yaw_seq, ox, oy, obs.radius, carrying)
+                hit_mask |= g_o < self.cfg.dynamic_margin_m
+            else:
+                g_o = self._footprint_circle_gap(fx, fy, yaw_seq, obs.x, obs.y, obs.radius, carrying)
+                hit_mask |= g_o < self.cfg.static_floor_m
+            min_gap_all = np.minimum(min_gap_all, g_o)
+
+        # 结合到引导目标的接近程度计算每条安全弧线的归一化优劣分（0=最优，1=外缘较高代价）
+        end_dist = np.hypot(fx[:, -1] - guide_target.x, fy[:, -1] - guide_target.y)
+        d_min, d_max = float(np.min(end_dist)), float(np.max(end_dist))
+        d_span = max(d_max - d_min, 1e-3)
+
+        trajs: List[Tuple[Tuple[float, float], ...]] = []
+        cols: List[bool] = []
+        scores: List[float] = []
+        for i in range(num_arcs):
+            row_hit = hit_mask[i]
+            is_col = bool(np.any(row_hit))
+            if is_col:
+                # 在首次碰障处平滑截断，使扇面直观“贴着障碍物自动裁切”
+                cut_idx = int(np.argmax(row_hit))
+                end_j = max(1, cut_idx + 1)
+            else:
+                end_j = n_steps
+            pts: List[Tuple[float, float]] = [(float(pose.x), float(pose.y))]
+            for j in range(end_j):
+                pts.append((float(fx[i, j]), float(fy[i, j])))
+            trajs.append(tuple(pts))
+            cols.append(is_col)
+            # 归一化质量分：同时体现离目标优劣与扇面中心权重
+            center_bias = abs(i - 0.5 * (num_arcs - 1)) / max(0.5 * (num_arcs - 1), 1.0)
+            goal_norm = (float(end_dist[i]) - d_min) / d_span
+            scores.append(float(np.clip(0.65 * goal_norm + 0.35 * center_bias, 0.0, 1.0)))
+        return tuple(trajs), tuple(cols), tuple(scores)
 
     def _build_primitives(
         self,
@@ -605,6 +674,12 @@ class LocalMPPIAvoidance:
 
         detour_wps_xy = tuple((float(wp.x), float(wp.y)) for wp in self._detour_waypoints)
         guide_xy = (float(guide_target.x), float(guide_target.y))
+        fan_trajs, fan_cols, fan_scores = self._compute_ordered_fan(
+            pose=pose,
+            guide_target=guide_target,
+            obstacles=obstacles,
+            carrying=carrying,
+        )
 
         if self._contact_stop_active and has_dynamic:
             self._last_cmd.fill(0.0)
@@ -619,7 +694,9 @@ class LocalMPPIAvoidance:
                 min_hit_time_s=float(np.min(dyn_min_hit_s)) if np.isfinite(np.min(dyn_min_hit_s)) else None,
                 used_primitive=True,
                 best_traj_xy=((float(pose.x), float(pose.y)),),
-                candidate_trajs_xy=(),
+                candidate_trajs_xy=fan_trajs,
+                candidate_colliding=fan_cols,
+                candidate_scores=fan_scores,
                 detour_waypoints_xy=detour_wps_xy,
                 guide_target_xy=guide_xy,
             )
@@ -642,14 +719,6 @@ class LocalMPPIAvoidance:
         if used_prim and (float(np.min(cost[:K_noise])) > min_cost + 15.0):
             cmd0 = U[best_idx, 0, :].copy()
 
-        order = np.argsort(cost)
-        cand_pick: List[Tuple[Tuple[float, float], ...]] = []
-        for rank in (1, 4, 10, 20, 35):
-            if rank < len(order):
-                k_c = int(order[rank])
-                if cost[k_c] < 0.5 * self.cfg.contact_binary_cost:
-                    cand_pick.append(_extract_traj(k_c))
-
         self._last_cmd = cmd0.copy()
         if has_dynamic:
             mode_str = "MPPI_YIELD" if (cur_gap < 0.65 or used_prim) else "MPPI_CLEAR"
@@ -667,7 +736,9 @@ class LocalMPPIAvoidance:
             min_hit_time_s=float(dyn_min_hit_s[best_idx]) if np.isfinite(dyn_min_hit_s[best_idx]) else None,
             used_primitive=used_prim,
             best_traj_xy=_extract_traj(best_idx),
-            candidate_trajs_xy=tuple(cand_pick),
+            candidate_trajs_xy=fan_trajs,
+            candidate_colliding=fan_cols,
+            candidate_scores=fan_scores,
             detour_waypoints_xy=detour_wps_xy,
             guide_target_xy=guide_xy,
         )

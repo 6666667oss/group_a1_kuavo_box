@@ -26,6 +26,7 @@ from control.trajectory import DualArmTrajectory, quintic_interp
 from interfaces import BoxDetection, GraspFeedback, StandPose, TrialRecord
 from perception.box_detector import BoxDetector
 from perception.camera_utils import compute_intrinsics_from_fovy, project_world_to_pixel
+from perception.lidar_obstacle_tracker import LidarObstacleTracker
 from perception.place_checker import PlaceChecker
 from planning.grasp_points import rot_z
 from planning.stand_planner import check_box_in_target_zone, wrap_angle_rad
@@ -168,20 +169,21 @@ def _annotate_video_frame(
     canvas[y0 : y0 + pip_h, x0 : x0 + pip_w] = head_bgr
     cv2.putText(canvas, "head_cam", (x0 + 6, y0 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
-    # 左上角绘制 3D 路径图例（对应 MuJoCo 地面彩色轨迹线）
+    # 左上角 RoboCup 配色 3D 路径图例
     leg_overlay = canvas.copy()
-    cv2.rectangle(leg_overlay, (8, 8), (222, 92), (18, 22, 28), -1)
-    cv2.addWeighted(leg_overlay, 0.68, canvas, 0.32, 0.0, canvas)
-    legend_items = [
-        ((255, 200, 20), "Global Path (Cyan)"),
-        ((76, 245, 30), "Local Path (Grn/Yel/Red)"),
-        ((216, 64, 255), "Detour Guide (Magenta)"),
-        ((235, 235, 240), "Walked Trail (White)"),
-    ]
-    for idx, (bgr, text) in enumerate(legend_items):
-        ly = 24 + idx * 19
-        cv2.line(canvas, (16, ly - 4), (34, ly - 4), bgr, 3)
-        cv2.putText(canvas, text, (42, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (240, 240, 240), 1)
+    cv2.rectangle(leg_overlay, (10, 10), (242, 78), (18, 24, 32), -1)
+    cv2.addWeighted(leg_overlay, 0.74, canvas, 0.26, 0.0, canvas)
+    cv2.rectangle(canvas, (10, 10), (242, 78), (72, 88, 108), 1, cv2.LINE_AA)
+    # 1. Global Path (RoboCup Royal Blue)
+    cv2.line(canvas, (20, 26), (42, 26), (255, 122, 43), 3, cv2.LINE_AA)
+    cv2.putText(canvas, "Global Path (Blue)", (50, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 242, 248), 1, cv2.LINE_AA)
+    # 2. Local Optimal Path (RoboCup Gold / Orange / Red)
+    cv2.line(canvas, (20, 46), (42, 46), (10, 209, 255), 3, cv2.LINE_AA)
+    cv2.putText(canvas, "Local Optimal (Gold/Red)", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 242, 248), 1, cv2.LINE_AA)
+    # 3. Ordered Trajectory Fan (Cyan->Mint Safe / Red Blocked)
+    cv2.line(canvas, (20, 66), (31, 66), (235, 178, 20), 2, cv2.LINE_AA)
+    cv2.line(canvas, (31, 66), (42, 66), (145, 230, 30), 2, cv2.LINE_AA)
+    cv2.putText(canvas, "Local Fan (Cyan / Red)", (50, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 242, 248), 1, cv2.LINE_AA)
 
     # 底部半透明状态条
     overlay = canvas.copy()
@@ -305,9 +307,15 @@ def run_episode(
 
         avoidance_mode = str(episode_cfg.avoidance_mode or "none").lower()
         local_avoid: Optional[LocalMPPIAvoidance] = None
+        lidar_tracker: Optional[LidarObstacleTracker] = None
+        lidar_scan_period_s = 1.0 / max(float(scene_cfg.get("head_lidar", {}).get("scan_rate_hz", 10.0)), 1.0)
+        last_lidar_scan_s = -1.0
+        lidar_scans_count = 0
+        lidar_pos_errors_m: List[float] = []
+        lidar_detected_dynamic_ticks = 0
+        last_lidar_obs_pts_xyz: List[Tuple[float, float, float]] = []
         corridor_obs_x, corridor_obs_y = 10.0, 10.0
         corridor_obs_vx, corridor_obs_vy = 0.0, 0.0
-        corridor_obs_radius = 0.14
         dyn_transport_started = False
         dyn_return_started = False
         obs_collision_count = 0
@@ -315,7 +323,6 @@ def run_episode(
         contact_stop_ticks = 0
         avoidance_active_ticks = 0
         last_avoid_mode = "PASSTHROUGH"
-        walked_trail_xy: List[Tuple[float, float]] = [(float(home_pose.x), float(home_pose.y))]
         stage_global_path_xy: List[Tuple[float, float]] = []
         stage_global_goal_xy: Optional[Tuple[float, float]] = None
         vis_state_key: Optional[TaskState] = None
@@ -331,6 +338,8 @@ def run_episode(
                 ]
             )
             local_avoid.reset()
+            lidar_tracker = LidarObstacleTracker.from_scene_config(scene_cfg)
+            lidar_tracker.reset()
             if avoidance_mode == "static":
                 corridor_obs_x, corridor_obs_y = 0.44, -0.52
                 env.set_corridor_obstacle_pose(corridor_obs_x, corridor_obs_y, 0.0)
@@ -451,29 +460,25 @@ def run_episode(
             if not env.is_freebase:
                 env.set_head_ctrl(yaw=0.0, pitch=target_pitch)
 
-            # 1b. 可选走廊局部避障障碍物状态更新与真实碰撞监测
+            # 1b. 仿真世界物理障碍运动更新 + 实机 Kuavo 4 Pro 头部 Livox Mid-360 10 Hz 激光雷达纯感知避障
             active_corridor_obstacles: List[CircleObstacle] = []
+            force_lidar_refresh = False
             if avoidance_mode == "static":
                 corridor_obs_vx, corridor_obs_vy = 0.0, 0.0
                 env.set_corridor_obstacle_pose(corridor_obs_x, corridor_obs_y, 0.0)
-                active_corridor_obstacles.append(
-                    CircleObstacle(
-                        x=corridor_obs_x,
-                        y=corridor_obs_y,
-                        radius=corridor_obs_radius,
-                        vx=0.0,
-                        vy=0.0,
-                        is_dynamic=False,
-                        name="corridor_static_pillar",
-                    )
-                )
             elif avoidance_mode == "dynamic":
                 if fsm.state == TaskState.TRANSPORT and not dyn_transport_started:
                     dyn_transport_started = True
                     corridor_obs_x, corridor_obs_y = -1.05, -0.50
+                    if lidar_tracker is not None:
+                        lidar_tracker.reset()
+                    force_lidar_refresh = True
                 if fsm.state == TaskState.RETURN_HOME and not dyn_return_started:
                     dyn_return_started = True
                     corridor_obs_x, corridor_obs_y = 0.90, -0.26
+                    if lidar_tracker is not None:
+                        lidar_tracker.reset()
+                    force_lidar_refresh = True
 
                 if dyn_return_started:
                     if corridor_obs_x > -1.05:
@@ -491,17 +496,35 @@ def run_episode(
                     corridor_obs_vx = 0.0
                 corridor_obs_vy = 0.0
                 env.set_corridor_obstacle_pose(corridor_obs_x, corridor_obs_y, 0.0)
-                active_corridor_obstacles.append(
-                    CircleObstacle(
-                        x=corridor_obs_x,
-                        y=corridor_obs_y,
-                        radius=corridor_obs_radius,
-                        vx=corridor_obs_vx,
-                        vy=corridor_obs_vy,
-                        is_dynamic=abs(corridor_obs_vx) > 1e-3 or abs(corridor_obs_vy) > 1e-3,
-                        name="corridor_dynamic_worker",
+
+            if avoidance_mode in ("static", "dynamic") and lidar_tracker is not None:
+                carrying_for_lidar = bool(fsm.carrying_box)
+                if force_lidar_refresh or last_lidar_scan_s < 0.0 or (now_s - last_lidar_scan_s) >= (lidar_scan_period_s - 1e-6):
+                    lidar_scan = env.get_head_lidar_scan(add_noise=True)
+                    lidar_res = lidar_tracker.update(
+                        points_world=lidar_scan["points_world"],
+                        lidar_origin_world=lidar_scan["origin_world"],
+                        robot_pose=cur_base,
+                        sim_time_s=now_s,
+                        carrying=carrying_for_lidar,
                     )
-                )
+                    last_lidar_scan_s = now_s
+                    lidar_scans_count += 1
+                    obs_pts_arr = lidar_res.obstacle_points_world
+                    last_lidar_obs_pts_xyz = (
+                        [(float(p[0]), float(p[1]), float(p[2])) for p in obs_pts_arr] if len(obs_pts_arr) > 0 else []
+                    )
+                # 仅将激光雷达聚类与多帧跟踪感知出的障碍列表送入局部避障（绝不回传仿真障碍真值）
+                active_corridor_obstacles = lidar_tracker.predict_obstacles(now_s)
+                if fsm.state in (TaskState.TRANSPORT, TaskState.RETURN_HOME) and active_corridor_obstacles:
+                    if any(o.is_dynamic for o in active_corridor_obstacles):
+                        lidar_detected_dynamic_ticks += 1
+                    # 离线统计雷达障碍定位误差（仅用于评测报表）
+                    nearest_err = min(
+                        math.hypot(o.x - corridor_obs_x, o.y - corridor_obs_y) for o in active_corridor_obstacles
+                    )
+                    lidar_pos_errors_m.append(float(nearest_err))
+
             if avoidance_mode != "none" and env.has_corridor_obstacle_collision():
                 obs_collision_count += 1
 
@@ -510,8 +533,6 @@ def run_episode(
             fb_approach_arm_cmd: Optional[np.ndarray] = None
             last_mppi_decision = None
             planar_vx_body, planar_vy_body, planar_wz = 0.0, 0.0, 0.0
-            if math.hypot(cur_base.x - walked_trail_xy[-1][0], cur_base.y - walked_trail_xy[-1][1]) >= 0.06:
-                walked_trail_xy.append((float(cur_base.x), float(cur_base.y)))
             if fsm.state != vis_state_key or (not stage_global_path_xy and cmd.base_target is not None and not cmd.stop_base):
                 vis_state_key = fsm.state
                 if cmd.base_target is not None and not cmd.stop_base:
@@ -1259,6 +1280,8 @@ def run_episode(
             if need_video_frame or need_viewer_sync:
                 local_best_xy: List[Tuple[float, float]] = []
                 local_cands_xy: List[List[Tuple[float, float]]] = []
+                local_cands_col: List[bool] = []
+                local_cands_scores: List[float] = []
                 detour_wps_xy: List[Tuple[float, float]] = []
                 detour_path_xy: List[Tuple[float, float]] = []
                 vis_avoid_mode = "PASSTHROUGH"
@@ -1266,13 +1289,9 @@ def run_episode(
                     vis_avoid_mode = last_mppi_decision.mode
                     local_best_xy = list(last_mppi_decision.best_traj_xy)
                     local_cands_xy = [list(c) for c in last_mppi_decision.candidate_trajs_xy]
+                    local_cands_col = list(last_mppi_decision.candidate_colliding)
+                    local_cands_scores = list(last_mppi_decision.candidate_scores)
                     detour_wps_xy = list(last_mppi_decision.detour_waypoints_xy)
-                    if detour_wps_xy and cmd.base_target is not None:
-                        detour_path_xy = (
-                            [(float(cur_base.x), float(cur_base.y))]
-                            + detour_wps_xy
-                            + [(float(cmd.base_target.x), float(cmd.base_target.y))]
-                        )
                 elif cmd.base_target is not None and not cmd.stop_base:
                     if env.is_freebase and fb_stance < 0.5:
                         v_vis = float(rstate.get("base_body_vx", 0.0))
@@ -1289,7 +1308,12 @@ def run_episode(
                     detour_waypoints_xy=detour_wps_xy,
                     local_best_xy=local_best_xy,
                     local_candidates_xy=local_cands_xy,
-                    trail_xy=list(walked_trail_xy),
+                    local_candidates_colliding=local_cands_col,
+                    local_candidates_scores=local_cands_scores,
+                    lidar_points_xyz=list(last_lidar_obs_pts_xyz),
+                    lidar_tracked_obstacles=[
+                        (o.x, o.y, o.radius, o.vx, o.vy, o.is_dynamic) for o in active_corridor_obstacles
+                    ],
                     avoid_mode=vis_avoid_mode,
                     robot_xy=(float(cur_base.x), float(cur_base.y)),
                 )
@@ -1474,6 +1498,12 @@ def run_episode(
             offline_checks.update(
                 {
                     "avoidance_mode": avoidance_mode,
+                    "avoidance_sensor": "head_lidar_livox_mid360",
+                    "lidar_scans_count": int(lidar_scans_count),
+                    "lidar_pos_err_mean_m": (
+                        round(float(np.mean(lidar_pos_errors_m)), 4) if lidar_pos_errors_m else None
+                    ),
+                    "lidar_detected_dynamic_ticks": int(lidar_detected_dynamic_ticks),
                     "obstacle_collision_count": int(obs_collision_count),
                     "min_obstacle_clearance_m": (
                         round(min_obs_clearance_m, 4) if min_obs_clearance_m < float("inf") else None
@@ -1581,8 +1611,8 @@ def run_episode(
             print(
                 "[live_viewer] 已启动 MuJoCo 3D 交互窗口（鼠标左键旋转、右键平移、滚轮缩放；"
                 "快捷键：R / Backspace 重新开始运动，Space / P 暂停/继续，Esc 或关窗退出；左侧 Camera 可切换 head_cam）\n"
-                "[path_vis] 地面 3D 路径颜色：青蓝=全局参考路径 | 亮绿/琥珀黄/亮红=局部预测路径(正常/让行/急停) | "
-                "品红=局部绕行切点引导 | 淡银白=历史实际轨迹",
+                "[path_vis] RoboCup 配色 3D 路径：皇家亮蓝=全局路径 | 紫红靶盘=全局终点 | "
+                "金黄/亮橙/警示红箭头带=局部最优路径 | 蓝→青→绿渐变(碰障红)=MPPI 候选扇面 | 天青虚线=绕行切点引导",
                 flush=True,
             )
 

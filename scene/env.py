@@ -159,6 +159,12 @@ class FactoryEnv:
         self._box_dof_adr: int = -1
         self._left_ee_site_id: int = -1
         self._right_ee_site_id: int = -1
+        self._head_lidar_site_id: int = -1
+        self._lidar_dirs_local: np.ndarray = np.zeros((0, 3), dtype=np.float64)
+        self._lidar_min_range_m: float = 0.10
+        self._lidar_max_range_m: float = 40.0
+        self._lidar_noise_std_m: float = 0.008
+        self._lidar_rng: np.random.Generator = np.random.default_rng(0)
         self._palm_geom_ids: set[int] = set()
         self._obstacle_geom_ids: set[int] = set()
         self._init_box_z_m: float = 0.0
@@ -261,6 +267,24 @@ class FactoryEnv:
         if self._left_ee_site_id < 0 or self._right_ee_site_id < 0:
             raise ValueError("MJCF 中缺少 ee_left / ee_right site")
 
+        lidar_cfg = self.scene_config.get("head_lidar", {})
+        lidar_site_name = str(lidar_cfg.get("site_name", "head_lidar_site"))
+        self._head_lidar_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, lidar_site_name)
+        hfov_deg = float(lidar_cfg.get("hfov_deg", 360.0))
+        vfov_deg = lidar_cfg.get("vfov_deg", [-52.0, 7.0])
+        num_az = max(16, int(lidar_cfg.get("num_azimuth", 144)))
+        num_rings = max(2, int(lidar_cfg.get("num_rings", 12)))
+        self._lidar_min_range_m = float(lidar_cfg.get("min_range_m", 0.10))
+        self._lidar_max_range_m = float(lidar_cfg.get("max_range_m", 40.0))
+        self._lidar_noise_std_m = float(lidar_cfg.get("range_noise_std_m", 0.008))
+        az = np.linspace(0.0, math.radians(hfov_deg), num_az, endpoint=(hfov_deg < 359.9))
+        el = np.radians(np.linspace(float(vfov_deg[0]), float(vfov_deg[1]), num_rings))
+        aa, ee = np.meshgrid(az, el)
+        self._lidar_dirs_local = np.stack(
+            [np.cos(ee) * np.cos(aa), np.cos(ee) * np.sin(aa), np.sin(ee)],
+            axis=-1,
+        ).reshape(-1, 3).astype(np.float64)
+
         self._palm_geom_ids = set()
         for gn in self.left_palm_geoms + self.right_palm_geoms:
             gid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, gn)
@@ -289,9 +313,9 @@ class FactoryEnv:
                 pass
         self._renderers.clear()
 
-    def _get_renderer(self, width: int, height: int) -> mujoco.Renderer:
+    def _get_renderer(self, width: int, height: int, tag: str = "cam") -> mujoco.Renderer:
         model, _ = self._require_loaded()
-        key = (width, height)
+        key = (str(tag), int(width), int(height))
         if key not in self._renderers:
             self._renderers[key] = mujoco.Renderer(model, height=height, width=width)
         return self._renderers[key]
@@ -406,6 +430,7 @@ class FactoryEnv:
         dyaw_bounds_deg = [float(v) for v in pert_cfg.get("dyaw_deg", [-20.0, 20.0])]
 
         rng = np.random.default_rng(int(seed))
+        self._lidar_rng = np.random.default_rng(int(seed) + 7919)
         resample_count = 0
         if fixed_baseline:
             dx, dy, dyaw_rad = 0.0, 0.0, 0.0
@@ -651,7 +676,7 @@ class FactoryEnv:
         cam_cfg = self.scene_config.get("cameras", {}).get(camera_id, {})
         width = int(cam_cfg.get("width", 640))
         height = int(cam_cfg.get("height", 480))
-        renderer = self._get_renderer(width=width, height=height)
+        renderer = self._get_renderer(width=width, height=height, tag="cam")
 
         renderer.disable_depth_rendering()
         renderer.update_scene(data, camera=camera_id)
@@ -673,6 +698,63 @@ class FactoryEnv:
         }
         return rgb, depth_m, extrinsics
 
+    def get_head_lidar_scan(self, add_noise: bool = True) -> Dict[str, Any]:
+        """从实机 Kuavo 4 Pro 头顶 Livox Mid-360 位姿执行真实 MuJoCo 3D 射线扫描（严禁泄露任何障碍真值/geomid）。"""
+        model, data = self._require_loaded()
+        if self._head_lidar_site_id < 0 or len(self._lidar_dirs_local) == 0:
+            return {
+                "points_world": np.zeros((0, 3), dtype=np.float64),
+                "points_lidar": np.zeros((0, 3), dtype=np.float64),
+                "origin_world": np.zeros(3, dtype=np.float64),
+                "R_world_lidar": np.eye(3, dtype=np.float64),
+                "scan_time_s": self.sim_time_s,
+                "num_rays": 0,
+                "num_hits": 0,
+            }
+
+        origin = data.site_xpos[self._head_lidar_site_id].copy().astype(np.float64)
+        R_wl = data.site_xmat[self._head_lidar_site_id].reshape(3, 3).copy().astype(np.float64)
+        dirs_world = np.ascontiguousarray(self._lidar_dirs_local @ R_wl.T, dtype=np.float64)
+        nray = int(dirs_world.shape[0])
+        vec = np.ascontiguousarray(dirs_world.ravel(), dtype=np.float64)
+        # 仅扫描 group=0 物理环境几何体（地面/墙体/料架/工作台/蓝箱/走廊障碍），自然跳过机器人自身视觉(group=1)与碰撞体(group=3)
+        geomgroup = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8)
+        geomid = np.empty(nray, dtype=np.int32)
+        dist = np.empty(nray, dtype=np.float64)
+        mujoco.mj_multiRay(
+            model,
+            data,
+            origin,
+            vec,
+            geomgroup,
+            1,
+            -1,
+            geomid,
+            dist,
+            nray,
+            float(self._lidar_max_range_m),
+        )
+        valid = (geomid >= 0) & (dist >= self._lidar_min_range_m) & (dist <= self._lidar_max_range_m)
+        hit_dist = dist[valid]
+        hit_dirs = dirs_world[valid]
+        if add_noise and self._lidar_noise_std_m > 0.0 and len(hit_dist) > 0:
+            hit_dist = np.clip(
+                hit_dist + self._lidar_rng.normal(0.0, self._lidar_noise_std_m, size=hit_dist.shape),
+                self._lidar_min_range_m,
+                self._lidar_max_range_m,
+            )
+        pts_world = origin[None, :] + hit_dist[:, None] * hit_dirs
+        pts_lidar = (pts_world - origin[None, :]) @ R_wl
+        return {
+            "points_world": pts_world,
+            "points_lidar": pts_lidar,
+            "origin_world": origin,
+            "R_world_lidar": R_wl,
+            "scan_time_s": self.sim_time_s,
+            "num_rays": nray,
+            "num_hits": int(len(pts_world)),
+        }
+
     def render_free_view(
         self,
         lookat: Sequence[float] = (0.55, -0.55, 0.85),
@@ -685,7 +767,7 @@ class FactoryEnv:
     ) -> np.ndarray:
         """渲染第三人称旁观视角 RGB 画面（仅用于可视化与演示录屏，可选叠加全局/局部 3D 路径）。"""
         _, data = self._require_loaded()
-        renderer = self._get_renderer(width=width, height=height)
+        renderer = self._get_renderer(width=width, height=height, tag="free_view")
         cam = mujoco.MjvCamera()
         cam.type = mujoco.mjtCamera.mjCAMERA_FREE
         cam.lookat[:] = np.asarray(lookat, dtype=np.float64).reshape(3)
