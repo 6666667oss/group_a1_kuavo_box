@@ -52,8 +52,17 @@ class EpisodeConfig:
     live_viewer: bool = False
     realtime_scale: float = 1.0
     hold_at_end_s: float = 5.0
-    max_sim_time_s: float = 120.0
+    max_sim_time_s: float = 180.0
     avoidance_mode: str = "none"
+    rack_id: Optional[str] = None
+    box_color: Optional[str] = None
+    start_id: Optional[str] = None
+    goal_id: Optional[str] = None
+    randomize_rack: Optional[bool] = None
+    randomize_color: Optional[bool] = None
+    randomize_start: bool = False
+    randomize_goal: bool = False
+    num_obstacles: Optional[int] = None
 
 
 _FREEBASE_Q_READY_14 = np.array(
@@ -247,23 +256,44 @@ def run_episode(
         video_path: Optional[Path] = None
         restarted_mid_run = False
 
+        reset_kwargs = dict(
+            seed=episode_cfg.seed,
+            run_set=episode_cfg.run_set,
+            fixed_baseline=episode_cfg.fixed_baseline,
+            custom_offset=episode_cfg.custom_offset,
+            rack_id=episode_cfg.rack_id,
+            box_color=episode_cfg.box_color,
+            start_id=episode_cfg.start_id,
+            goal_id=episode_cfg.goal_id,
+            randomize_rack=episode_cfg.randomize_rack,
+            randomize_color=episode_cfg.randomize_color,
+            randomize_start=episode_cfg.randomize_start,
+            randomize_goal=episode_cfg.randomize_goal,
+            num_obstacles=episode_cfg.num_obstacles,
+        )
         if viewer is not None:
             with viewer.lock():
                 viewer.user_scn.ngeom = 0
-                reset_info = env.reset(
-                    seed=episode_cfg.seed,
-                    run_set=episode_cfg.run_set,
-                    fixed_baseline=episode_cfg.fixed_baseline,
-                    custom_offset=episode_cfg.custom_offset,
-                )
+                reset_info = env.reset(**reset_kwargs)
             viewer.sync()
         else:
-            reset_info = env.reset(
-                seed=episode_cfg.seed,
-                run_set=episode_cfg.run_set,
-                fixed_baseline=episode_cfg.fixed_baseline,
-                custom_offset=episode_cfg.custom_offset,
+            reset_info = env.reset(**reset_kwargs)
+
+        active_rack_pos = reset_info.get("active_rack_pos")
+        if active_rack_pos is not None:
+            scene_cfg.setdefault("rack", {})["position_world"] = list(active_rack_pos)
+            scene_cfg["rack"]["facing_yaw_rad"] = (
+                math.pi if reset_info.get("active_approach_side") == "east" else 0.0
             )
+        active_goal = reset_info.get("active_goal_station")
+        if active_goal is not None:
+            scene_cfg.setdefault("workbench", {})["position_world"] = list(active_goal["position_world"])
+            scene_cfg["workbench"]["facing_yaw_rad"] = float(active_goal["facing_yaw_rad"])
+            scene_cfg["workbench"]["surface_height_m"] = float(active_goal["surface_height_m"])
+            scene_cfg["workbench"]["target_zone_size_m"] = list(active_goal["target_zone_size_m"])
+        if reset_info.get("active_box_color"):
+            scene_cfg.setdefault("blue_box", {})["active_color"] = str(reset_info["active_box_color"])
+
         init_box_pose = list(reset_info["init_box_pose"])
         home_pose: StandPose = reset_info["home_pose"]
         init_box_z_m = float(init_box_pose[2])
@@ -323,7 +353,7 @@ def run_episode(
 
         if avoidance_mode in ("static", "dynamic"):
             rack_pos = scene_cfg.get("rack", {}).get("position_world", [1.20, 0.0, 0.0])
-            wb_pos_cfg = scene_cfg.get("workbench", {}).get("position_world", [0.0, -1.50, 0.0])
+            wb_pos_cfg = scene_cfg.get("workbench", {}).get("position_world", [-1.60, -3.80, 0.0])
             local_avoid = LocalMPPIAvoidance(
                 static_rects=[
                     StaticRectObstacle(float(rack_pos[0]), float(rack_pos[1]), 0.25, 0.50, name="rack"),
@@ -331,11 +361,15 @@ def run_episode(
                 ]
             )
             local_avoid.reset()
+            # 沿实际退架点 (0.37, 0) 到工作台前走廊中段自动定位演示障碍柱，兼容长短场景布局
+            wb_x, wb_y = float(wb_pos_cfg[0]), float(wb_pos_cfg[1])
+            mid_x = 0.55 * 0.37 + 0.45 * wb_x
+            mid_y = 0.45 * (wb_y + 0.52)
             if avoidance_mode == "static":
-                corridor_obs_x, corridor_obs_y = 0.44, -0.52
+                corridor_obs_x, corridor_obs_y = mid_x, mid_y
                 env.set_corridor_obstacle_pose(corridor_obs_x, corridor_obs_y, 0.0)
             else:
-                corridor_obs_x, corridor_obs_y = -1.05, -0.50
+                corridor_obs_x, corridor_obs_y = mid_x - 1.15, mid_y
                 env.set_corridor_obstacle_pose(corridor_obs_x, corridor_obs_y, 0.0)
         else:
             env.hide_corridor_obstacle()
@@ -468,23 +502,27 @@ def run_episode(
                     )
                 )
             elif avoidance_mode == "dynamic":
+                wb_pos_dyn = scene_cfg.get("workbench", {}).get("position_world", [-1.60, -3.80, 0.0])
+                # 在转运初段通道 (y≈-0.65) 与返程中段横穿，保证与机器人实际通过时序交汇并触发 1.2s CONTACT_STOP
+                dyn_cross_y = max(-0.68, 0.25 * (float(wb_pos_dyn[1]) + 0.52))
+                dyn_cross_x = 0.72 * 0.37 + 0.28 * float(wb_pos_dyn[0])
                 if fsm.state == TaskState.TRANSPORT and not dyn_transport_started:
                     dyn_transport_started = True
-                    corridor_obs_x, corridor_obs_y = -1.05, -0.50
+                    corridor_obs_x, corridor_obs_y = dyn_cross_x - 1.25, dyn_cross_y
                 if fsm.state == TaskState.RETURN_HOME and not dyn_return_started:
                     dyn_return_started = True
-                    corridor_obs_x, corridor_obs_y = 0.90, -0.26
+                    corridor_obs_x, corridor_obs_y = dyn_cross_x + 0.85, dyn_cross_y - 0.80
 
                 if dyn_return_started:
-                    if corridor_obs_x > -1.05:
+                    if corridor_obs_x > dyn_cross_x - 1.35:
                         corridor_obs_vx = -0.28
-                        corridor_obs_x = max(-1.05, corridor_obs_x + corridor_obs_vx * dt_s)
+                        corridor_obs_x = max(dyn_cross_x - 1.35, corridor_obs_x + corridor_obs_vx * dt_s)
                     else:
                         corridor_obs_vx = 0.0
                 elif dyn_transport_started:
-                    if corridor_obs_x < 0.95:
+                    if corridor_obs_x < dyn_cross_x + 0.95:
                         corridor_obs_vx = 0.28
-                        corridor_obs_x = min(0.95, corridor_obs_x + corridor_obs_vx * dt_s)
+                        corridor_obs_x = min(dyn_cross_x + 0.95, corridor_obs_x + corridor_obs_vx * dt_s)
                     else:
                         corridor_obs_vx = 0.0
                 else:
@@ -638,6 +676,8 @@ def run_episode(
                 else:
                     if fsm.state == TaskState.CLEAR_RACK:
                         c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = True, True, 0.095, 0.14, True, None, False
+                    elif fsm.state == TaskState.TRANSPORT and fsm.waypoint_idx < len(fsm.waypoints) - 1:
+                        c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = True, True, 0.32, 0.75, False, 0.05, False
                     elif fsm.state in (TaskState.TRANSPORT, TaskState.ALIGN_PLACE):
                         c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = True, True, 0.075, 0.12, False, None, False
                     elif fsm.state == TaskState.RELEASE_RETREAT:
@@ -1188,8 +1228,6 @@ def run_episode(
                         fb_tuck_dz = -0.020
                         last_waypoint = None
                 elif env.is_freebase and fsm.state == TaskState.TRANSPORT:
-                    if len(fsm.waypoints) > 1:
-                        fsm.waypoint_idx = len(fsm.waypoints) - 1
                     last_waypoint = None
                 elif fsm.state == TaskState.RETURN_HOME:
                     if env.is_freebase:
@@ -1573,10 +1611,10 @@ def run_episode(
                 key_callback=viewer_ctrl.on_key,
             )
             with viewer.lock():
-                viewer.cam.lookat[:] = [0.55, -0.55, 0.85]
-                viewer.cam.distance = 2.7
-                viewer.cam.azimuth = 132.0
-                viewer.cam.elevation = -24.0
+                viewer.cam.lookat[:] = [-0.25, -1.75, 0.85]
+                viewer.cam.distance = 5.7
+                viewer.cam.azimuth = -36.0
+                viewer.cam.elevation = -23.0
             viewer.sync()
             print(
                 "[live_viewer] 已启动 MuJoCo 3D 交互窗口（鼠标左键旋转、右键平移、滚轮缩放；"
