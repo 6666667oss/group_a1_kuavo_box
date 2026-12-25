@@ -393,6 +393,7 @@ def run_episode(
         min_base_height_m: float = float("inf")
         max_base_tilt_deg: float = 0.0
         foot_force_samples: List[float] = []
+        transport_speeds_100hz: List[float] = []
 
         active_traj: Optional[DualArmTrajectory] = None
         last_traj_arm_ref: Optional[tuple[np.ndarray, np.ndarray]] = None
@@ -552,6 +553,16 @@ def run_episode(
                 assert freebase_nav is not None
                 body_vx_now = float(rstate.get("base_body_vx", 0.0))
                 body_vy_now = float(rstate.get("base_body_vy", 0.0))
+                if fsm.state == TaskState.TRANSPORT:
+                    transport_speeds_100hz.append(math.hypot(body_vx_now, body_vy_now))
+                # 每 10 ms 周期无条件更新真实速度估计与急刹解除状态，避免冻结期间状态断层
+                freebase_nav.update_motion_estimate(
+                    current_pose=cur_base,
+                    sim_time_s=now_s,
+                    body_vx_mps=body_vx_now,
+                    body_vy_mps=body_vy_now,
+                    base_tilt_deg=base_tilt_deg,
+                )
                 if cmd.stop_base or cmd.base_target is None:
                     freebase_nav.stop(current_pose=cur_base)
                     last_waypoint = None
@@ -725,8 +736,8 @@ def run_episode(
                             cmd.base_target,
                             carrying=False,
                             arm_raised=False,
-                            pos_tol_m=0.062,
-                            yaw_tol_rad=0.090,
+                            pos_tol_m=0.045,
+                            yaw_tol_rad=0.072,
                             back_only=False,
                             smart_return=True,
                         )
@@ -739,9 +750,9 @@ def run_episode(
                         c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = True, True, 0.075, 0.12, False, None, False
                     elif fsm.state == TaskState.RELEASE_RETREAT:
                         c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = False, True, 0.095, 0.14, True, 0.20, False
-                        lat_tol_opt = release_retreat_lat_tol
+                        lat_tol_opt = release_retreat_lat_tol if avoidance_mode != "none" else 0.16
                     elif fsm.state == TaskState.RETURN_HOME:
-                        c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = False, False, 0.062, 0.090, False, None, True
+                        c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = False, False, 0.045, 0.072, False, None, True
                     else:
                         c_flag, r_flag, b_only, s_hold, sm_ret = False, False, False, None, False
                         p_tol = min(0.050, float(fsm.return_pos_tol_m) * 0.65)
@@ -1583,6 +1594,15 @@ def run_episode(
             observation_source=obs_source,
         )
 
+        transport_max_speed_100hz = max(transport_speeds_100hz) if transport_speeds_100hz else 0.0
+        transport_max_speed_200ms = 0.0
+        if len(transport_speeds_100hz) >= 20:
+            arr_sp = np.asarray(transport_speeds_100hz, dtype=np.float64)
+            kernel = np.ones(20, dtype=np.float64) / 20.0
+            transport_max_speed_200ms = float(np.max(np.convolve(arr_sp, kernel, mode="valid")))
+        elif transport_speeds_100hz:
+            transport_max_speed_200ms = float(np.mean(transport_speeds_100hz))
+
         offline_checks = {
             "reset_info": {
                 "seed": reset_info["seed"],
@@ -1593,6 +1613,9 @@ def run_episode(
             "max_lift_height_m": round(max_lift_m, 4),
             "transport_min_box_z_m": None if offline_transport_min_z is None else round(offline_transport_min_z, 4),
             "transport_max_tilt_deg": round(offline_transport_max_tilt_deg, 2),
+            "transport_max_speed_100hz_mps": round(transport_max_speed_100hz, 4),
+            "transport_max_speed_200ms_mps": round(transport_max_speed_200ms, 4),
+            "brake_trigger_count": int(freebase_nav.brake_trigger_count) if freebase_nav is not None else 0,
             "place_gt_inside": box_inside_gt,
             "place_gt_oob_m": round(box_oob_gt, 5),
             "place_gt_tilt_deg": round(float(gt_final["tilt_deg"]), 3),

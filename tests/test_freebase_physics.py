@@ -464,3 +464,140 @@ def test_freebase_walking_stability_and_command_smoothness() -> None:
         assert wx_rms < 0.11, f"端臂行走滚转角速度抖动过大: wx_rms={wx_rms:.4f} rad/s"
     finally:
         env.close()
+
+
+def test_frozen_resume_command_slew() -> None:
+    """验证底盘经历 >0.5 s 冻结停顿后恢复起步的首步指令严格受 10 ms 斜率限幅约束（<= 0.025），无半偏置阶跃。"""
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    nav = FreebaseNavigator(control_config=ctrl_cfg)
+    cur = StandPose(0.50, 0.0, 0.0)
+    nav.reset(current_pose=cur)
+    nav.set_target(StandPose(0.80, 0.0, 0.0), carrying=False, arm_raised=True)
+    nav.compute_velocity_cmd(cur, 0.01, body_vx_mps=0.0, body_vy_mps=0.0)
+
+    # 模拟 0.85 s 原地抬臂冻结
+    nav.stop(current_pose=cur)
+    nav.set_target(StandPose(0.80, 0.0, 0.0), carrying=False, arm_raised=True)
+    vx1, vy1, wz1, st1 = nav.compute_velocity_cmd(cur, 0.86, body_vx_mps=0.0, body_vy_mps=0.0)
+    assert st1 == 0.0
+    assert abs(vx1) <= 0.025, f"冻结恢复首步 cmd_vx 跳变过大: {vx1:.4f}"
+    assert abs(vy1) <= 0.025, f"冻结恢复首步 cmd_vy 跳变过大: {vy1:.4f}"
+    assert abs(wz1) <= 0.025, f"冻结恢复首步 cmd_wz 跳变过大: {wz1:.4f}"
+
+
+def test_target_change_preserves_velocity_estimator() -> None:
+    """验证切换新路点时保留真实速度低通估计与指令滤波状态，不产生速度估计归零跳变。"""
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    nav = FreebaseNavigator(control_config=ctrl_cfg)
+    cur = StandPose(0.0, 0.0, 0.0)
+    nav.reset(current_pose=cur)
+    nav.set_target(StandPose(1.0, 0.0, 0.0), carrying=True, arm_raised=True)
+    for k in range(30):
+        nav.compute_velocity_cmd(cur, (k + 1) * 0.01, body_vx_mps=0.22, body_vy_mps=0.02)
+    vx_lp_before = nav._vx_lp
+    cmd_before = nav._cmd_vx_filt
+    assert vx_lp_before > 0.15
+
+    # 切换新目标后速度滤波与指令平滑状态必须连续保留
+    nav.set_target(StandPose(1.2, -0.2, -0.3), carrying=True, arm_raised=True)
+    assert math.isclose(nav._vx_lp, vx_lp_before, abs_tol=1e-9)
+    assert math.isclose(nav._cmd_vx_filt, cmd_before, abs_tol=1e-9)
+
+
+def test_external_command_overspeed_guard() -> None:
+    """验证 MPPI 外部速度通道共用底层超速急刹保护，持箱超速时能及时切 stance=1.0。"""
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    nav = FreebaseNavigator(control_config=ctrl_cfg)
+    cur = StandPose(0.0, 0.0, -0.5 * math.pi)
+    nav.reset(current_pose=cur)
+    nav.set_target(StandPose(0.0, -1.0, -0.5 * math.pi), carrying=True, arm_raised=True)
+
+    braked = False
+    for k in range(25):
+        vx, vy, wz, st = nav.filter_external_velocity_cmd(
+            v_des=0.20,
+            vy_des=0.0,
+            wz_raw=0.0,
+            current_pose=cur,
+            sim_time_s=(k + 1) * 0.01,
+            body_vx_mps=0.55,
+            body_vy_mps=0.0,
+        )
+        if st == 1.0 and (vx, vy, wz) == (0.0, 0.0, 0.0):
+            braked = True
+            break
+    assert braked is True, "外部 MPPI 速度通道未在持箱超速时触发底层急刹保护"
+
+
+def test_brake_release_requires_velocity_recovery() -> None:
+    """验证急刹保护超过最短时间窗口后，若实际速度仍未回落至安全区间，必须保持立定禁止提前释放。"""
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    nav = FreebaseNavigator(control_config=ctrl_cfg)
+    cur = StandPose(0.0, 0.0, 0.0)
+    nav.reset(current_pose=cur)
+    nav.set_target(StandPose(1.5, 0.0, 0.0), carrying=True, arm_raised=True)
+
+    t = 0.0
+    for _ in range(15):
+        t += 0.01
+        _, _, _, st = nav.compute_velocity_cmd(cur, t, body_vx_mps=0.55, body_vy_mps=0.0)
+        if st == 1.0:
+            break
+    assert nav._brake_active is True
+
+    # 即使超过 0.25 s 最短急刹窗，只要速度仍停留在 0.34 m/s，必须保持 stance=1.0
+    for _ in range(35):
+        t += 0.01
+        _, _, _, st = nav.compute_velocity_cmd(cur, t, body_vx_mps=0.34, body_vy_mps=0.0)
+        assert st == 1.0
+
+    # 速度回落至 0.05 m/s 并持续稳定 >= 0.08 s 后才允许解除急刹恢复行走
+    released = False
+    for _ in range(30):
+        t += 0.01
+        _, _, _, st = nav.compute_velocity_cmd(cur, t, body_vx_mps=0.05, body_vy_mps=0.0)
+        if st == 0.0:
+            released = True
+            break
+    assert released is True, "速度已安全回落并持续稳定后未能解除急刹保护"
+
+
+def test_delayed_braking_reference_monotonic() -> None:
+    """验证延迟补偿平方根制动曲线随距离严格单调，且在预留距离内归零。"""
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    nav = FreebaseNavigator(control_config=ctrl_cfg)
+    for carrying in (False, True):
+        ds = [0.0, 0.015, 0.05, 0.15, 0.30, 0.60, 1.20]
+        vs = [nav.compute_delayed_braking_speed(d, carrying=carrying) for d in ds]
+        assert vs[0] == 0.0
+        for a, b in zip(vs, vs[1:]):
+            assert b >= a - 1e-12
+        assert vs[-1] > vs[2] > 0.0
+
+
+def test_loaded_turn_to_forward_speed_peak(tmp_path: Path) -> None:
+    """验证全真物理自由浮动持箱全流程中 100 Hz 峰速显著低于 0.624 m/s 基线与开环步频峰值（<= 0.50 m/s），零急刹且返程精准。"""
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    ep_cfg = EpisodeConfig(
+        trial_id=201,
+        seed=0,
+        run_set="demo",
+        fixed_baseline=True,
+        debug_gt=False,
+        assistance_mode="none",
+        record_video=False,
+        evidence_dir=tmp_path / "stage2_speed_peak",
+        physics_mode="freebase",
+    )
+    outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg, repo_root=ROOT)
+    assert outcome.final_state == TaskState.DONE
+    checks = outcome.offline_checks
+    assert checks["brake_trigger_count"] == 0, f"正常无障碍持箱不应触发急刹: {checks}"
+    assert checks["transport_max_speed_100hz_mps"] <= 0.50, f"100Hz 持箱峰速过高: {checks}"
+    assert checks["transport_max_speed_200ms_mps"] <= 0.43, f"200ms 均速过高: {checks}"
+    assert checks["max_base_tilt_deg"] <= 4.0, f"机身倾角超限: {checks}"
+    assert checks["transport_max_tilt_deg"] <= 4.0, f"持箱倾角超限: {checks}"
+    assert checks["return_pos_err_m"] <= 0.05, f"返程位置误差超限: {checks}"
+    assert checks["return_yaw_err_deg"] <= 5.0, f"返程偏航误差超限: {checks}"
+

@@ -84,6 +84,7 @@ class FactoryEnv:
         self._time_offset_s: float = 0.0
         self._loaded: bool = False
         self._renderers: Dict[Tuple[int, int], mujoco.Renderer] = {}
+        self._warmed_cameras: set[Tuple[int, int, str]] = set()
 
         sim_cfg = self.control_config.get("simulation", {})
         self.n_substeps: int = int(sim_cfg.get("n_substeps", 5))
@@ -300,6 +301,7 @@ class FactoryEnv:
             except Exception:
                 pass
         self._renderers.clear()
+        self._warmed_cameras.clear()
 
     def _get_renderer(self, width: int, height: int) -> mujoco.Renderer:
         model, data = self._require_loaded()
@@ -740,6 +742,10 @@ class FactoryEnv:
 
         renderer.disable_depth_rendering()
         renderer.update_scene(data, camera=camera_id)
+        warm_key = (width, height, camera_id)
+        if warm_key not in self._warmed_cameras:
+            renderer.render()
+            self._warmed_cameras.add(warm_key)
         rgb = renderer.render().copy()
 
         renderer.enable_depth_rendering()

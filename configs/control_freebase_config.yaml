@@ -58,18 +58,39 @@ timeouts_s:
   SAFE_POSTURE: 6.0
 
 base_motion:
-  nominal_lin_vel_mps: 0.40
-  nominal_yaw_vel_rps: 0.80
-  carrying_lin_vel_mps: 0.22
-  carrying_yaw_vel_rps: 0.45
+  nominal_lin_vel_mps: 0.26
+  return_lin_vel_mps: 0.30
+  nominal_yaw_vel_rps: 0.56
+  carrying_lin_vel_mps: 0.19
+  carrying_yaw_vel_rps: 0.48
   reach_pos_tol_m: 0.065
   reach_yaw_tol_rad: 0.10
   freebase_settle_hold_s: 0.35
-  freebase_nominal_fwd_cmd: 0.24
-  freebase_carrying_fwd_cmd: 0.18
-  freebase_carrying_bck_cmd: -0.38
-  freebase_max_lat_cmd: 0.16
-  freebase_max_yaw_cmd: 0.65
+  freebase_nominal_fwd_cmd: 0.210
+  freebase_carrying_fwd_cmd: 0.140
+  freebase_carrying_bck_cmd: -0.14
+  freebase_max_lat_cmd: 0.22
+  freebase_carrying_max_lat_cmd: 0.17
+  freebase_carrying_lat_bias: 0.0
+  freebase_max_yaw_cmd: 0.56
+  freebase_vx_slew_per_s: 0.85
+  freebase_vx_decel_slew_per_s: 0.75
+  freebase_vy_slew_per_s: 1.35
+  freebase_wz_slew_per_s: 1.35
+  freebase_overspeed_extra_kv: 0.06
+  freebase_overspeed_deadband_mps: 0.02
+  freebase_overspeed_lead_kd: 1.20
+  freebase_overspeed_lead_thresh_mps: 0.12
+  freebase_fwd_overspeed_slow_mps: 0.42
+  freebase_fwd_overspeed_fast_mps: 0.48
+  freebase_fwd_overspeed_fast_hold_s: 0.02
+  freebase_brake_release_fast_mps: 0.16
+  freebase_brake_release_slow_mps: 0.18
+  freebase_brake_release_hold_s: 0.08
+  freebase_brake_decel_empty_mps2: 0.45
+  freebase_brake_delay_empty_s: 0.18
+  freebase_brake_decel_carrying_mps2: 0.35
+  freebase_brake_delay_carrying_s: 0.22
 
 head_gaze:
   perceive_pitch_rad: 0.08
