@@ -26,6 +26,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dx", type=float, default=None, help="确定性自定义箱体 X 偏移 (m)")
     parser.add_argument("--dy", type=float, default=None, help="确定性自定义箱体 Y 偏移 (m)")
     parser.add_argument("--dyaw", type=float, default=None, help="确定性自定义箱体偏航角偏移 (deg)")
+    parser.add_argument("--rack-id", type=str, default=None, help="指定料箱所在货架（R-01~R-04；未指定且非固定位时按 seed 随机）")
+    parser.add_argument("--box-color", choices=("red", "blue", "green"), default=None, help="指定料箱颜色（未指定且非固定位时按 seed 随机）")
+    parser.add_argument("--start-id", type=str, default=None, help="指定机器人初始待机位（S-01~S-04）")
+    parser.add_argument("--goal-id", type=str, default=None, help="指定目标放箱工位（ST-01 / ST-02）")
+    parser.add_argument("--random-start", action="store_true", help="在东西通道自由空间内连续随机选择初始起点")
+    parser.add_argument("--random-goal", action="store_true", help="在 ST-01 / ST-02 中随机选择目标终点")
+    parser.add_argument("--obstacles", type=int, default=None, help="通道中随机摆放的障碍物数量（0~4，含堆叠纸箱与静止轮式机器人；非固定位默认随机 2~4 个）")
     parser.add_argument("--debug-gt", action="store_true", help="开发模式：允许使用仿真真值（禁止用于正式验收）")
     parser.add_argument(
         "--assistance",
@@ -103,6 +110,13 @@ def main() -> None:
         realtime_scale=float(args.speed),
         hold_at_end_s=float(args.hold_end),
         avoidance_mode=str(args.avoidance),
+        rack_id=args.rack_id,
+        box_color=args.box_color,
+        start_id=args.start_id,
+        goal_id=args.goal_id,
+        randomize_start=bool(args.random_start),
+        randomize_goal=bool(args.random_goal),
+        num_obstacles=args.obstacles,
     )
     outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg)
     rec = outcome.record

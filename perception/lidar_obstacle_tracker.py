@@ -29,8 +29,8 @@ class LidarTrackerConfig:
 
     z_min_m: float = 0.15
     z_max_m: float = 1.55
-    workcell_x_bounds: Tuple[float, float] = (-1.65, 2.40)
-    workcell_y_bounds: Tuple[float, float] = (-2.25, 1.25)
+    workcell_x_bounds: Tuple[float, float] = (-2.95, 3.60)
+    workcell_y_bounds: Tuple[float, float] = (-3.45, 2.35)
     static_rect_pad_m: float = 0.09         # 已知料架/工作台外扩掩膜裕量
     cluster_eps_m: float = 0.24             # 欧氏聚类邻域阈值
     min_cluster_pts: int = 3                # 有效障碍最少命中点数
@@ -95,12 +95,27 @@ class LidarObstacleTracker:
         scene_config: Dict[str, Any],
         config: Optional[LidarTrackerConfig] = None,
     ) -> "LidarObstacleTracker":
-        rack_pos = scene_config.get("rack", {}).get("position_world", [1.20, 0.0, 0.0])
-        wb_pos = scene_config.get("workbench", {}).get("position_world", [0.0, -1.50, 0.0])
-        rects = [
-            StaticRectObstacle(float(rack_pos[0]), float(rack_pos[1]), 0.24, 0.54, name="rack"),
-            StaticRectObstacle(float(wb_pos[0]), float(wb_pos[1]), 0.48, 0.34, name="workbench"),
-        ]
+        rects: List[StaticRectObstacle] = []
+        pick_racks = scene_config.get("pick_racks", [])
+        if pick_racks:
+            for item in pick_racks:
+                rp = item.get("position_world", [1.20, 0.0, 0.0])
+                rects.append(StaticRectObstacle(float(rp[0]), float(rp[1]), 0.24, 0.54, name=str(item.get("id", "rack"))))
+        else:
+            rack_pos = scene_config.get("rack", {}).get("position_world", [1.20, 0.0, 0.0])
+            rects.append(StaticRectObstacle(float(rack_pos[0]), float(rack_pos[1]), 0.24, 0.54, name="rack"))
+
+        goal_stations = scene_config.get("goal_stations", [])
+        if goal_stations:
+            for gs in goal_stations:
+                gp = gs.get("position_world", [-1.60, -3.80, 0.0])
+                gyaw = float(gs.get("facing_yaw_rad", -0.5 * math.pi))
+                hx, hy = (0.34, 0.48) if abs(math.cos(gyaw)) > 0.7 else (0.48, 0.34)
+                rects.append(StaticRectObstacle(float(gp[0]), float(gp[1]), hx, hy, name=str(gs.get("id", "workbench"))))
+        else:
+            wb_pos = scene_config.get("workbench", {}).get("position_world", [-1.60, -3.80, 0.0])
+            rects.append(StaticRectObstacle(float(wb_pos[0]), float(wb_pos[1]), 0.48, 0.34, name="workbench"))
+
         return cls(static_rects=rects, config=config)
 
     def reset(self) -> None:

@@ -73,7 +73,7 @@ robot_model:
     - "blue_box_div_long"
     - "blue_box_div_cross_n"
     - "blue_box_div_cross_p"
-  workbench_geoms: ["workbench_top_geom"]
+  workbench_geoms: ["workbench_top_geom", "workbench_east_top_geom"]
   obstacle_geoms:
     - "rack_post_fl"
     - "rack_post_fr"
@@ -81,33 +81,135 @@ robot_model:
     - "rack_post_br"
     - "rack_lower_shelf"
     - "rack_pick_shelf"
+    - "rack_2_post_fl"
+    - "rack_2_post_fr"
+    - "rack_2_post_bl"
+    - "rack_2_post_br"
+    - "rack_2_lower_shelf"
+    - "rack_2_pick_shelf"
+    - "rack_3_post_fl"
+    - "rack_3_post_fr"
+    - "rack_3_post_bl"
+    - "rack_3_post_br"
+    - "rack_3_lower_shelf"
+    - "rack_3_pick_shelf"
+    - "rack_4_post_fl"
+    - "rack_4_post_fr"
+    - "rack_4_post_bl"
+    - "rack_4_post_br"
+    - "rack_4_lower_shelf"
+    - "rack_4_pick_shelf"
     - "workbench_top_geom"
+    - "workbench_east_top_geom"
+    - "obs_box_stack_1_pal"
+    - "obs_box_stack_1_c1"
+    - "obs_box_stack_1_c2"
+    - "obs_box_stack_1_c3"
+    - "obs_box_stack_2_deck"
+    - "obs_box_stack_2_tote1"
+    - "obs_box_stack_2_tote2"
+    - "obs_box_stack_2_top"
+    - "obs_amr1_chassis"
+    - "obs_amr1_cargo"
+    - "obs_amr2_chassis"
+    - "obs_amr2_mast"
   arm_init_q_left: [-0.55, 0.20, 0.0, -1.10, 0.0, 0.0, 0.0]
   arm_init_q_right: [-0.55, -0.20, 0.0, -1.10, 0.0, 0.0, 0.0]
 
 rack:
-  position_world: [1.20, 0.0, 0.0]     # m
-  facing_yaw_rad: 0.0                  # 机器人面向料架的朝向（+X 方向）
-  front_edge_x_m: 1.00                 # 料架前缘 X 坐标（总深 0.40 m，中心 1.20 - 半深 0.20）
+  position_world: [1.20, 0.0, 0.0]     # m（默认基准货架 R-01，支持东西双向接近）
+  facing_yaw_rad: 0.0                  # 默认从西通道面向 +X 接近；东通道接近时为 pi
+  front_edge_x_m: 1.00                 # 料架西前缘 X 坐标（总深 0.40 m，中心 1.20 ± 0.20）
   half_width_y_m: 0.50                 # 料架半宽（用于立柱/通道碰撞筛查）
   pillar_margin_m: 0.08                # 立柱额外安全边距
   clear_rack_dist_m: 0.38              # 抬箱后沿料架法向直退安全距离
   pick_shelf_height_m: 0.82            # 匹配 Kuavo 舒适双臂工作高度（z=0.82 m）
   num_levels: 2
+  bidirectional_access: true
+
+# 统一规格随机料箱候选货架排（均高 0.82 m、深 0.40 m、宽 1.00 m，东西双向开放）
+pick_racks:
+  - id: "R-01"
+    position_world: [1.20, 0.0, 0.0]
+  - id: "R-02"
+    position_world: [1.20, 1.20, 0.0]
+  - id: "R-03"
+    position_world: [1.20, 2.40, 0.0]
+  - id: "R-04"
+    position_world: [1.20, -1.20, 0.0]
 
 blue_box:
   size_m: [0.34, 0.24, 0.18]           # [长 L, 宽 W, 高 H]
   mass_kg: 1.0                         # 1.0 kg
-  rgba: [0.08, 0.32, 0.92, 1.0]        # 高饱和度纯蓝，便于 HSV 分割
+  rgba: [0.08, 0.32, 0.92, 1.0]        # 默认蓝色，随机模式下在 red / blue / green 间切换
+  default_color: "blue"
+  random_colors: ["red", "blue", "green"]
   friction: [1.8, 0.25, 0.05]          # MuJoCo 滑移/扭转/滚动摩擦（condim=6 防滑防前倾）
 
 workbench:
-  position_world: [0.0, -1.50, 0.0]    # m（相对料架保留无遮挡宽敞转运通道）
+  position_world: [-1.60, -3.80, 0.0]  # m（默认终点 ST-01：南侧产线工位）
   facing_yaw_rad: -1.5707963267948966  # 机器人面向工作台的朝向（-Y 方向，-pi/2）
   stand_dist_m: 0.46                   # 工作台前标准站位距离
   retreat_dist_m: 0.25                 # 放箱撤臂后基座后退距离
   surface_height_m: 0.80               # 工作台顶面高度 z=0.80 m
   target_zone_size_m: [0.46, 0.36]     # 醒目放置框尺寸（长 × 宽）
+
+# 多个可选终点放箱工位（均带黄色目标区与真实台面碰撞）
+goal_stations:
+  - id: "ST-01"
+    position_world: [-1.60, -3.80, 0.0]
+    facing_yaw_rad: -1.5707963267948966
+    surface_height_m: 0.80
+    target_zone_size_m: [0.46, 0.36]
+  - id: "ST-02"
+    position_world: [4.15, 0.20, 0.0]
+    facing_yaw_rad: 0.0
+    surface_height_m: 0.80
+    target_zone_size_m: [0.46, 0.36]
+
+# 机器人连续随机初始化可行区域（西主通道 + 东双向通道，不再局限于固定格位）
+start_zones:
+  - name: "west_aisle"
+    x_range: [-2.70, 0.35]
+    y_range: [-2.75, 2.15]
+  - name: "east_aisle"
+    x_range: [2.05, 3.25]
+    y_range: [-2.45, 2.10]
+
+# 可选命名快捷起点（仅显式传 --start-id 时使用；--random-start 会在 start_zones 内自由连续采样）
+start_poses:
+  - id: "S-01"
+    pose: [0.0, 0.0, 0.0]
+  - id: "S-02"
+    pose: [-1.60, 2.00, 0.0]
+  - id: "S-03"
+    pose: [2.40, -0.60, 3.141592653589793]
+  - id: "S-04"
+    pose: [4.30, -2.55, 3.141592653589793]
+
+# 随机避障障碍物池与走廊采样区（路中堆叠纸箱/小推车 + 静止轮式机器人）
+obstacles:
+  default_random_count_range: [2, 4]
+  pool:
+    - body: "obs_box_stack_1"
+      kind: "box_stack"
+      radius_m: 0.48
+    - body: "obs_box_stack_2"
+      kind: "box_stack"
+      radius_m: 0.44
+    - body: "obs_wheeled_robot_1"
+      kind: "wheeled_robot"
+      radius_m: 0.46
+    - body: "obs_wheeled_robot_2"
+      kind: "wheeled_robot"
+      radius_m: 0.42
+  zones:
+    - name: "west_aisle"
+      x_range: [-2.65, 0.15]
+      y_range: [-2.65, 1.95]
+    - name: "east_aisle"
+      x_range: [2.10, 3.20]
+      y_range: [-2.35, 1.95]
 
 robot_workspace:
   home_pose: [0.0, 0.0, 0.0]           # 起点 [x, y, yaw]

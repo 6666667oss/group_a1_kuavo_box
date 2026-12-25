@@ -60,6 +60,24 @@ DEFAULT_RIGHT_LEG_JOINTS = (
 DEFAULT_ARM_INIT_Q_LEFT = (-0.55, 0.20, 0.0, -1.10, 0.0, 0.0, 0.0)
 DEFAULT_ARM_INIT_Q_RIGHT = (-0.55, -0.20, 0.0, -1.10, 0.0, 0.0, 0.0)
 
+BOX_COLOR_PALETTE: Dict[str, Dict[str, Tuple[float, float, float, float]]] = {
+    "blue": {
+        "main": (0.08, 0.32, 0.92, 1.0),
+        "rib": (0.05, 0.24, 0.72, 1.0),
+        "liner": (0.025, 0.12, 0.42, 1.0),
+    },
+    "red": {
+        "main": (0.86, 0.12, 0.12, 1.0),
+        "rib": (0.66, 0.08, 0.08, 1.0),
+        "liner": (0.38, 0.04, 0.04, 1.0),
+    },
+    "green": {
+        "main": (0.10, 0.72, 0.22, 1.0),
+        "rib": (0.07, 0.54, 0.16, 1.0),
+        "liner": (0.03, 0.30, 0.08, 1.0),
+    },
+}
+
 
 def _wrap_angle_rad(angle_rad: float) -> float:
     wrapped = (angle_rad + math.pi) % (2.0 * math.pi) - math.pi
@@ -168,6 +186,11 @@ class FactoryEnv:
         self._palm_geom_ids: set[int] = set()
         self._obstacle_geom_ids: set[int] = set()
         self._init_box_z_m: float = 0.0
+        self.active_box_color: str = "blue"
+        self.active_rack_id: str = "R-01"
+        self.active_start_id: str = "S-01"
+        self.active_goal_id: str = "ST-01"
+        self.active_obstacles: list[Dict[str, Any]] = []
 
     def _require_loaded(self) -> Tuple[mujoco.MjModel, mujoco.MjData]:
         if not self._loaded or self.model is None or self.data is None:
@@ -320,10 +343,10 @@ class FactoryEnv:
             self._renderers[key] = mujoco.Renderer(model, height=height, width=width)
         return self._renderers[key]
 
-    def _apply_nominal_robot_pose(self) -> None:
+    def _apply_nominal_robot_pose(self, home_override: Optional[Sequence[float]] = None) -> None:
         model, data = self._require_loaded()
         ws_cfg = self.scene_config.get("robot_workspace", {})
-        home = [float(v) for v in ws_cfg.get("home_pose", [0.0, 0.0, 0.0])]
+        home = [float(v) for v in (home_override if home_override is not None else ws_cfg.get("home_pose", [0.0, 0.0, 0.0]))]
 
         if self.is_freebase:
             data.qpos[self._base_free_qpos_adr : self._base_free_qpos_adr + 7] = [
@@ -379,24 +402,157 @@ class FactoryEnv:
         if eq_id >= 0:
             data.eq_active[eq_id] = 0
 
-    def _box_pose_is_safe(self, bx: float, by: float, yaw_rad: float) -> bool:
-        """检查扰动后的箱体完全支撑于料架顶面且与四根立柱保持净空。"""
+    def set_box_color(self, color_name: str) -> str:
+        """动态切换料格周转箱颜色（支持 red / blue / green），保留把手与白色标签配色。"""
+        model, _ = self._require_loaded()
+        cname = str(color_name).strip().lower()
+        if cname not in BOX_COLOR_PALETTE:
+            raise ValueError(f"不支持的料箱颜色: {color_name}，可选 {sorted(BOX_COLOR_PALETTE)}")
+        pal = BOX_COLOR_PALETTE[cname]
+        for gid in range(model.ngeom):
+            if int(model.geom_bodyid[gid]) != self._box_body_id:
+                continue
+            gname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
+            if "handle" in gname or "label" in gname:
+                continue
+            if "liner" in gname:
+                model.geom_rgba[gid] = pal["liner"]
+            elif "rib" in gname:
+                model.geom_rgba[gid] = pal["rib"]
+            else:
+                model.geom_rgba[gid] = pal["main"]
+        self.active_box_color = cname
+        return cname
+
+    def _park_all_obstacles(self) -> None:
+        """将全部随机避障 mocap 障碍物收至地下 z=-10 m（关闭状态不干扰场景）。"""
+        model, data = self._require_loaded()
+        pool = list(self.scene_config.get("obstacles", {}).get("pool", []))
+        for idx, item in enumerate(pool):
+            bname = str(item["body"])
+            bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, bname)
+            if bid < 0:
+                continue
+            mid = int(model.body_mocapid[bid])
+            if mid >= 0:
+                data.mocap_pos[mid] = [float(idx) * 2.0, 0.0, -10.0]
+                data.mocap_quat[mid] = [1.0, 0.0, 0.0, 0.0]
+        self.active_obstacles = []
+
+    def _place_random_obstacles(
+        self,
+        rng: np.random.Generator,
+        num_obstacles: int,
+        robot_xy: Tuple[float, float],
+        pick_racks: Sequence[Dict[str, Any]],
+        goal_stations: Sequence[Dict[str, Any]],
+        active_rack_xy: Tuple[float, float],
+    ) -> list[Dict[str, Any]]:
+        """在东西开阔通道中无碰撞随机摆放指定数量的障碍物（堆叠纸箱与静止轮式机器人）。"""
+        model, data = self._require_loaded()
+        self._park_all_obstacles()
+        obs_cfg = self.scene_config.get("obstacles", {})
+        pool = list(obs_cfg.get("pool", []))
+        zones = list(obs_cfg.get("zones", []))
+        if num_obstacles <= 0 or not pool or not zones:
+            return []
+
+        count = min(int(num_obstacles), len(pool))
+        order = rng.permutation(len(pool))[:count]
+        placed: list[Dict[str, Any]] = []
+
+        rx_a, ry_a = float(active_rack_xy[0]), float(active_rack_xy[1])
+        hx, hy = float(robot_xy[0]), float(robot_xy[1])
+
+        def _point_to_seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+            abx, aby = bx - ax, by - ay
+            denom = abx * abx + aby * aby
+            if denom < 1e-9:
+                return math.hypot(px - ax, py - ay)
+            t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / denom))
+            return math.hypot(px - (ax + t * abx), py - (ay + t * aby))
+
+        for pool_idx in order:
+            spec = pool[int(pool_idx)]
+            bname = str(spec["body"])
+            rad = float(spec.get("radius_m", 0.45))
+            bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, bname)
+            if bid < 0:
+                continue
+            mid = int(model.body_mocapid[bid])
+            if mid < 0:
+                continue
+
+            found = None
+            for _ in range(120):
+                z = zones[int(rng.integers(0, len(zones)))]
+                ox = float(rng.uniform(float(z["x_range"][0]), float(z["x_range"][1])))
+                oy = float(rng.uniform(float(z["y_range"][0]), float(z["y_range"][1])))
+                if math.hypot(ox - hx, oy - hy) < 1.05:
+                    continue
+                if math.hypot(hx - rx_a, hy - ry_a) < 2.2:
+                    if _point_to_seg_dist(ox, oy, hx, hy, rx_a, ry_a) < (rad + 0.35):
+                        continue
+                if any(
+                    abs(ox - float(r["position_world"][0])) < (0.78 + rad)
+                    and abs(oy - float(r["position_world"][1])) < (0.60 + rad)
+                    for r in pick_racks
+                ):
+                    continue
+                if any(
+                    math.hypot(ox - float(g["position_world"][0]), oy - float(g["position_world"][1])) < (0.95 + rad)
+                    for g in goal_stations
+                ):
+                    continue
+                if any(
+                    math.hypot(ox - float(p["pos"][0]), oy - float(p["pos"][1])) < max(1.15, rad + float(p["radius_m"]) + 0.35)
+                    for p in placed
+                ):
+                    continue
+                found = (ox, oy)
+                break
+
+            if found is not None:
+                ox, oy = found
+                oyaw = float(rng.uniform(-math.pi, math.pi))
+                data.mocap_pos[mid] = [ox, oy, 0.0]
+                data.mocap_quat[mid] = [math.cos(0.5 * oyaw), 0.0, 0.0, math.sin(0.5 * oyaw)]
+                placed.append(
+                    {
+                        "body": bname,
+                        "kind": str(spec.get("kind", "obstacle")),
+                        "pos": [round(ox, 4), round(oy, 4), 0.0],
+                        "yaw_rad": round(oyaw, 4),
+                        "radius_m": rad,
+                    }
+                )
+
+        self.active_obstacles = placed
+        return placed
+
+    def _box_pose_is_safe(
+        self,
+        bx: float,
+        by: float,
+        yaw_rad: float,
+        rack_xy: Optional[Tuple[float, float]] = None,
+    ) -> bool:
+        """检查扰动后的箱体完全支撑于目标料架顶面且与四根立柱保持净空。"""
         rack_cfg = self.scene_config.get("rack", {})
-        rx, ry = [float(v) for v in rack_cfg.get("position_world", [1.20, 0.0, 0.0])[:2]]
+        default_rx, default_ry = [float(v) for v in rack_cfg.get("position_world", [1.20, 0.0, 0.0])[:2]]
+        rx, ry = (float(rack_xy[0]), float(rack_xy[1])) if rack_xy is not None else (default_rx, default_ry)
         front_x = float(rack_cfg.get("front_edge_x_m", 1.00))
-        half_x = abs(rx - front_x)
+        half_x = abs(default_rx - front_x)
         half_y = float(rack_cfg.get("half_width_y_m", 0.50))
         pillar_margin = float(rack_cfg.get("pillar_margin_m", 0.08))
 
         box_size = self.scene_config.get("blue_box", {}).get("size_m", [0.34, 0.24, 0.18])
-        # 局部 +X 深度为 W=0.24, +Y 跨度为 L=0.34
         hx = 0.5 * float(box_size[1])
         hy = 0.5 * float(box_size[0])
         c, s = abs(math.cos(yaw_rad)), abs(math.sin(yaw_rad))
         proj_hx = hx * c + hy * s
         proj_hy = hx * s + hy * c
 
-        # 保证箱底不悬空超出层板前后缘，且横向远离立柱
         if (bx - proj_hx) < (rx - half_x + 0.01) or (bx + proj_hx) > (rx + half_x - 0.01):
             return False
         if (by - proj_hy) < (ry - half_y + pillar_margin) or (by + proj_hy) > (ry + half_y - pillar_margin):
@@ -410,17 +566,128 @@ class FactoryEnv:
         fixed_baseline: bool = False,
         custom_offset: Optional[Tuple[float, float, float]] = None,
         allow_unsafe_custom: bool = False,
+        rack_id: Optional[str] = None,
+        box_color: Optional[str] = None,
+        start_id: Optional[str] = None,
+        goal_id: Optional[str] = None,
+        randomize_rack: Optional[bool] = None,
+        randomize_color: Optional[bool] = None,
+        randomize_start: bool = False,
+        randomize_goal: bool = False,
+        num_obstacles: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """按随机种子或指定偏移完整复位场景并施加料架安全区校验。"""
+        """按随机种子或指定参数复位场景：支持多货架随机料箱、红/蓝/绿随机颜色、自由空间随机起点、多终点与随机避障障碍物。"""
         model, data = self._require_loaded()
         mujoco.mj_resetData(model, data)
         self.hide_corridor_obstacle()
-        self._apply_nominal_robot_pose()
 
+        rng = np.random.default_rng(int(seed))
         rack_cfg = self.scene_config.get("rack", {})
-        rx, ry = [float(v) for v in rack_cfg.get("position_world", [1.20, 0.0, 0.0])[:2]]
+        pick_racks = list(self.scene_config.get("pick_racks", []))
+        if not pick_racks:
+            pick_racks = [{"id": "R-01", "position_world": list(rack_cfg.get("position_world", [1.20, 0.0, 0.0]))}]
+
+        start_poses = list(self.scene_config.get("start_poses", []))
+        if not start_poses:
+            ws_home = list(self.scene_config.get("robot_workspace", {}).get("home_pose", [0.0, 0.0, 0.0]))
+            start_poses = [{"id": "S-01", "pose": ws_home}]
+        start_zones = list(self.scene_config.get("start_zones", []))
+
+        goal_stations = list(self.scene_config.get("goal_stations", []))
+        if not goal_stations:
+            wb_cfg = self.scene_config.get("workbench", {})
+            goal_stations = [
+                {
+                    "id": "ST-01",
+                    "position_world": list(wb_cfg.get("position_world", [-1.60, -3.80, 0.0])),
+                    "facing_yaw_rad": float(wb_cfg.get("facing_yaw_rad", -0.5 * math.pi)),
+                    "surface_height_m": float(wb_cfg.get("surface_height_m", 0.80)),
+                    "target_zone_size_m": list(wb_cfg.get("target_zone_size_m", [0.46, 0.36])),
+                }
+            ]
+
+        box_cfg = self.scene_config.get("blue_box", {})
+        default_color = str(box_cfg.get("default_color", "blue")).lower()
+        random_colors = [str(c).lower() for c in box_cfg.get("random_colors", ["red", "blue", "green"])]
+
+        # 1. 选择初始起点（randomize_start=True 时在东西通道自由连续采样）
+        if start_id is not None:
+            sel_start = next((s for s in start_poses if str(s["id"]).upper() == str(start_id).upper()), None)
+            if sel_start is None:
+                raise ValueError(f"未找到指定起点 ID: {start_id}")
+            self.active_start_id = str(sel_start["id"])
+            selected_home = [float(v) for v in sel_start["pose"]]
+        elif (not fixed_baseline) and randomize_start and start_zones:
+            sz = start_zones[int(rng.integers(0, len(start_zones)))]
+            sx = float(rng.uniform(float(sz["x_range"][0]), float(sz["x_range"][1])))
+            sy = float(rng.uniform(float(sz["y_range"][0]), float(sz["y_range"][1])))
+            syaw = float(rng.uniform(-math.pi, math.pi))
+            self.active_start_id = f"free_{sz.get('name', 'aisle')}"
+            selected_home = [sx, sy, syaw]
+        elif (not fixed_baseline) and randomize_start:
+            sel_start = start_poses[int(rng.integers(0, len(start_poses)))]
+            self.active_start_id = str(sel_start["id"])
+            selected_home = [float(v) for v in sel_start["pose"]]
+        else:
+            sel_start = start_poses[0]
+            self.active_start_id = str(sel_start["id"])
+            selected_home = [float(v) for v in sel_start["pose"]]
+        self._apply_nominal_robot_pose(home_override=selected_home)
+
+        # 2. 选择终点工位
+        if goal_id is not None:
+            sel_goal = next((g for g in goal_stations if str(g["id"]).upper() == str(goal_id).upper()), None)
+            if sel_goal is None:
+                raise ValueError(f"未找到指定终点 ID: {goal_id}")
+        elif (not fixed_baseline) and randomize_goal:
+            sel_goal = goal_stations[int(rng.integers(0, len(goal_stations)))]
+        else:
+            sel_goal = goal_stations[0]
+        self.active_goal_id = str(sel_goal["id"])
+
+        # 3. 选择料箱所在货架
+        do_rand_rack = (not fixed_baseline and custom_offset is None) if randomize_rack is None else bool(randomize_rack)
+        if rack_id is not None:
+            sel_rack = next((r for r in pick_racks if str(r["id"]).upper() == str(rack_id).upper()), None)
+            if sel_rack is None:
+                raise ValueError(f"未找到指定货架 ID: {rack_id}")
+        elif do_rand_rack and len(pick_racks) > 1:
+            sel_rack = pick_racks[int(rng.integers(0, len(pick_racks)))]
+        else:
+            sel_rack = pick_racks[0]
+        self.active_rack_id = str(sel_rack["id"])
+        rx, ry = [float(v) for v in sel_rack["position_world"][:2]]
+
+        # 4. 选择料箱颜色
+        do_rand_color = (not fixed_baseline and custom_offset is None) if randomize_color is None else bool(randomize_color)
+        if box_color is not None:
+            chosen_color = str(box_color).lower()
+        elif do_rand_color and random_colors:
+            chosen_color = random_colors[int(rng.integers(0, len(random_colors)))]
+        else:
+            chosen_color = default_color
+        self.set_box_color(chosen_color)
+
+        # 5. 随机摆放通道避障障碍物（堆叠纸箱 + 静止轮式机器人）
+        obs_cfg = self.scene_config.get("obstacles", {})
+        if num_obstacles is not None:
+            n_obs = int(num_obstacles)
+        elif (not fixed_baseline) and (custom_offset is None) and obs_cfg.get("pool"):
+            lo_hi = obs_cfg.get("default_random_count_range", [2, 4])
+            n_obs = int(rng.integers(int(lo_hi[0]), int(lo_hi[1]) + 1))
+        else:
+            n_obs = 0
+        placed_obstacles = self._place_random_obstacles(
+            rng=rng,
+            num_obstacles=n_obs,
+            robot_xy=(selected_home[0], selected_home[1]),
+            pick_racks=pick_racks,
+            goal_stations=goal_stations,
+            active_rack_xy=(rx, ry),
+        )
+
         shelf_h = float(rack_cfg.get("pick_shelf_height_m", 0.82))
-        box_size = self.scene_config.get("blue_box", {}).get("size_m", [0.34, 0.24, 0.18])
+        box_size = box_cfg.get("size_m", [0.34, 0.24, 0.18])
         box_h = float(box_size[2])
         nom_z = shelf_h + 0.5 * box_h
 
@@ -429,7 +696,6 @@ class FactoryEnv:
         dy_bounds = [float(v) for v in pert_cfg.get("dy_m", [-0.12, 0.12])]
         dyaw_bounds_deg = [float(v) for v in pert_cfg.get("dyaw_deg", [-20.0, 20.0])]
 
-        rng = np.random.default_rng(int(seed))
         self._lidar_rng = np.random.default_rng(int(seed) + 7919)
         resample_count = 0
         if fixed_baseline:
@@ -440,7 +706,7 @@ class FactoryEnv:
             dy = float(custom_offset[1])
             dyaw_deg = float(custom_offset[2])
             dyaw_rad = math.radians(dyaw_deg)
-            pose_is_safe = self._box_pose_is_safe(rx + dx, ry + dy, dyaw_rad)
+            pose_is_safe = self._box_pose_is_safe(rx + dx, ry + dy, dyaw_rad, rack_xy=(rx, ry))
             if not pose_is_safe and not allow_unsafe_custom:
                 raise ValueError(f"自定义箱体扰动超出料架安全边界: dx={dx}, dy={dy}, dyaw_deg={dyaw_deg}")
         else:
@@ -448,14 +714,14 @@ class FactoryEnv:
                 dx = float(rng.uniform(dx_bounds[0], dx_bounds[1]))
                 dy = float(rng.uniform(dy_bounds[0], dy_bounds[1]))
                 dyaw_rad = math.radians(float(rng.uniform(dyaw_bounds_deg[0], dyaw_bounds_deg[1])))
-                if self._box_pose_is_safe(rx + dx, ry + dy, dyaw_rad):
+                if self._box_pose_is_safe(rx + dx, ry + dy, dyaw_rad, rack_xy=(rx, ry)):
                     break
                 resample_count += 1
                 if resample_count >= 50:
                     dx = max(-0.03, min(0.03, dx))
                     dy = max(-0.10, min(0.10, dy))
                     break
-            pose_is_safe = self._box_pose_is_safe(rx + dx, ry + dy, dyaw_rad)
+            pose_is_safe = self._box_pose_is_safe(rx + dx, ry + dy, dyaw_rad, rack_xy=(rx, ry))
 
         bx = rx + dx
         by = ry + dy
@@ -493,6 +759,7 @@ class FactoryEnv:
         self.sim_time_s = 0.0
         self._init_box_z_m = float(data.xpos[self._box_body_id][2])
         gt = self.get_ground_truth_for_eval()
+        approach_side = "east" if selected_home[0] > rx else "west"
 
         return {
             "seed": int(seed),
@@ -506,6 +773,14 @@ class FactoryEnv:
             "pose_is_safe": bool(pose_is_safe),
             "init_box_pose": gt["box_pose_list"],
             "home_pose": self.get_robot_state()["base_pose"],
+            "active_rack_id": self.active_rack_id,
+            "active_rack_pos": [rx, ry, 0.0],
+            "active_box_color": self.active_box_color,
+            "active_start_id": self.active_start_id,
+            "active_goal_id": self.active_goal_id,
+            "active_goal_station": dict(sel_goal),
+            "active_approach_side": approach_side,
+            "active_obstacles": placed_obstacles,
             "resample_count": resample_count,
             "settled": settled,
         }
@@ -757,10 +1032,10 @@ class FactoryEnv:
 
     def render_free_view(
         self,
-        lookat: Sequence[float] = (0.55, -0.55, 0.85),
-        distance: float = 2.7,
-        azimuth: float = 132.0,
-        elevation: float = -24.0,
+        lookat: Sequence[float] = (-0.25, -1.75, 0.85),
+        distance: float = 5.7,
+        azimuth: float = -36.0,
+        elevation: float = -23.0,
         width: int = 640,
         height: int = 480,
         path_vis: Optional[PathVisData] = None,

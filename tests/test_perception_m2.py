@@ -154,13 +154,17 @@ def test_place_checker_normal_tilt_and_oob_and_overlay(tmp_path: Path) -> None:
         env.reset(seed=0, run_set="dev", fixed_baseline=True)
         assert env.model is not None and env.data is not None
 
-        # 机器人站至工作台撤退后的复核位置 (0.0, -0.77, -pi/2)
-        env.data.qpos[env._base_qpos_adrs[0]] = 0.0
-        env.data.qpos[env._base_qpos_adrs[1]] = -0.77
-        env.data.qpos[env._base_qpos_adrs[2]] = -0.5 * math.pi
+        # 机器人站至工作台撤退后的复核位置（按 scene_cfg 中 workbench 坐标与朝向动态计算）
+        wb_cfg = scene_cfg["workbench"]
+        wb_x, wb_y = float(wb_cfg["position_world"][0]), float(wb_cfg["position_world"][1])
+        wb_yaw = float(wb_cfg["facing_yaw_rad"])
+        verify_dist = float(wb_cfg["stand_dist_m"]) + float(wb_cfg["retreat_dist_m"])
+        env.data.qpos[env._base_qpos_adrs[0]] = wb_x - verify_dist * math.cos(wb_yaw)
+        env.data.qpos[env._base_qpos_adrs[1]] = wb_y - verify_dist * math.sin(wb_yaw)
+        env.data.qpos[env._base_qpos_adrs[2]] = wb_yaw
         env.data.qpos[env._head_qpos_adrs[1]] = 0.28
 
-        wb_z = float(scene_cfg["workbench"]["surface_height_m"])
+        wb_z = float(wb_cfg["surface_height_m"])
         box_h = float(scene_cfg["blue_box"]["size_m"][2])
 
         def _set_box_pose(x: float, y: float, z: float, yaw_deg: float, roll_deg: float = 0.0) -> None:
@@ -176,8 +180,8 @@ def test_place_checker_normal_tilt_and_oob_and_overlay(tmp_path: Path) -> None:
             env.data.qpos[env._box_qpos_adr : env._box_qpos_adr + 7] = [x, y, z, qw, qx, qy, qz]
             mujoco.mj_forward(env.model, env.data)
 
-        # 1. 正放在目标区中心，朝向 -pi/2 -> 必须通过
-        _set_box_pose(0.0, -1.50, wb_z + 0.5 * box_h, -90.0, roll_deg=0.0)
+        # 1. 正放在目标区中心，朝向 wb_yaw -> 必须通过
+        _set_box_pose(wb_x, wb_y, wb_z + 0.5 * box_h, math.degrees(wb_yaw), roll_deg=0.0)
         rgb, depth_m, ext = env.get_camera("head_cam")
         res_ok = checker.verify_placement(rgb, depth_m, ext["R_world_cam"], ext["t_world_cam"])
         assert res_ok.passed, f"正放应通过: {res_ok}"
@@ -185,13 +189,13 @@ def test_place_checker_normal_tilt_and_oob_and_overlay(tmp_path: Path) -> None:
         assert res_ok.out_of_bounds_m <= 0.005
 
         # 2. 明显倾斜 22°（非偏航） -> 必须失败
-        _set_box_pose(0.0, -1.50, wb_z + 0.5 * box_h + 0.02, -90.0, roll_deg=22.0)
+        _set_box_pose(wb_x, wb_y, wb_z + 0.5 * box_h + 0.02, math.degrees(wb_yaw), roll_deg=22.0)
         rgb_tilt, depth_tilt, ext_tilt = env.get_camera("head_cam")
         res_tilt = checker.verify_placement(rgb_tilt, depth_tilt, ext_tilt["R_world_cam"], ext_tilt["t_world_cam"])
         assert not res_tilt.passed and res_tilt.tilt_deg > 10.0
 
         # 3. 水平明显偏移出目标框 (dx=+0.15 m) -> 必须失败
-        _set_box_pose(0.15, -1.50, wb_z + 0.5 * box_h, -90.0, roll_deg=0.0)
+        _set_box_pose(wb_x + 0.15, wb_y, wb_z + 0.5 * box_h, math.degrees(wb_yaw), roll_deg=0.0)
         rgb_oob, depth_oob, ext_oob = env.get_camera("head_cam")
         res_oob = checker.verify_placement(rgb_oob, depth_oob, ext_oob["R_world_cam"], ext_oob["t_world_cam"])
         assert not res_oob.passed and res_oob.out_of_bounds_m > 0.05
@@ -199,7 +203,7 @@ def test_place_checker_normal_tilt_and_oob_and_overlay(tmp_path: Path) -> None:
         # 4. 保存叠图验证原图未篡改且 PNG 非空
         rgb_before = rgb.copy()
         intr = compute_intrinsics_from_fovy(ext["width"], ext["height"], ext["fovy_deg"])
-        gt_uv = project_world_to_pixel(np.array([0.0, -1.50, wb_z + 0.5 * box_h]), intr, ext["R_world_cam"], ext["t_world_cam"])
+        gt_uv = project_world_to_pixel(np.array([wb_x, wb_y, wb_z + 0.5 * box_h]), intr, ext["R_world_cam"], ext["t_world_cam"])
         out_png = tmp_path / "overlay_test.png"
         PlaceChecker.save_debug_overlay(
             rgb=rgb,

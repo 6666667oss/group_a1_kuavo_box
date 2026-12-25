@@ -90,7 +90,7 @@ robot_model:
     - "blue_box_div_long"
     - "blue_box_div_cross_n"
     - "blue_box_div_cross_p"
-  workbench_geoms: ["workbench_top_geom"]
+  workbench_geoms: ["workbench_top_geom", "workbench_east_top_geom"]
   obstacle_geoms:
     - "rack_post_fl"
     - "rack_post_fr"
@@ -98,7 +98,38 @@ robot_model:
     - "rack_post_br"
     - "rack_lower_shelf"
     - "rack_pick_shelf"
+    - "rack_2_post_fl"
+    - "rack_2_post_fr"
+    - "rack_2_post_bl"
+    - "rack_2_post_br"
+    - "rack_2_lower_shelf"
+    - "rack_2_pick_shelf"
+    - "rack_3_post_fl"
+    - "rack_3_post_fr"
+    - "rack_3_post_bl"
+    - "rack_3_post_br"
+    - "rack_3_lower_shelf"
+    - "rack_3_pick_shelf"
+    - "rack_4_post_fl"
+    - "rack_4_post_fr"
+    - "rack_4_post_bl"
+    - "rack_4_post_br"
+    - "rack_4_lower_shelf"
+    - "rack_4_pick_shelf"
     - "workbench_top_geom"
+    - "workbench_east_top_geom"
+    - "obs_box_stack_1_pal"
+    - "obs_box_stack_1_c1"
+    - "obs_box_stack_1_c2"
+    - "obs_box_stack_1_c3"
+    - "obs_box_stack_2_deck"
+    - "obs_box_stack_2_tote1"
+    - "obs_box_stack_2_tote2"
+    - "obs_box_stack_2_top"
+    - "obs_amr1_chassis"
+    - "obs_amr1_cargo"
+    - "obs_amr2_chassis"
+    - "obs_amr2_mast"
   arm_init_q_left: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
   arm_init_q_right: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
@@ -111,20 +142,86 @@ rack:
   clear_rack_dist_m: 0.42
   pick_shelf_height_m: 0.82
   num_levels: 2
+  bidirectional_access: true
+
+pick_racks:
+  - id: "R-01"
+    position_world: [1.20, 0.0, 0.0]
+  - id: "R-02"
+    position_world: [1.20, 1.20, 0.0]
+  - id: "R-03"
+    position_world: [1.20, 2.40, 0.0]
+  - id: "R-04"
+    position_world: [1.20, -1.20, 0.0]
 
 blue_box:
   size_m: [0.34, 0.24, 0.18]
   mass_kg: 1.0
   rgba: [0.08, 0.32, 0.92, 1.0]
+  default_color: "blue"
+  random_colors: ["red", "blue", "green"]
   friction: [1.8, 0.25, 0.05]
 
 workbench:
-  position_world: [0.0, -1.50, 0.0]
+  position_world: [-1.60, -3.80, 0.0]
   facing_yaw_rad: -1.5707963267948966
   stand_dist_m: 0.52
   retreat_dist_m: 0.35
   surface_height_m: 0.80
   target_zone_size_m: [0.46, 0.36]
+
+goal_stations:
+  - id: "ST-01"
+    position_world: [-1.60, -3.80, 0.0]
+    facing_yaw_rad: -1.5707963267948966
+    surface_height_m: 0.80
+    target_zone_size_m: [0.46, 0.36]
+  - id: "ST-02"
+    position_world: [4.15, 0.20, 0.0]
+    facing_yaw_rad: 0.0
+    surface_height_m: 0.80
+    target_zone_size_m: [0.46, 0.36]
+
+start_zones:
+  - name: "west_aisle"
+    x_range: [-2.70, 0.35]
+    y_range: [-2.75, 2.15]
+  - name: "east_aisle"
+    x_range: [2.05, 3.25]
+    y_range: [-2.45, 2.10]
+
+start_poses:
+  - id: "S-01"
+    pose: [0.0, 0.0, 0.0]
+  - id: "S-02"
+    pose: [-1.60, 2.00, 0.0]
+  - id: "S-03"
+    pose: [2.40, -0.60, 3.141592653589793]
+  - id: "S-04"
+    pose: [4.30, -2.55, 3.141592653589793]
+
+obstacles:
+  default_random_count_range: [2, 4]
+  pool:
+    - body: "obs_box_stack_1"
+      kind: "box_stack"
+      radius_m: 0.48
+    - body: "obs_box_stack_2"
+      kind: "box_stack"
+      radius_m: 0.44
+    - body: "obs_wheeled_robot_1"
+      kind: "wheeled_robot"
+      radius_m: 0.46
+    - body: "obs_wheeled_robot_2"
+      kind: "wheeled_robot"
+      radius_m: 0.42
+  zones:
+    - name: "west_aisle"
+      x_range: [-2.65, 0.15]
+      y_range: [-2.65, 1.95]
+    - name: "east_aisle"
+      x_range: [2.10, 3.20]
+      y_range: [-2.35, 1.95]
 
 robot_workspace:
   home_pose: [0.0, 0.0, 0.0]
