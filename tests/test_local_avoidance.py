@@ -201,3 +201,178 @@ def test_path_visualizer_renders_to_mujoco_scene_without_affecting_head_cam() ->
     finally:
         env.close()
 
+
+def test_legacy_two_circle_clearance_unchanged() -> None:
+    """验证历史双圆代理净空契约（0.26 m）保持兼容，同时内部安全包络正确计入空手前臂宽与持箱真实 OBB。"""
+    la = LocalMPPIAvoidance()
+    assert math.isclose(la.cfg.torso_radius_m, 0.25, abs_tol=1e-9)
+    assert math.isclose(la.cfg.box_forward_offset_m, 0.34, abs_tol=1e-9)
+    assert math.isclose(la.cfg.box_radius_m, 0.24, abs_tol=1e-9)
+
+    pose = StandPose(x=0.0, y=0.0, yaw=0.0)
+    obs = [CircleObstacle(x=0.65, y=0.0, radius=0.14, is_dynamic=False)]
+    assert math.isclose(la.current_min_clearance(pose, obs, carrying=False), 0.26, abs_tol=1e-6)
+    # 空手自然摆臂内部安全净空应按 0.345 m 计入前臂宽度：0.65 - (0.14 + 0.345) = 0.165 m
+    safe_empty = la.current_safety_clearance(pose, obs, carrying=False, arm_raised=False)
+    assert math.isclose(safe_empty, 0.165, abs_tol=1e-6)
+    # 持箱前方 OBB 中心 0.295 m + 半深 0.14 m = 0.435 m，距 (0.65, r=0.14) 净空 0.075 m
+    safe_carry = la.current_safety_clearance(pose, obs, carrying=True)
+    assert math.isclose(safe_carry, 0.075, abs_tol=1e-6)
+
+
+def test_corridor_collision_latched_at_500hz() -> None:
+    """验证 FactoryEnv 在 500 Hz 物理子步锁存走廊障碍接触，不遗漏 10 ms 周期内的瞬态碰障。"""
+    from scene.env import FactoryEnv
+
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    env = FactoryEnv(xml_path=ROOT / scene_cfg["robot_model"]["xml_path"], scene_config=scene_cfg, control_config=ctrl_cfg)
+    env.load()
+    try:
+        env.reset(seed=0, run_set="demo", fixed_baseline=True)
+        # 初始无障碍，统计应全零
+        stats0 = env.get_corridor_collision_stats()
+        assert stats0["collision_substeps"] == 0 and stats0["collision_events"] == 0
+        # 将走廊柱直接放到机器人躯干位置，推进 1 个 10 ms 控制周期（5 个 500 Hz 子步）
+        env.set_corridor_obstacle_pose(0.0, 0.0, 0.0)
+        env.step_freebase_control(0.0, 0.0, 0.0, 1.0)
+        stats1 = env.get_corridor_collision_stats()
+        assert env.has_corridor_obstacle_collision(latched=True) is True
+        assert stats1["collision_substeps"] == 5
+        assert stats1["collision_events"] >= 1
+        assert stats1["first_contact_time_s"] is not None
+        assert len(stats1["contact_geom_pairs"]) >= 1
+    finally:
+        env.close()
+
+
+def test_arm_fade_sweep_detects_forearm_collision() -> None:
+    """复现离线正运动学反例：在 (-0.10, -0.63, -90deg) 处垂臂必撞静态柱，扫掠预检查必须拦截。"""
+    from control.local_mppi_avoidance import ArmSweepChecker
+    from experiments.runner import _FREEBASE_Q_RETREAT_14
+    from scene.env import FactoryEnv
+
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    env = FactoryEnv(xml_path=ROOT / scene_cfg["robot_model"]["xml_path"], scene_config=scene_cfg, control_config=ctrl_cfg)
+    env.load()
+    try:
+        env.reset(seed=0, run_set="demo", fixed_baseline=True)
+        assert env.model is not None and env.data is not None
+        rm = scene_cfg["robot_model"]
+        checker = ArmSweepChecker(
+            model=env.model,
+            left_arm_joints=rm["left_arm_joints"],
+            right_arm_joints=rm["right_arm_joints"],
+            arm_geom_names=tuple(rm["left_palm_geoms"]) + tuple(rm["right_palm_geoms"]),
+        )
+        obs = [CircleObstacle(x=0.44, y=-0.52, radius=0.14, is_dynamic=False)]
+        # 危险站位 (-0.10, -0.63) 必须被拒绝
+        bad = checker.check_arm_fade_trajectory(
+            base_pose=StandPose(-0.10, -0.63, -0.5 * math.pi),
+            base_z=0.87,
+            q_arm_start_14=_FREEBASE_Q_RETREAT_14,
+            obstacles=obs,
+            base_qpos_template=env.data.qpos,
+        )
+        assert bad.safe is False
+        assert bad.raw_min_clearance_m < 0.02
+
+        # 安全站位 (-0.25, -0.76) 必须通过
+        good = checker.check_arm_fade_trajectory(
+            base_pose=StandPose(-0.25, -0.76, -0.5 * math.pi),
+            base_z=0.87,
+            q_arm_start_14=_FREEBASE_Q_RETREAT_14,
+            obstacles=obs,
+            base_qpos_template=env.data.qpos,
+        )
+        assert good.safe is True
+        assert good.conservative_clearance_m >= 0.05
+    finally:
+        env.close()
+
+
+def test_arm_fade_repositions_before_lowering() -> None:
+    """验证当退台位置垂臂扫掠不安全时，搜索器能找到避开工作台且满足垂臂净空的安全微移站位。"""
+    from control.local_mppi_avoidance import ArmSweepChecker
+    from experiments.runner import _FREEBASE_Q_RETREAT_14
+    from scene.env import FactoryEnv
+
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    env = FactoryEnv(xml_path=ROOT / scene_cfg["robot_model"]["xml_path"], scene_config=scene_cfg, control_config=ctrl_cfg)
+    env.load()
+    try:
+        env.reset(seed=0, run_set="demo", fixed_baseline=True)
+        assert env.model is not None and env.data is not None
+        rm = scene_cfg["robot_model"]
+        checker = ArmSweepChecker(
+            model=env.model,
+            left_arm_joints=rm["left_arm_joints"],
+            right_arm_joints=rm["right_arm_joints"],
+            arm_geom_names=tuple(rm["left_palm_geoms"]) + tuple(rm["right_palm_geoms"]),
+        )
+        obs = [CircleObstacle(x=0.44, y=-0.52, radius=0.14, is_dynamic=False)]
+        rects = [
+            StaticRectObstacle(1.20, 0.0, 0.25, 0.50, name="rack"),
+            StaticRectObstacle(0.0, -1.50, 0.45, 0.30, name="workbench"),
+        ]
+        safe_pose = checker.find_safe_arm_fade_pose(
+            base_pose=StandPose(0.088, -0.768, -0.5 * math.pi),
+            base_z=0.87,
+            q_arm_start_14=_FREEBASE_Q_RETREAT_14,
+            obstacles=obs,
+            static_rects=rects,
+            base_qpos_template=env.data.qpos,
+        )
+        assert safe_pose is not None
+        assert safe_pose.x < 0.0, f"应向 -x 开阔侧微移避开静态柱，实际 safe_pose={safe_pose}"
+        recheck = checker.check_arm_fade_trajectory(
+            base_pose=safe_pose,
+            base_z=0.87,
+            q_arm_start_14=_FREEBASE_Q_RETREAT_14,
+            obstacles=obs,
+            base_qpos_template=env.data.qpos,
+        )
+        assert recheck.safe is True
+    finally:
+        env.close()
+
+
+def test_formal_feedback_excludes_box_ground_truth() -> None:
+    """验证正式在线 GraspFeedback 不再携带 box_world_pos 真值字段，且 get_robot_state 提供 head_qd。"""
+    from control.grasp_controller import GraspController
+    from scene.env import FactoryEnv
+
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    env = FactoryEnv(xml_path=ROOT / scene_cfg["robot_model"]["xml_path"], scene_config=scene_cfg, control_config=ctrl_cfg)
+    env.load()
+    try:
+        env.reset(seed=0, run_set="demo", fixed_baseline=True)
+        assert env.model is not None and env.data is not None
+        rstate = env.get_robot_state()
+        assert "head_qd" in rstate and len(rstate["head_qd"]) == 2
+
+        rm = scene_cfg["robot_model"]
+        gc = GraspController(control_config=ctrl_cfg)
+        fb = gc.update_feedback(
+            model=env.model,
+            data=env.data,
+            now_s=0.0,
+            targets_reached=False,
+            ik_converged=True,
+            left_tracking_error_m=0.0,
+            right_tracking_error_m=0.0,
+            left_hand_geoms=rm["left_palm_geoms"],
+            right_hand_geoms=rm["right_palm_geoms"],
+            box_geoms=rm["box_geoms"],
+            workbench_geoms=rm["workbench_geoms"],
+            rack_box_init_z_m=None,
+        )
+        assert "box_world_pos" not in fb.extra
+        assert "box_lift_height_m" not in fb.extra
+    finally:
+        env.close()
+
+

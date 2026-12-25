@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import mujoco
 import numpy as np
 
+from control.trajectory import quintic_interp
 from interfaces import StandPose
 
 
@@ -49,6 +51,7 @@ class StaticRectObstacle:
     hx: float
     hy: float
     name: str = "rect"
+    z_max: float = 0.82
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,8 @@ class CircleObstacle:
     vy: float = 0.0
     is_dynamic: bool = False
     name: str = "circle"
+    z_min: float = 0.0
+    z_max: float = 0.96
 
 
 @dataclass
@@ -105,6 +110,319 @@ class LocalMPPIConfig:
     activate_dist_m: float = 1.75      # 障碍进入此距离才接管巡航
     near_dock_release_m: float = 0.30  # 距最终工位 < 30 cm 交还精准停靠导航
     seed: int = 2026
+    # 内部精确安全几何参数（保持上方旧双圆字段与历史契约 100% 兼容）
+    safety_box_forward_m: float = 0.295
+    safety_box_half_x_m: float = 0.120
+    safety_box_half_y_m: float = 0.170
+    safety_box_inflate_m: float = 0.020
+    safety_hand_y_pad_m: float = 0.025
+    empty_arm_radius_m: float = 0.345
+    arm_sweep_margin_m: float = 0.050
+    arm_sweep_tracking_margin_m: float = 0.020
+    static_hard_margin_m: float = 0.050
+    dynamic_hard_margin_m: float = 0.080
+
+    @classmethod
+    def from_control_config(cls, control_config: Optional[Dict[str, Any]] = None) -> "LocalMPPIConfig":
+        """从 control_freebase_config.yaml 的 avoidance 段加载安全参数（未配置项使用默认值）。"""
+        cfg = cls()
+        if not control_config:
+            return cfg
+        av = control_config.get("avoidance", {})
+        if not isinstance(av, dict):
+            return cfg
+        for field_name in (
+            "safety_box_forward_m",
+            "safety_box_half_x_m",
+            "safety_box_half_y_m",
+            "safety_box_inflate_m",
+            "safety_hand_y_pad_m",
+            "empty_arm_radius_m",
+            "arm_sweep_margin_m",
+            "arm_sweep_tracking_margin_m",
+            "static_hard_margin_m",
+            "dynamic_hard_margin_m",
+        ):
+            if field_name in av and av[field_name] is not None:
+                setattr(cfg, field_name, float(av[field_name]))
+        return cfg
+
+
+def compute_arm_fade_q(q_start_14: np.ndarray, elapsed_s: float, duration_s: float = 0.45) -> np.ndarray:
+    """计算 RETURN_HOME 垂臂过渡的 14-DOF 关节轨迹（离线扫掠预检查与运行时严格共享同一公式）。"""
+    s_fade = quintic_interp(elapsed_s, duration_s)
+    q_fade = np.asarray(q_start_14, dtype=np.float64).reshape(14) * (1.0 - s_fade)
+    back_arc = 0.42 * math.sin(math.pi * s_fade)
+    q_fade[0] += back_arc
+    q_fade[7] += back_arc
+    return q_fade
+
+
+@dataclass(frozen=True)
+class ArmSweepResult:
+    """离线双臂胶囊扫掠预检查结果。"""
+
+    safe: bool
+    raw_min_clearance_m: float
+    conservative_clearance_m: float
+    worst_geom_name: str
+    worst_time_s: float
+    sampling_err_m: float
+
+
+class ArmSweepChecker:
+    """基于隔离 MjData 的双臂/双手碰撞体扫掠预检查与 100 Hz 实时净空监控器。"""
+
+    DEFAULT_ARM_BODY_GEOMS: Tuple[str, ...] = (
+        "l_upperarm_col",
+        "r_upperarm_col",
+        "l_forearm_col",
+        "r_forearm_col",
+    )
+
+    def __init__(
+        self,
+        model: mujoco.MjModel,
+        left_arm_joints: Sequence[str],
+        right_arm_joints: Sequence[str],
+        arm_geom_names: Sequence[str],
+        base_freejoint_name: str = "base_freejoint",
+    ) -> None:
+        self.model = model
+        self._sweep_data = mujoco.MjData(model)
+        free_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, base_freejoint_name)
+        self._base_free_qpos_adr = int(model.jnt_qposadr[free_jid]) if free_jid >= 0 else -1
+
+        self._arm_qpos_adrs: List[int] = []
+        for jn in list(left_arm_joints) + list(right_arm_joints):
+            jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)
+            if jid >= 0:
+                self._arm_qpos_adrs.append(int(model.jnt_qposadr[jid]))
+
+        self._geom_ids: List[int] = []
+        self._geom_names: List[str] = []
+        seen: set[int] = set()
+        for gn in list(self.DEFAULT_ARM_BODY_GEOMS) + list(arm_geom_names):
+            gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, gn)
+            if gid >= 0 and gid not in seen:
+                seen.add(gid)
+                self._geom_ids.append(int(gid))
+                self._geom_names.append(str(gn))
+
+    def _geom_circle_clearance_xy(
+        self,
+        data: mujoco.MjData,
+        gid: int,
+        ox: float,
+        oy: float,
+        obs_r: float,
+        obs_z_min: float,
+        obs_z_max: float,
+    ) -> float:
+        """计算单个手臂/手掌碰撞体与竖直圆柱障碍在高度交叠时的保守平面净空。"""
+        m = self.model
+        gtype = int(m.geom_type[gid])
+        center = data.geom_xpos[gid]
+        R = data.geom_xmat[gid].reshape(3, 3)
+        sz = m.geom_size[gid]
+
+        if gtype in (mujoco.mjtGeom.mjGEOM_CAPSULE, mujoco.mjtGeom.mjGEOM_CYLINDER):
+            r_arm = float(sz[0])
+            half_len = float(sz[1])
+            axis = R[:, 2]
+            p_a = center - half_len * axis
+            p_b = center + half_len * axis
+            z_pad = r_arm if gtype == mujoco.mjtGeom.mjGEOM_CAPSULE else r_arm * math.hypot(float(axis[0]), float(axis[1]))
+            g_z_min = min(float(p_a[2]), float(p_b[2])) - z_pad
+            g_z_max = max(float(p_a[2]), float(p_b[2])) + z_pad
+            if g_z_max < obs_z_min or g_z_min > obs_z_max:
+                return float("inf")
+            ab_x = float(p_b[0] - p_a[0])
+            ab_y = float(p_b[1] - p_a[1])
+            ao_x = ox - float(p_a[0])
+            ao_y = oy - float(p_a[1])
+            denom = ab_x * ab_x + ab_y * ab_y
+            u = 0.0 if denom < 1e-12 else max(0.0, min(1.0, (ao_x * ab_x + ao_y * ab_y) / denom))
+            px = float(p_a[0]) + u * ab_x
+            py = float(p_a[1]) + u * ab_y
+            return math.hypot(px - ox, py - oy) - r_arm - obs_r
+
+        if gtype == mujoco.mjtGeom.mjGEOM_BOX:
+            r_bound = float(np.linalg.norm(sz[:3]))
+            if float(center[2]) + r_bound < obs_z_min or float(center[2]) - r_bound > obs_z_max:
+                return float("inf")
+            # 盒体在水平面保守投影半径
+            xy_rad = float(
+                abs(R[0, 0]) * sz[0] + abs(R[0, 1]) * sz[1] + abs(R[0, 2]) * sz[2]
+            )
+            yy_rad = float(
+                abs(R[1, 0]) * sz[0] + abs(R[1, 1]) * sz[1] + abs(R[1, 2]) * sz[2]
+            )
+            r_xy = math.hypot(xy_rad, yy_rad)
+            return math.hypot(float(center[0]) - ox, float(center[1]) - oy) - r_xy - obs_r
+
+        r_sph = float(np.max(sz[:3]))
+        if float(center[2]) + r_sph < obs_z_min or float(center[2]) - r_sph > obs_z_max:
+            return float("inf")
+        return math.hypot(float(center[0]) - ox, float(center[1]) - oy) - r_sph - obs_r
+
+    def check_current_arm_clearance(
+        self,
+        data: mujoco.MjData,
+        obstacles: Sequence[CircleObstacle],
+    ) -> Tuple[float, str]:
+        """100 Hz 实时单帧手臂/手部净空检查（直接读取实时 data.geom_xpos，零 FK 开销）。"""
+        if not obstacles or not self._geom_ids:
+            return float("inf"), ""
+        min_gap = float("inf")
+        worst_name = ""
+        for obs in obstacles:
+            for gid, gname in zip(self._geom_ids, self._geom_names):
+                g = self._geom_circle_clearance_xy(data, gid, obs.x, obs.y, obs.radius, obs.z_min, obs.z_max)
+                if g < min_gap:
+                    min_gap = g
+                    worst_name = gname
+        return min_gap, worst_name
+
+    def check_arm_fade_trajectory(
+        self,
+        base_pose: StandPose,
+        base_z: float,
+        q_arm_start_14: np.ndarray,
+        obstacles: Sequence[CircleObstacle],
+        duration_s: float = 0.45,
+        dt_sample: float = 0.01,
+        tracking_margin_m: float = 0.020,
+        required_margin_m: float = 0.050,
+        base_qpos_template: Optional[np.ndarray] = None,
+        traj_fn: Optional[Callable[[np.ndarray, float, float], np.ndarray]] = None,
+    ) -> ArmSweepResult:
+        """在隔离 MjData 上按 0.01 s 间隔对完整垂臂轨迹（默认 46 姿态）执行精确胶囊扫掠检查。"""
+        if not obstacles or not self._geom_ids or self._base_free_qpos_adr < 0:
+            return ArmSweepResult(True, float("inf"), float("inf"), "", 0.0, 0.0)
+
+        fn = compute_arm_fade_q if traj_fn is None else traj_fn
+        sd = self._sweep_data
+        if base_qpos_template is not None:
+            sd.qpos[:] = base_qpos_template[:]
+        else:
+            mujoco.mj_resetData(self.model, sd)
+
+        sd.qpos[self._base_free_qpos_adr : self._base_free_qpos_adr + 7] = [
+            float(base_pose.x),
+            float(base_pose.y),
+            float(base_z),
+            math.cos(0.5 * float(base_pose.yaw)),
+            0.0,
+            0.0,
+            math.sin(0.5 * float(base_pose.yaw)),
+        ]
+
+        n_steps = max(1, int(round(duration_s / max(dt_sample, 1e-3))))
+        min_gap = float("inf")
+        worst_geom = ""
+        worst_t = 0.0
+        prev_centers: Optional[np.ndarray] = None
+        max_step_disp = 0.0
+
+        for k in range(n_steps + 1):
+            t_k = min(duration_s, k * dt_sample)
+            q14 = fn(q_arm_start_14, t_k, duration_s)
+            for adr, val in zip(self._arm_qpos_adrs, q14):
+                sd.qpos[adr] = float(val)
+            mujoco.mj_fwdPosition(self.model, sd)
+
+            cur_centers = np.array([sd.geom_xpos[gid] for gid in self._geom_ids], dtype=np.float64)
+            if prev_centers is not None:
+                disp = float(np.max(np.linalg.norm(cur_centers - prev_centers, axis=1)))
+                if disp > max_step_disp:
+                    max_step_disp = disp
+            prev_centers = cur_centers
+
+            for obs in obstacles:
+                ox_t = obs.x + (obs.vx * t_k if obs.is_dynamic else 0.0)
+                oy_t = obs.y + (obs.vy * t_k if obs.is_dynamic else 0.0)
+                for gid, gname in zip(self._geom_ids, self._geom_names):
+                    g = self._geom_circle_clearance_xy(sd, gid, ox_t, oy_t, obs.radius, obs.z_min, obs.z_max)
+                    if g < min_gap:
+                        min_gap = g
+                        worst_geom = gname
+                        worst_t = t_k
+
+        sampling_err = 0.5 * max_step_disp
+        conservative = min_gap - float(tracking_margin_m) - sampling_err
+        return ArmSweepResult(
+            safe=(conservative >= float(required_margin_m)),
+            raw_min_clearance_m=float(min_gap),
+            conservative_clearance_m=float(conservative),
+            worst_geom_name=worst_geom,
+            worst_time_s=float(worst_t),
+            sampling_err_m=float(sampling_err),
+        )
+
+    def find_safe_arm_fade_pose(
+        self,
+        base_pose: StandPose,
+        base_z: float,
+        q_arm_start_14: np.ndarray,
+        obstacles: Sequence[CircleObstacle],
+        static_rects: Sequence[StaticRectObstacle],
+        duration_s: float = 0.45,
+        tracking_margin_m: float = 0.020,
+        required_margin_m: float = 0.050,
+        base_qpos_template: Optional[np.ndarray] = None,
+    ) -> Optional[StandPose]:
+        """当当前站位垂臂扫掠不安全时，在开阔走廊方向搜索距离最短且无桌/柱冲突的安全垂臂站位。"""
+        # 优先沿当前机器人的横向（垂直于朝向）向远离最近障碍的一侧微移，其次微调前后退离
+        fx, fy = math.cos(base_pose.yaw), math.sin(base_pose.yaw)
+        lx, ly = -fy, fx
+        # 确定远离最近障碍物的首选横向符号
+        pref_sign = 1.0
+        if obstacles:
+            nearest = min(obstacles, key=lambda o: math.hypot(o.x - base_pose.x, o.y - base_pose.y))
+            lat_obs = (nearest.x - base_pose.x) * lx + (nearest.y - base_pose.y) * ly
+            pref_sign = -1.0 if lat_obs >= 0.0 else 1.0
+
+        lat_offsets = [0.0, 0.10, 0.16, 0.22, 0.28, 0.34, 0.40]
+        fwd_offsets = [0.0, -0.08, 0.08]
+        candidates: List[Tuple[float, StandPose]] = []
+        for sign in (pref_sign, -pref_sign):
+            for dl in lat_offsets:
+                if dl == 0.0 and sign != pref_sign:
+                    continue
+                for df in fwd_offsets:
+                    cx = base_pose.x + sign * dl * lx + df * fx
+                    cy = base_pose.y + sign * dl * ly + df * fy
+                    cand = StandPose(x=cx, y=cy, yaw=base_pose.yaw)
+                    # 检查底座到工作台/料架的躯干净空（>= 0.26 m）
+                    rect_ok = True
+                    for rect in static_rects:
+                        dx_r = abs(cx - rect.cx) - rect.hx
+                        dy_r = abs(cy - rect.cy) - rect.hy
+                        dist_r = math.hypot(max(dx_r, 0.0), max(dy_r, 0.0)) + min(max(dx_r, dy_r), 0.0)
+                        if dist_r < 0.26:
+                            rect_ok = False
+                            break
+                    if not rect_ok:
+                        continue
+                    dist_move = math.hypot(cx - base_pose.x, cy - base_pose.y)
+                    candidates.append((dist_move, cand))
+
+        candidates.sort(key=lambda item: item[0])
+        for _, cand in candidates:
+            res = self.check_arm_fade_trajectory(
+                base_pose=cand,
+                base_z=base_z,
+                q_arm_start_14=q_arm_start_14,
+                obstacles=obstacles,
+                duration_s=duration_s,
+                tracking_margin_m=tracking_margin_m,
+                required_margin_m=required_margin_m,
+                base_qpos_template=base_qpos_template,
+            )
+            if res.safe:
+                return cand
+        return None
 
 
 class LocalMPPIAvoidance:
@@ -187,12 +505,74 @@ class LocalMPPIAvoidance:
         obstacles: Sequence[CircleObstacle],
         carrying: bool,
     ) -> float:
+        """历史双圆代理净空（严格保持与既有测试契约 100% 兼容）。"""
         px = np.array([[pose.x]], dtype=np.float64)
         py = np.array([[pose.y]], dtype=np.float64)
         yw = np.array([[pose.yaw]], dtype=np.float64)
         min_gap = float("inf")
         for obs in obstacles:
             g = float(self._footprint_circle_gap(px, py, yw, obs.x, obs.y, obs.radius, carrying)[0, 0])
+            min_gap = min(min_gap, g)
+        return min_gap
+
+    def safety_footprint_circle_gap(
+        self,
+        px: np.ndarray,
+        py: np.ndarray,
+        yaw: np.ndarray,
+        ox: np.ndarray | float,
+        oy: np.ndarray | float,
+        r_obs: float,
+        carrying: bool,
+        arm_raised: bool = False,
+        obs_z_max: float = 0.96,
+    ) -> np.ndarray:
+        """内部姿态相关安全包络净空（持箱用真实前伸 0.295 m 朝向 OBB + 手掌/躯干；空手计入前臂肩宽 0.345 m）。"""
+        if not carrying:
+            if obs_z_max >= 0.85:
+                r_body = 0.29 if arm_raised else self.cfg.empty_arm_radius_m
+            else:
+                r_body = self.cfg.torso_radius_m
+            return np.hypot(px - ox, py - oy) - (r_obs + r_body)
+
+        # 持箱：躯干圆 (0.26 m) 与前伸 0.295 m 朝向蓝箱 OBB（含双掌横向余量）取最小值
+        gap_torso = np.hypot(px - ox, py - oy) - (r_obs + 0.26)
+        c_y = np.cos(yaw)
+        s_y = np.sin(yaw)
+        bx = px + self.cfg.safety_box_forward_m * c_y
+        by = py + self.cfg.safety_box_forward_m * s_y
+        rel_x = ox - bx
+        rel_y = oy - by
+        # 投影到蓝箱局部系（+X 短边前向, +Y 长边左向）
+        loc_x = c_y * rel_x + s_y * rel_y
+        loc_y = -s_y * rel_x + c_y * rel_y
+        hx = self.cfg.safety_box_half_x_m + self.cfg.safety_box_inflate_m
+        hy = self.cfg.safety_box_half_y_m + self.cfg.safety_box_inflate_m + self.cfg.safety_hand_y_pad_m
+        dx = np.abs(loc_x) - hx
+        dy = np.abs(loc_y) - hy
+        outside = np.hypot(np.maximum(dx, 0.0), np.maximum(dy, 0.0))
+        inside = np.minimum(np.maximum(dx, dy), 0.0)
+        gap_box_obb = (outside + inside) - r_obs
+        return np.minimum(gap_torso, gap_box_obb)
+
+    def current_safety_clearance(
+        self,
+        pose: StandPose,
+        obstacles: Sequence[CircleObstacle],
+        carrying: bool,
+        arm_raised: bool = False,
+    ) -> float:
+        """在线内部安全几何净空（与历史双圆代理 current_min_clearance 明确分离）。"""
+        px = np.array([[pose.x]], dtype=np.float64)
+        py = np.array([[pose.y]], dtype=np.float64)
+        yw = np.array([[pose.yaw]], dtype=np.float64)
+        min_gap = float("inf")
+        for obs in obstacles:
+            g = float(
+                self.safety_footprint_circle_gap(
+                    px, py, yw, obs.x, obs.y, obs.radius, carrying=carrying, arm_raised=arm_raised, obs_z_max=obs.z_max
+                )[0, 0]
+            )
             min_gap = min(min_gap, g)
         return min_gap
 

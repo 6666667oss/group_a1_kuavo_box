@@ -57,6 +57,7 @@ class FreebaseNavigator:
         self.arm_raised: bool = False
         self.stopped: bool = False
         self._back_only: bool = False
+        self._back_lateral_tol_m: float = 0.25
         self._settle_hold_override: Optional[float] = None
         self._smart_return: bool = False
         self._is_return_mode: bool = False
@@ -98,6 +99,7 @@ class FreebaseNavigator:
         self.arm_raised = False
         self.stopped = True
         self._back_only = False
+        self._back_lateral_tol_m = 0.25
         self._settle_hold_override = None
         self._smart_return = False
         self._is_return_mode = False
@@ -130,6 +132,7 @@ class FreebaseNavigator:
         back_only: bool = False,
         settle_hold_s: Optional[float] = None,
         smart_return: bool = False,
+        lateral_tol_m: Optional[float] = None,
     ) -> None:
         """设置新目标站位，并按自然摆臂 / 空手端臂 / 持箱搬运三档配置标定前馈与速度上限。"""
         self.target_pose = StandPose(x=float(target_pose.x), y=float(target_pose.y), yaw=float(target_pose.yaw))
@@ -137,6 +140,7 @@ class FreebaseNavigator:
         self.arm_raised = bool(arm_raised or carrying)
         self.stopped = False
         self._back_only = bool(back_only)
+        self._back_lateral_tol_m = 0.25 if lateral_tol_m is None else float(lateral_tol_m)
         self._settle_hold_override = None if settle_hold_s is None else float(settle_hold_s)
         self._smart_return = bool(smart_return)
         self._is_return_mode = bool(smart_return)
@@ -261,8 +265,10 @@ class FreebaseNavigator:
         # 到位容差滞回驻留（back_only 按退离深度 + 安全走廊判定；常规阶段按欧氏距离滞回驻留）
         hold_req = self.settle_hold_s if self._settle_hold_override is None else self._settle_hold_override
         if self._back_only:
-            in_inner = (-self.pos_tol_m <= ex_b <= 0.28) and (abs(ey_b) <= 0.25) and (abs(e_yaw) <= 0.22)
-            in_outer = (-self.pos_tol_m * 1.30 <= ex_b <= 0.35) and (abs(ey_b) <= 0.32) and (abs(e_yaw) <= 0.28)
+            lat_in = self._back_lateral_tol_m
+            lat_out = lat_in * 1.28
+            in_inner = (-self.pos_tol_m <= ex_b <= 0.28) and (abs(ey_b) <= lat_in) and (abs(e_yaw) <= 0.22)
+            in_outer = (-self.pos_tol_m * 1.30 <= ex_b <= 0.35) and (abs(ey_b) <= lat_out) and (abs(e_yaw) <= 0.28)
         else:
             in_inner = (dist <= self.pos_tol_m) and (abs(e_yaw) <= self.yaw_tol_rad)
             in_outer = (dist <= self.pos_tol_m * 1.30) and (abs(e_yaw) <= self.yaw_tol_rad * 1.30)

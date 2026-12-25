@@ -95,3 +95,16 @@ control:
   table_support_force_thresh_n: 2.0
   base_level_alpha: 0.08
   arm_obs_isolation: true
+
+avoidance:
+  safety_box_forward_m: 0.295
+  safety_box_half_x_m: 0.120
+  safety_box_half_y_m: 0.170
+  safety_box_inflate_m: 0.020
+  safety_hand_y_pad_m: 0.025
+  empty_arm_radius_m: 0.345
+  arm_sweep_margin_m: 0.050
+  arm_sweep_tracking_margin_m: 0.020
+  static_hard_margin_m: 0.050
+  dynamic_hard_margin_m: 0.080
+  release_retreat_lateral_tol_m: 0.10

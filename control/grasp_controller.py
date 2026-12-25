@@ -207,11 +207,10 @@ class GraspController:
             "table_support_confirmed": table_ok,
         }
 
-        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, box_body_name)
-        if bid >= 0:
-            box_pos = data.xpos[bid].copy()
-            extra["box_world_pos"] = box_pos
-            if rack_box_init_z_m is not None:
+        if rack_box_init_z_m is not None:
+            bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, box_body_name)
+            if bid >= 0:
+                box_pos = data.xpos[bid]
                 extra["box_lift_height_m"] = float(box_pos[2] - rack_box_init_z_m)
 
         return GraspFeedback(

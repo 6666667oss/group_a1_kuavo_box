@@ -21,7 +21,15 @@ from control.dual_arm_ik import DualArmIK
 from control.freebase_navigator import FreebaseNavigator
 from control.gait_controller import BipedalGaitController
 from control.grasp_controller import GraspController
-from control.local_mppi_avoidance import AvoidanceDecision, CircleObstacle, LocalMPPIAvoidance, StaticRectObstacle
+from control.local_mppi_avoidance import (
+    ArmSweepChecker,
+    AvoidanceDecision,
+    CircleObstacle,
+    LocalMPPIAvoidance,
+    LocalMPPIConfig,
+    StaticRectObstacle,
+    compute_arm_fade_q,
+)
 from control.trajectory import DualArmTrajectory, quintic_interp
 from interfaces import BoxDetection, GraspFeedback, StandPose, TrialRecord
 from perception.box_detector import BoxDetector
@@ -304,7 +312,11 @@ def run_episode(
         checker = PlaceChecker(scene_config=scene_cfg, control_config=ctrl_cfg)
 
         avoidance_mode = str(episode_cfg.avoidance_mode or "none").lower()
+        avoid_cfg = LocalMPPIConfig.from_control_config(ctrl_cfg)
+        release_retreat_lat_tol = float(ctrl_cfg.get("avoidance", {}).get("release_retreat_lateral_tol_m", 0.10))
         local_avoid: Optional[LocalMPPIAvoidance] = None
+        arm_sweep_checker: Optional[ArmSweepChecker] = None
+        avoid_static_rects: List[StaticRectObstacle] = []
         corridor_obs_x, corridor_obs_y = 10.0, 10.0
         corridor_obs_vx, corridor_obs_vy = 0.0, 0.0
         corridor_obs_radius = 0.14
@@ -312,6 +324,7 @@ def run_episode(
         dyn_return_started = False
         obs_collision_count = 0
         min_obs_clearance_m = float("inf")
+        min_arm_fade_clearance_m = float("inf")
         contact_stop_ticks = 0
         avoidance_active_ticks = 0
         last_avoid_mode = "PASSTHROUGH"
@@ -324,13 +337,23 @@ def run_episode(
         if avoidance_mode in ("static", "dynamic"):
             rack_pos = scene_cfg.get("rack", {}).get("position_world", [1.20, 0.0, 0.0])
             wb_pos_cfg = scene_cfg.get("workbench", {}).get("position_world", [0.0, -1.50, 0.0])
+            avoid_static_rects = [
+                StaticRectObstacle(float(rack_pos[0]), float(rack_pos[1]), 0.25, 0.50, name="rack"),
+                StaticRectObstacle(float(wb_pos_cfg[0]), float(wb_pos_cfg[1]), 0.45, 0.30, name="workbench"),
+            ]
             local_avoid = LocalMPPIAvoidance(
-                static_rects=[
-                    StaticRectObstacle(float(rack_pos[0]), float(rack_pos[1]), 0.25, 0.50, name="rack"),
-                    StaticRectObstacle(float(wb_pos_cfg[0]), float(wb_pos_cfg[1]), 0.45, 0.30, name="workbench"),
-                ]
+                config=avoid_cfg,
+                static_rects=avoid_static_rects,
             )
             local_avoid.reset()
+            if env.is_freebase:
+                arm_sweep_checker = ArmSweepChecker(
+                    model=env.model,
+                    left_arm_joints=left_joints,
+                    right_arm_joints=right_joints,
+                    arm_geom_names=tuple(left_palm_geoms) + tuple(right_palm_geoms),
+                    base_freejoint_name=str(rm_cfg.get("base_freejoint", "base_freejoint")),
+                )
             if avoidance_mode == "static":
                 corridor_obs_x, corridor_obs_y = 0.44, -0.52
                 env.set_corridor_obstacle_pose(corridor_obs_x, corridor_obs_y, 0.0)
@@ -399,6 +422,8 @@ def run_episode(
         fb_arm_fade_active: bool = False
         fb_arm_fade_start_s: float = 0.0
         fb_arm_fade_q_start: Optional[np.ndarray] = None
+        fb_arm_fade_reposition_pose: Optional[StandPose] = None
+        fb_arm_fade_reposition_wait_only: bool = False
 
         max_ticks = int(episode_cfg.max_sim_time_s / dt_s)
         assert env.model is not None and env.data is not None
@@ -502,7 +527,7 @@ def run_episode(
                         name="corridor_dynamic_worker",
                     )
                 )
-            if avoidance_mode != "none" and env.has_corridor_obstacle_collision():
+            if avoidance_mode != "none" and env.has_corridor_obstacle_collision(latched=True):
                 obs_collision_count += 1
 
             # 2. 底座非阻塞控制与状态反馈
@@ -618,11 +643,82 @@ def run_episode(
                             yaw_tol_rad=0.14,
                             back_only=True,
                             settle_hold_s=0.20,
+                            lateral_tol_m=release_retreat_lat_tol,
                         )
                         last_waypoint = cmd.base_target
+                elif fsm.state == TaskState.RETURN_HOME and fb_arm_fade_reposition_pose is not None:
+                    # 垂臂前扫掠不安全：维持双臂安全抬起姿态，先微移至开阔安全站位或等待动态障碍让出
+                    q_arm_cur_14 = np.concatenate([rstate["q_left_arm"], rstate["q_right_arm"]]).astype(np.float64)
+                    cur_sweep_ok = True
+                    if arm_sweep_checker is not None and active_corridor_obstacles:
+                        sweep_now = arm_sweep_checker.check_arm_fade_trajectory(
+                            base_pose=cur_base,
+                            base_z=base_h_m,
+                            q_arm_start_14=q_arm_cur_14,
+                            obstacles=active_corridor_obstacles,
+                            duration_s=0.45,
+                            tracking_margin_m=avoid_cfg.arm_sweep_tracking_margin_m,
+                            required_margin_m=avoid_cfg.arm_sweep_margin_m,
+                            base_qpos_template=env.data.qpos,
+                        )
+                        cur_sweep_ok = sweep_now.safe
+                    if cur_sweep_ok and (
+                        fb_arm_fade_reposition_wait_only
+                        or math.hypot(
+                            fb_arm_fade_reposition_pose.x - cur_base.x,
+                            fb_arm_fade_reposition_pose.y - cur_base.y,
+                        )
+                        <= 0.075
+                    ):
+                        fb_arm_fade_reposition_pose = None
+                        fb_arm_fade_reposition_wait_only = False
+                        fb_arm_fade_active = True
+                        fb_arm_fade_start_s = now_s
+                        fb_arm_fade_q_start = q_arm_cur_14
+                        freebase_nav.stop(current_pose=cur_base)
+                        fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+                    elif fb_arm_fade_reposition_wait_only:
+                        freebase_nav.stop(current_pose=cur_base)
+                        fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+                    else:
+                        if last_waypoint is None or (
+                            math.hypot(
+                                last_waypoint.x - fb_arm_fade_reposition_pose.x,
+                                last_waypoint.y - fb_arm_fade_reposition_pose.y,
+                            )
+                            > 1e-4
+                        ):
+                            freebase_nav.set_target(
+                                fb_arm_fade_reposition_pose,
+                                carrying=False,
+                                arm_raised=True,
+                                pos_tol_m=0.055,
+                                yaw_tol_rad=0.12,
+                                back_only=False,
+                                settle_hold_s=0.12,
+                            )
+                            last_waypoint = fb_arm_fade_reposition_pose
+                        fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
+                            cur_base, now_s, body_vx_mps=body_vx_now, body_vy_mps=body_vy_now
+                        )
+                        rep_st = freebase_nav.get_status(cur_base, now_s - fsm.state_enter_time_s)
+                        if rep_st.reached and cur_sweep_ok:
+                            fb_arm_fade_reposition_pose = None
+                            fb_arm_fade_reposition_wait_only = False
+                            fb_arm_fade_active = True
+                            fb_arm_fade_start_s = now_s
+                            fb_arm_fade_q_start = q_arm_cur_14
+                            freebase_nav.stop(current_pose=cur_base)
+                            fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+                            last_waypoint = None
                 elif fsm.state == TaskState.RETURN_HOME and fb_arm_fade_active:
                     freebase_nav.stop(current_pose=cur_base)
                     fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+                    if arm_sweep_checker is not None and active_corridor_obstacles:
+                        arm_gap_now, _ = arm_sweep_checker.check_current_arm_clearance(
+                            env.data, active_corridor_obstacles
+                        )
+                        min_arm_fade_clearance_m = min(min_arm_fade_clearance_m, float(arm_gap_now))
                     if (now_s - fb_arm_fade_start_s) >= 0.45:
                         fb_arm_fade_active = False
                         freebase_nav.set_target(
@@ -636,12 +732,14 @@ def run_episode(
                         )
                         last_waypoint = cmd.base_target
                 else:
+                    lat_tol_opt: Optional[float] = None
                     if fsm.state == TaskState.CLEAR_RACK:
                         c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = True, True, 0.095, 0.14, True, None, False
                     elif fsm.state in (TaskState.TRANSPORT, TaskState.ALIGN_PLACE):
                         c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = True, True, 0.075, 0.12, False, None, False
                     elif fsm.state == TaskState.RELEASE_RETREAT:
                         c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = False, True, 0.095, 0.14, True, 0.20, False
+                        lat_tol_opt = release_retreat_lat_tol
                     elif fsm.state == TaskState.RETURN_HOME:
                         c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = False, False, 0.062, 0.090, False, None, True
                     else:
@@ -662,6 +760,7 @@ def run_episode(
                             back_only=b_only,
                             settle_hold_s=s_hold,
                             smart_return=sm_ret,
+                            lateral_tol_m=lat_tol_opt,
                         )
                         last_waypoint = cmd.base_target
                     used_mppi = False
@@ -796,7 +895,9 @@ def run_episode(
                     base_status.reached = False
                 if env.is_freebase and fsm.state == TaskState.RELEASE_RETREAT and fb_retreat_raise_active:
                     base_status.reached = False
-                if env.is_freebase and fsm.state == TaskState.RETURN_HOME and fb_arm_fade_active:
+                if env.is_freebase and fsm.state == TaskState.RETURN_HOME and (
+                    fb_arm_fade_active or fb_arm_fade_reposition_pose is not None
+                ):
                     base_status.reached = False
 
             # 3. 视觉感知 / 放置核验（仅在头部稳态后按需触发，严禁向正式在线通道泄漏真值）
@@ -1069,14 +1170,12 @@ def run_episode(
                 last_ik_q_right = ext_arm_q_14[7:].copy()
                 traj_finished = True
             elif env.is_freebase and fsm.state in (TaskState.RETURN_HOME, TaskState.SAFE_POSTURE):
-                if fsm.state == TaskState.RETURN_HOME and fb_arm_fade_active and fb_arm_fade_q_start is not None:
-                    s_fade = quintic_interp(now_s - fb_arm_fade_start_s, 0.45)
-                    q_fade = fb_arm_fade_q_start * (1.0 - s_fade)
-                    # 中段叠加肩部自然微后摆，沿体侧垂直垂落避免前探擦桌
-                    back_arc = 0.42 * math.sin(math.pi * s_fade)
-                    q_fade[0] += back_arc
-                    q_fade[7] += back_arc
-                    ext_arm_q_14 = q_fade
+                if fsm.state == TaskState.RETURN_HOME and fb_arm_fade_reposition_pose is not None:
+                    ext_arm_q_14 = _FREEBASE_Q_RETREAT_14.copy()
+                    last_ik_q_left = ext_arm_q_14[:7].copy()
+                    last_ik_q_right = ext_arm_q_14[7:].copy()
+                elif fsm.state == TaskState.RETURN_HOME and fb_arm_fade_active and fb_arm_fade_q_start is not None:
+                    ext_arm_q_14 = compute_arm_fade_q(fb_arm_fade_q_start, now_s - fb_arm_fade_start_s, 0.45)
                 else:
                     ext_arm_q_14 = None
             elif (cmd.arm_targets is not None or cmd.hold_mode) or (
@@ -1165,6 +1264,8 @@ def run_episode(
                     fb_retreat_raise_active = False
                 if prev_state == TaskState.RETURN_HOME:
                     fb_arm_fade_active = False
+                    fb_arm_fade_reposition_pose = None
+                    fb_arm_fade_reposition_wait_only = False
                 if viewer is not None and fsm.transition_log:
                     print(
                         f"[t={now_s:5.2f}s] {prev_state.value} -> {fsm.state.value} | {fsm.transition_log[-1]['reason']}",
@@ -1195,11 +1296,45 @@ def run_episode(
                     if env.is_freebase:
                         if len(fsm.waypoints) > 1:
                             fsm.waypoint_idx = len(fsm.waypoints) - 1
-                        fb_arm_fade_active = True
-                        fb_arm_fade_start_s = now_s
-                        fb_arm_fade_q_start = np.concatenate(
-                            [rstate["q_left_arm"], rstate["q_right_arm"]]
-                        ).astype(np.float64)
+                        q_fade_init = np.concatenate([rstate["q_left_arm"], rstate["q_right_arm"]]).astype(np.float64)
+                        sweep_ok = True
+                        if arm_sweep_checker is not None and active_corridor_obstacles:
+                            sweep_res = arm_sweep_checker.check_arm_fade_trajectory(
+                                base_pose=cur_base,
+                                base_z=base_h_m,
+                                q_arm_start_14=q_fade_init,
+                                obstacles=active_corridor_obstacles,
+                                duration_s=0.45,
+                                tracking_margin_m=avoid_cfg.arm_sweep_tracking_margin_m,
+                                required_margin_m=avoid_cfg.arm_sweep_margin_m,
+                                base_qpos_template=env.data.qpos,
+                            )
+                            sweep_ok = sweep_res.safe
+                            if not sweep_ok:
+                                safe_pose = arm_sweep_checker.find_safe_arm_fade_pose(
+                                    base_pose=cur_base,
+                                    base_z=base_h_m,
+                                    q_arm_start_14=q_fade_init,
+                                    obstacles=active_corridor_obstacles,
+                                    static_rects=avoid_static_rects,
+                                    duration_s=0.45,
+                                    tracking_margin_m=avoid_cfg.arm_sweep_tracking_margin_m,
+                                    required_margin_m=avoid_cfg.arm_sweep_margin_m,
+                                    base_qpos_template=env.data.qpos,
+                                )
+                                if safe_pose is not None:
+                                    fb_arm_fade_reposition_pose = safe_pose
+                                    fb_arm_fade_reposition_wait_only = False
+                                else:
+                                    fb_arm_fade_reposition_pose = cur_base
+                                    fb_arm_fade_reposition_wait_only = True
+                                fb_arm_fade_active = False
+                        if sweep_ok:
+                            fb_arm_fade_reposition_pose = None
+                            fb_arm_fade_reposition_wait_only = False
+                            fb_arm_fade_active = True
+                            fb_arm_fade_start_s = now_s
+                            fb_arm_fade_q_start = q_fade_init
                         last_waypoint = None
                     elif fsm.current_arm_targets is not None:
                         gc.latch_hold_poses(
@@ -1471,12 +1606,21 @@ def run_episode(
             "mean_foot_ground_force_n": round(float(np.mean(foot_force_samples)), 1) if foot_force_samples else 0.0,
         }
         if avoidance_mode != "none":
+            col_stats = env.get_corridor_collision_stats()
             offline_checks.update(
                 {
                     "avoidance_mode": avoidance_mode,
                     "obstacle_collision_count": int(obs_collision_count),
+                    "collision_substeps": int(col_stats["collision_substeps"]),
+                    "collision_events": int(col_stats["collision_events"]),
+                    "first_contact_time_s": col_stats["first_contact_time_s"],
+                    "max_penetration_mm": col_stats["max_penetration_mm"],
+                    "contact_geom_pairs": col_stats["contact_geom_pairs"],
                     "min_obstacle_clearance_m": (
                         round(min_obs_clearance_m, 4) if min_obs_clearance_m < float("inf") else None
+                    ),
+                    "min_arm_fade_clearance_m": (
+                        round(min_arm_fade_clearance_m, 4) if min_arm_fade_clearance_m < float("inf") else None
                     ),
                     "contact_stop_ticks": int(contact_stop_ticks),
                     "avoidance_active_ticks": int(avoidance_active_ticks),

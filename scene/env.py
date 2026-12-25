@@ -162,6 +162,16 @@ class FactoryEnv:
         self._palm_geom_ids: set[int] = set()
         self._obstacle_geom_ids: set[int] = set()
         self._init_box_z_m: float = 0.0
+        self._corridor_obs_mocap_id: int = -1
+        self._corridor_obs_geom_id: int = -1
+        self._corridor_collision_tracking_enabled: bool = False
+        self._corridor_collision_substeps: int = 0
+        self._corridor_collision_events: int = 0
+        self._corridor_in_collision_prev_substep: bool = False
+        self._corridor_first_contact_time_s: Optional[float] = None
+        self._corridor_max_penetration_mm: float = 0.0
+        self._corridor_contact_geom_pairs: set[Tuple[str, str]] = set()
+        self._corridor_collision_this_step: bool = False
 
     def _require_loaded(self) -> Tuple[mujoco.MjModel, mujoco.MjData]:
         if not self._loaded or self.model is None or self.data is None:
@@ -279,6 +289,8 @@ class FactoryEnv:
         self._init_box_z_m = float(self.data.xpos[self._box_body_id][2])
         self.sim_time_s = 0.0
         self._time_offset_s = 0.0
+        self.reset_corridor_collision_stats()
+        self._corridor_collision_tracking_enabled = True
 
     def close(self) -> None:
         """释放已打开的 MuJoCo 离屏渲染器资源。"""
@@ -290,10 +302,18 @@ class FactoryEnv:
         self._renderers.clear()
 
     def _get_renderer(self, width: int, height: int) -> mujoco.Renderer:
-        model, _ = self._require_loaded()
+        model, data = self._require_loaded()
         key = (width, height)
         if key not in self._renderers:
-            self._renderers[key] = mujoco.Renderer(model, height=height, width=width)
+            renderer = mujoco.Renderer(model, height=height, width=width)
+            # 预热一次 RGB 与 Depth 离屏管线，消除 Windows GPU 驱动首帧阴影/MSAA 1-LSB 漂移
+            renderer.enable_depth_rendering()
+            renderer.update_scene(data)
+            renderer.render()
+            renderer.disable_depth_rendering()
+            renderer.update_scene(data)
+            renderer.render()
+            self._renderers[key] = renderer
         return self._renderers[key]
 
     def _apply_nominal_robot_pose(self) -> None:
@@ -389,6 +409,7 @@ class FactoryEnv:
     ) -> Dict[str, Any]:
         """按随机种子或指定偏移完整复位场景并施加料架安全区校验。"""
         model, data = self._require_loaded()
+        self._corridor_collision_tracking_enabled = False
         mujoco.mj_resetData(model, data)
         self.hide_corridor_obstacle()
         self._apply_nominal_robot_pose()
@@ -467,6 +488,8 @@ class FactoryEnv:
         self._time_offset_s = float(data.time)
         self.sim_time_s = 0.0
         self._init_box_z_m = float(data.xpos[self._box_body_id][2])
+        self.reset_corridor_collision_stats()
+        self._corridor_collision_tracking_enabled = True
         gt = self.get_ground_truth_for_eval()
 
         return {
@@ -565,6 +588,7 @@ class FactoryEnv:
         for aid, val in zip(act_ids, tau):
             data.ctrl[aid] = float(val)
         mujoco.mj_step(model, data)
+        self._record_corridor_substep_contacts()
 
     def step_freebase_control(
         self,
@@ -579,6 +603,7 @@ class FactoryEnv:
         """在 freebase_amp_rl 模式下以 500 Hz 物理步推进并同步运行 50 Hz ONNX 步态推理。"""
         if not self.is_freebase or self.amp_ctrl is None:
             raise RuntimeError("当前加载的场景不是 freebase 自由浮动物理模式")
+        self._corridor_collision_this_step = False
         steps = self.n_substeps if n_substeps is None else int(n_substeps)
         for _ in range(steps):
             self._apply_freebase_500hz_step(cmd_vx, cmd_vy, cmd_wz, cmd_stance, head_target, external_arm_q_14)
@@ -612,9 +637,67 @@ class FactoryEnv:
             self.data.mocap_pos[self._corridor_obs_mocap_id] = [10.0, 10.0, -5.0]
             self.data.mocap_quat[self._corridor_obs_mocap_id] = [1.0, 0.0, 0.0, 0.0]
 
-    def has_corridor_obstacle_collision(self) -> bool:
-        """检查当前物理步机器人或箱体是否与走廊避障演示障碍体发生真实刚体接触。"""
+    def reset_corridor_collision_stats(self) -> None:
+        """清零 500 Hz 走廊障碍碰撞锁存统计。"""
+        self._corridor_collision_substeps = 0
+        self._corridor_collision_events = 0
+        self._corridor_in_collision_prev_substep = False
+        self._corridor_first_contact_time_s = None
+        self._corridor_max_penetration_mm = 0.0
+        self._corridor_contact_geom_pairs = set()
+        self._corridor_collision_this_step = False
+
+    def _record_corridor_substep_contacts(self) -> None:
+        """在每个 500 Hz 物理子步结束后检查并锁存走廊障碍真实刚体接触。"""
+        if not self._corridor_collision_tracking_enabled:
+            return
+        gid = getattr(self, "_corridor_obs_geom_id", -1)
+        if gid < 0 or self.model is None or self.data is None:
+            return
+        hit = False
+        model, data = self.model, self.data
+        obs_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or f"geom_{gid}"
+        for i in range(int(data.ncon)):
+            c = data.contact[i]
+            g1, g2 = int(c.geom1), int(c.geom2)
+            if (g1 == gid and g2 != self._floor_geom_id) or (g2 == gid and g1 != self._floor_geom_id):
+                hit = True
+                other_gid = g2 if g1 == gid else g1
+                other_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, other_gid) or f"geom_{other_gid}"
+                self._corridor_contact_geom_pairs.add((other_name, obs_name))
+                pen_mm = max(0.0, -float(c.dist) * 1000.0)
+                if pen_mm > self._corridor_max_penetration_mm:
+                    self._corridor_max_penetration_mm = pen_mm
+        if hit:
+            self._corridor_collision_substeps += 1
+            self._corridor_collision_this_step = True
+            if not self._corridor_in_collision_prev_substep:
+                self._corridor_collision_events += 1
+            if self._corridor_first_contact_time_s is None:
+                self._corridor_first_contact_time_s = max(0.0, float(data.time) - self._time_offset_s)
+            self._corridor_in_collision_prev_substep = True
+        else:
+            self._corridor_in_collision_prev_substep = False
+
+    def get_corridor_collision_stats(self) -> Dict[str, Any]:
+        """返回自上次 reset 以来的完整 500 Hz 物理子步走廊障碍接触统计。"""
+        pairs_sorted = sorted(f"{a} <-> {b}" for a, b in self._corridor_contact_geom_pairs)
+        return {
+            "collision_substeps": int(self._corridor_collision_substeps),
+            "collision_events": int(self._corridor_collision_events),
+            "first_contact_time_s": (
+                None if self._corridor_first_contact_time_s is None else round(float(self._corridor_first_contact_time_s), 4)
+            ),
+            "max_penetration_mm": round(float(self._corridor_max_penetration_mm), 4),
+            "contact_geom_pairs": pairs_sorted,
+            "collided_last_step": bool(self._corridor_collision_this_step),
+        }
+
+    def has_corridor_obstacle_collision(self, latched: bool = False) -> bool:
+        """检查当前物理步（或若 latched=True 则含上一控制周期全部 500 Hz 子步）是否与走廊障碍体发生真实刚体接触。"""
         _, data = self._require_loaded()
+        if latched and self._corridor_collision_this_step:
+            return True
         gid = getattr(self, "_corridor_obs_geom_id", -1)
         if gid < 0:
             return False
@@ -634,9 +717,11 @@ class FactoryEnv:
                 raise ValueError(f"ctrl 长度应为 {model.nu}，实际为 {ctrl_arr.shape[0]}")
             data.ctrl[:] = ctrl_arr
 
+        self._corridor_collision_this_step = False
         steps = self.n_substeps if n_substeps is None else int(n_substeps)
         for _ in range(steps):
             mujoco.mj_step(model, data)
+            self._record_corridor_substep_contacts()
 
         self.sim_time_s = float(data.time) - self._time_offset_s
         return self.sim_time_s
@@ -771,6 +856,7 @@ class FactoryEnv:
                 else np.zeros(3, dtype=np.float64)
             ),
             "head_q": np.array([data.qpos[adr] for adr in self._head_qpos_adrs], dtype=np.float64),
+            "head_qd": np.array([data.qvel[adr] for adr in self._head_dof_adrs], dtype=np.float64),
             "base_height_m": bz,
             "base_tilt_deg": tilt_deg,
             "foot_ground_force_n": self._compute_foot_ground_force_n() if self.is_freebase else 0.0,
