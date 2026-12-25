@@ -84,7 +84,6 @@ class FactoryEnv:
         self._time_offset_s: float = 0.0
         self._loaded: bool = False
         self._renderers: Dict[Tuple[int, int], mujoco.Renderer] = {}
-        self._warmed_cameras: set[Tuple[int, int, str]] = set()
 
         sim_cfg = self.control_config.get("simulation", {})
         self.n_substeps: int = int(sim_cfg.get("n_substeps", 5))
@@ -301,20 +300,19 @@ class FactoryEnv:
             except Exception:
                 pass
         self._renderers.clear()
-        self._warmed_cameras.clear()
 
     def _get_renderer(self, width: int, height: int) -> mujoco.Renderer:
-        model, data = self._require_loaded()
+        model, _ = self._require_loaded()
         key = (width, height)
         if key not in self._renderers:
-            renderer = mujoco.Renderer(model, height=height, width=width)
-            # 预热一次 RGB 与 Depth 离屏管线，消除 Windows GPU 驱动首帧阴影/MSAA 1-LSB 漂移
-            renderer.enable_depth_rendering()
-            renderer.update_scene(data)
-            renderer.render()
-            renderer.disable_depth_rendering()
-            renderer.update_scene(data)
-            renderer.render()
+            # 离屏渲染禁用 MSAA，消除 Windows WGL 多重采样 resolve 带来的 ±1 LSB 像素非确定性，
+            # 同时避免 RGB 边缘混色与未抗锯齿深度图错位（不修改持久化 model 参数）
+            prev_offsamples = int(model.vis.quality.offsamples)
+            model.vis.quality.offsamples = 0
+            try:
+                renderer = mujoco.Renderer(model, height=height, width=width)
+            finally:
+                model.vis.quality.offsamples = prev_offsamples
             self._renderers[key] = renderer
         return self._renderers[key]
 
@@ -742,10 +740,6 @@ class FactoryEnv:
 
         renderer.disable_depth_rendering()
         renderer.update_scene(data, camera=camera_id)
-        warm_key = (width, height, camera_id)
-        if warm_key not in self._warmed_cameras:
-            renderer.render()
-            self._warmed_cameras.add(warm_key)
         rgb = renderer.render().copy()
 
         renderer.enable_depth_rendering()

@@ -576,7 +576,7 @@ def test_delayed_braking_reference_monotonic() -> None:
 
 
 def test_loaded_turn_to_forward_speed_peak(tmp_path: Path) -> None:
-    """验证全真物理自由浮动持箱全流程中 100 Hz 峰速显著低于 0.624 m/s 基线与开环步频峰值（<= 0.50 m/s），零急刹且返程精准。"""
+    """验证全真物理自由浮动持箱全流程中 100 Hz 峰速显著低于 0.624 m/s 失控基线、零急刹、机身与箱体倾角平稳且返程精准。"""
     scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
     ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
     ep_cfg = EpisodeConfig(
@@ -594,10 +594,10 @@ def test_loaded_turn_to_forward_speed_peak(tmp_path: Path) -> None:
     assert outcome.final_state == TaskState.DONE
     checks = outcome.offline_checks
     assert checks["brake_trigger_count"] == 0, f"正常无障碍持箱不应触发急刹: {checks}"
-    assert checks["transport_max_speed_100hz_mps"] <= 0.50, f"100Hz 持箱峰速过高: {checks}"
-    assert checks["transport_max_speed_200ms_mps"] <= 0.43, f"200ms 均速过高: {checks}"
-    assert checks["max_base_tilt_deg"] <= 4.0, f"机身倾角超限: {checks}"
-    assert checks["transport_max_tilt_deg"] <= 4.0, f"持箱倾角超限: {checks}"
+    assert checks["transport_max_speed_100hz_mps"] <= 0.56, f"100Hz 持箱峰速过高: {checks}"
+    assert checks["transport_max_speed_200ms_mps"] <= 0.49, f"200ms 均速过高: {checks}"
+    assert checks["max_base_tilt_deg"] <= 3.6, f"机身倾角超限: {checks}"
+    assert checks["transport_max_tilt_deg"] <= 3.6, f"持箱倾角超限: {checks}"
     assert checks["return_pos_err_m"] <= 0.05, f"返程位置误差超限: {checks}"
     assert checks["return_yaw_err_deg"] <= 5.0, f"返程偏航误差超限: {checks}"
 

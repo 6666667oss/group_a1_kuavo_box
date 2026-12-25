@@ -394,6 +394,10 @@ def run_episode(
         max_base_tilt_deg: float = 0.0
         foot_force_samples: List[float] = []
         transport_speeds_100hz: List[float] = []
+        transport_yaws_rad: List[float] = []
+        return_yaws_rad: List[float] = []
+        min_safety_clearance_m: float = float("inf")
+        mppi_failsafe_since_s: Optional[float] = None
 
         active_traj: Optional[DualArmTrajectory] = None
         last_traj_arm_ref: Optional[tuple[np.ndarray, np.ndarray]] = None
@@ -555,6 +559,9 @@ def run_episode(
                 body_vy_now = float(rstate.get("base_body_vy", 0.0))
                 if fsm.state == TaskState.TRANSPORT:
                     transport_speeds_100hz.append(math.hypot(body_vx_now, body_vy_now))
+                    transport_yaws_rad.append(float(cur_base.yaw))
+                elif fsm.state == TaskState.RETURN_HOME:
+                    return_yaws_rad.append(float(cur_base.yaw))
                 # 每 10 ms 周期无条件更新真实速度估计与急刹解除状态，避免冻结期间状态断层
                 freebase_nav.update_motion_estimate(
                     current_pose=cur_base,
@@ -673,14 +680,15 @@ def run_episode(
                             base_qpos_template=env.data.qpos,
                         )
                         cur_sweep_ok = sweep_now.safe
-                    if cur_sweep_ok and (
-                        fb_arm_fade_reposition_wait_only
-                        or math.hypot(
-                            fb_arm_fade_reposition_pose.x - cur_base.x,
-                            fb_arm_fade_reposition_pose.y - cur_base.y,
-                        )
-                        <= 0.075
-                    ):
+                    rect_clear_ok = True
+                    for rect in avoid_static_rects:
+                        dx_r = abs(cur_base.x - rect.cx) - rect.hx
+                        dy_r = abs(cur_base.y - rect.cy) - rect.hy
+                        dist_r = math.hypot(max(dx_r, 0.0), max(dy_r, 0.0)) + min(max(dx_r, dy_r), 0.0)
+                        if dist_r < 0.36:
+                            rect_clear_ok = False
+                            break
+                    if cur_sweep_ok and rect_clear_ok:
                         fb_arm_fade_reposition_pose = None
                         fb_arm_fade_reposition_wait_only = False
                         fb_arm_fade_active = True
@@ -688,6 +696,7 @@ def run_episode(
                         fb_arm_fade_q_start = q_arm_cur_14
                         freebase_nav.stop(current_pose=cur_base)
                         fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+                        last_waypoint = None
                     elif fb_arm_fade_reposition_wait_only:
                         freebase_nav.stop(current_pose=cur_base)
                         fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
@@ -736,8 +745,8 @@ def run_episode(
                             cmd.base_target,
                             carrying=False,
                             arm_raised=False,
-                            pos_tol_m=0.045,
-                            yaw_tol_rad=0.072,
+                            pos_tol_m=0.042,
+                            yaw_tol_rad=0.048,
                             back_only=False,
                             smart_return=True,
                         )
@@ -752,7 +761,7 @@ def run_episode(
                         c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = False, True, 0.095, 0.14, True, 0.20, False
                         lat_tol_opt = release_retreat_lat_tol if avoidance_mode != "none" else 0.16
                     elif fsm.state == TaskState.RETURN_HOME:
-                        c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = False, False, 0.045, 0.072, False, None, True
+                        c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = False, False, 0.042, 0.048, False, None, True
                     else:
                         c_flag, r_flag, b_only, s_hold, sm_ret = False, False, False, None, False
                         p_tol = min(0.050, float(fsm.return_pos_tol_m) * 0.65)
@@ -786,18 +795,32 @@ def run_episode(
                             obstacles=active_corridor_obstacles,
                             sim_time_s=now_s,
                             carrying=c_flag,
+                            tick_index=tick,
+                            body_vx=body_vx_now,
+                            body_vy=body_vy_now,
+                            body_wz=freebase_nav._wz_lp,
+                            arm_raised=r_flag,
                         )
                         min_obs_clearance_m = min(min_obs_clearance_m, float(dec.min_clearance_m))
+                        min_safety_clearance_m = min(min_safety_clearance_m, float(dec.safety_clearance_m))
                         last_mppi_decision = dec
                         if dec.active:
                             used_mppi = True
                             avoidance_active_ticks += 1
                             if dec.mode == "CONTACT_STOP":
                                 contact_stop_ticks += 1
+                            if dec.mode == "FAIL_SAFE":
+                                if mppi_failsafe_since_s is None:
+                                    mppi_failsafe_since_s = now_s
+                                elif (now_s - mppi_failsafe_since_s) >= 1.5:
+                                    fsm.trigger_fail_safe("局部避障持续无安全可行解（MPPI FAIL_SAFE）", now_s)
+                            else:
+                                mppi_failsafe_since_s = None
                             if dec.mode != last_avoid_mode:
                                 print(
                                     f"[local_avoidance t={now_s:5.2f}s {fsm.state.value}] mode={dec.mode} "
-                                    f"gap={dec.min_clearance_m:.2f}m prim={dec.used_primitive}",
+                                    f"gap={dec.min_clearance_m:.2f}m safe={dec.safety_clearance_m:.2f}m "
+                                    f"feas={dec.feasible_count} prim={dec.used_primitive}",
                                     flush=True,
                                 )
                                 last_avoid_mode = dec.mode
@@ -810,8 +833,10 @@ def run_episode(
                                 body_vx_mps=body_vx_now,
                                 body_vy_mps=body_vy_now,
                                 force_stop=dec.force_stop,
+                                base_tilt_deg=base_tilt_deg,
                             )
                         else:
+                            mppi_failsafe_since_s = None
                             last_avoid_mode = "PASSTHROUGH"
                     if not used_mppi:
                         fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
@@ -1603,6 +1628,17 @@ def run_episode(
         elif transport_speeds_100hz:
             transport_max_speed_200ms = float(np.mean(transport_speeds_100hz))
 
+        def _yaw_stats_deg(yaws: List[float]) -> Tuple[float, float]:
+            if len(yaws) < 2:
+                return 0.0, 0.0
+            unw = np.unwrap(np.asarray(yaws, dtype=np.float64))
+            net_d = float(math.degrees(unw[-1] - unw[0]))
+            cum_d = float(math.degrees(np.sum(np.abs(np.diff(unw)))))
+            return round(net_d, 2), round(cum_d, 2)
+
+        tr_net_yaw_deg, tr_cum_yaw_deg = _yaw_stats_deg(transport_yaws_rad)
+        ret_net_yaw_deg, ret_cum_yaw_deg = _yaw_stats_deg(return_yaws_rad)
+
         offline_checks = {
             "reset_info": {
                 "seed": reset_info["seed"],
@@ -1615,6 +1651,10 @@ def run_episode(
             "transport_max_tilt_deg": round(offline_transport_max_tilt_deg, 2),
             "transport_max_speed_100hz_mps": round(transport_max_speed_100hz, 4),
             "transport_max_speed_200ms_mps": round(transport_max_speed_200ms, 4),
+            "transport_net_yaw_deg": tr_net_yaw_deg,
+            "transport_cum_abs_yaw_deg": tr_cum_yaw_deg,
+            "return_net_yaw_deg": ret_net_yaw_deg,
+            "return_cum_abs_yaw_deg": ret_cum_yaw_deg,
             "brake_trigger_count": int(freebase_nav.brake_trigger_count) if freebase_nav is not None else 0,
             "place_gt_inside": box_inside_gt,
             "place_gt_oob_m": round(box_oob_gt, 5),
@@ -1642,11 +1682,15 @@ def run_episode(
                     "min_obstacle_clearance_m": (
                         round(min_obs_clearance_m, 4) if min_obs_clearance_m < float("inf") else None
                     ),
+                    "min_safety_clearance_m": (
+                        round(min_safety_clearance_m, 4) if min_safety_clearance_m < float("inf") else None
+                    ),
                     "min_arm_fade_clearance_m": (
                         round(min_arm_fade_clearance_m, 4) if min_arm_fade_clearance_m < float("inf") else None
                     ),
                     "contact_stop_ticks": int(contact_stop_ticks),
                     "avoidance_active_ticks": int(avoidance_active_ticks),
+                    "infeasible_normal_cmd_count": int(local_avoid.infeasible_normal_cmd_count) if local_avoid is not None else 0,
                 }
             )
 

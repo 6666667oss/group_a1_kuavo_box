@@ -345,7 +345,7 @@ class FreebaseNavigator:
         """统一超速与倒车失控安全检查（普通导航与 MPPI 外部路径共享同一防线）。"""
         t_now = float(sim_time_s)
         if self.carrying:
-            if is_backing:
+            if self._back_only and is_backing:
                 self._overspeed_fast_since_s = None
                 if self._vx_fast_lp > 0.16:
                     self._trigger_emergency_brake(t_now, 0.35)
@@ -367,7 +367,11 @@ class FreebaseNavigator:
                 ):
                     self._trigger_emergency_brake(t_now, 0.25)
 
-                if min(self._vx_lp, self._vx_fast_lp) < -0.24:
+                if is_backing:
+                    # 主动受控倒退（如 MPPI BACK_CLEAR）允许步态短时纹波，仅低频倒速失控 <-0.28 m/s 时触发急刹
+                    if self._vx_lp < -0.28:
+                        self._trigger_emergency_brake(t_now, 0.35)
+                elif min(self._vx_lp, self._vx_fast_lp) < -0.24:
                     self._trigger_emergency_brake(t_now, 0.35)
         else:
             self._overspeed_fast_since_s = None
@@ -463,11 +467,15 @@ class FreebaseNavigator:
         else:
             vx_min_eff = self._vx_min
         bias_eff = self._turn_bias if is_pure_turn else self._arm_bias
-        vx_ff = bias_eff + self._vx_ff_gain * v_des
+        # 持箱倒退标定斜率高于前向（消除 v_des=-0.10 时因前向偏置导致 cmd_vx>0 反向前冲的物理失配，并加速 CLEAR_RACK 稳健离架）
+        is_carrying_rev = self.carrying and self.arm_obs_isolation and (v_des < 0.0)
+        ff_gain_eff = 0.72 if is_carrying_rev else self._vx_ff_gain
+        kv_eff = 0.55 if (is_carrying_rev and is_backing) else kv
+        vx_ff = bias_eff + ff_gain_eff * v_des
         vx_cmd_raw = float(
             np.clip(
                 vx_ff
-                + kv * (v_des - vx_fb)
+                + kv_eff * (v_des - vx_fb)
                 - self.overspeed_extra_kv * e_over
                 - (self.overspeed_lead_kd * dv_lead if not back_slip else 0.0),
                 vx_min_eff,

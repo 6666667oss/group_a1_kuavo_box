@@ -129,3 +129,14 @@ avoidance:
   static_hard_margin_m: 0.050
   dynamic_hard_margin_m: 0.080
   release_retreat_lateral_tol_m: 0.10
+  eval_interval_ticks: 4
+  rollout_substeps: 3
+  tau_v_carrying_s: 0.20
+  tau_wz_carrying_s: 0.16
+  tau_v_empty_s: 0.15
+  tau_wz_empty_s: 0.13
+  dynamic_crossing_window_s: 7.5
+  dynamic_stop_debounce_s: 0.25
+  contact_stop_min_hold_s: 0.40
+  contact_stop_clear_hold_s: 0.20
+  mode_min_hold_s: 0.30
