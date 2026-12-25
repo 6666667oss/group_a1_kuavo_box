@@ -1,0 +1,203 @@
+"""局部 MPPI 避障模块（移植自 RoboCup opl_dynamic_avoidance v2.1.0 核心底座）单元测试与自由浮动双足端到端测试。"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import yaml
+
+from control.local_mppi_avoidance import (
+    CircleObstacle,
+    LocalMPPIAvoidance,
+    StaticRectObstacle,
+    contact_cost_of,
+)
+from experiments.runner import EpisodeConfig, run_episode
+from interfaces import StandPose
+from planning.state_machine import TaskState
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_contact_cost_of_monotonic_and_flat_top() -> None:
+    """验证移植自 contact_cost.hpp 的碰障代价在时域内单调递减且支持 flat_top 模式。"""
+    c_now = contact_cost_of(0.1, horizon=2.88, stop_time=1.2, cost=1.0e6, flat_top=False)
+    c_mid = contact_cost_of(1.2, horizon=2.88, stop_time=1.2, cost=1.0e6, flat_top=False)
+    c_far = contact_cost_of(2.88, horizon=2.88, stop_time=1.2, cost=1.0e6, flat_top=False)
+    assert c_now > c_mid > c_far > 0.0
+    assert math.isclose(c_far, 1.0e5, rel_tol=1e-6)
+
+    cf_0 = contact_cost_of(0.2, horizon=2.88, stop_time=1.2, cost=1.0e6, flat_top=True)
+    cf_1 = contact_cost_of(1.2, horizon=2.88, stop_time=1.2, cost=1.0e6, flat_top=True)
+    cf_2 = contact_cost_of(2.04, horizon=2.88, stop_time=1.2, cost=1.0e6, flat_top=True)
+    assert math.isclose(cf_0, 1.0e6, rel_tol=1e-6)
+    assert math.isclose(cf_1, 1.0e6, rel_tol=1e-6)
+    assert cf_2 < cf_1
+
+
+def test_two_circle_carrying_footprint_clearance() -> None:
+    """验证持箱双圆包络会同时计入躯干圆与前伸蓝箱圆，空手与持箱净空差异符合几何预期。"""
+    la = LocalMPPIAvoidance()
+    # 机器人位于原点朝 +x，障碍物位于正前方 x=0.65 m、半径 0.14 m
+    pose = StandPose(x=0.0, y=0.0, yaw=0.0)
+    obs = [CircleObstacle(x=0.65, y=0.0, radius=0.14, is_dynamic=False)]
+
+    gap_empty = la.current_min_clearance(pose, obs, carrying=False)
+    gap_carry = la.current_min_clearance(pose, obs, carrying=True)
+
+    # 空手仅躯干：0.65 - (0.14 + 0.25) = 0.26 m
+    assert math.isclose(gap_empty, 0.26, abs_tol=1e-6)
+    # 持箱前伸蓝箱中心在 x=0.34：|0.34 - 0.65| - (0.14 + 0.24) = -0.07 m
+    assert gap_carry < 0.0
+    assert gap_carry < gap_empty
+
+
+def test_static_detour_subgoal_prefers_open_corridor() -> None:
+    """验证当静态障碍柱阻挡通道时，双切角绕行会避开料架一侧而选择开阔走廊侧并稳定锁存。"""
+    la = LocalMPPIAvoidance(
+        static_rects=[
+            StaticRectObstacle(1.20, 0.0, 0.25, 0.50, name="rack"),
+            StaticRectObstacle(0.0, -1.50, 0.45, 0.30, name="workbench"),
+        ]
+    )
+    la.reset()
+    pose = StandPose(x=0.42, y=-0.05, yaw=0.0)
+    target = StandPose(x=0.0, y=-0.98, yaw=-0.5 * math.pi)
+    obs = [CircleObstacle(x=0.44, y=-0.52, radius=0.14, is_dynamic=False)]
+
+    subgoal, guided = la._compute_detour_subgoal(pose, target, obs, carrying=True)
+    assert guided is True
+    assert subgoal.x < obs[0].x, f"应绕向开阔的 -x 走廊侧，实际 subgoal=({subgoal.x:.2f}, {subgoal.y:.2f})"
+
+    dec = la.compute_avoidance_cmd(pose, target, obs, sim_time_s=15.5, carrying=True)
+    assert dec.active is True
+    assert dec.force_stop is False
+    assert dec.mode == "MPPI_DETOUR"
+
+
+def test_dynamic_contact_stop_within_1_2s_window() -> None:
+    """验证动态障碍物在 1.2 s 前瞻窗口内横穿路径时触发 CONTACT_STOP，清空通道后平稳恢复。"""
+    la = LocalMPPIAvoidance()
+    la.reset()
+    pose = StandPose(x=0.0, y=0.0, yaw=-0.5 * math.pi)
+    target = StandPose(x=0.0, y=-1.0, yaw=-0.5 * math.pi)
+
+    # 动态行人正在前方 y=-0.45 m 处自左向右横穿，约 1 s 后经过正前方
+    obs_crossing = [
+        CircleObstacle(x=-0.30, y=-0.45, radius=0.14, vx=0.30, vy=0.0, is_dynamic=True, name="worker")
+    ]
+    dec_stop = la.compute_avoidance_cmd(pose, target, obs_crossing, sim_time_s=1.0, carrying=True)
+    assert dec_stop.active is True
+    assert dec_stop.force_stop is True
+    assert dec_stop.mode == "CONTACT_STOP"
+    assert dec_stop.v_des == 0.0 and dec_stop.vy_des == 0.0 and dec_stop.wz_des == 0.0
+
+    # 行人完全通过并远离至 x=+1.10 m，且超过驻留保持时间后解除停车
+    obs_clear = [
+        CircleObstacle(x=1.10, y=-0.45, radius=0.14, vx=0.30, vy=0.0, is_dynamic=True, name="worker")
+    ]
+    dec_go = la.compute_avoidance_cmd(pose, target, obs_clear, sim_time_s=2.0, carrying=True)
+    assert dec_go.force_stop is False
+    assert dec_go.mode != "CONTACT_STOP"
+
+
+def test_freebase_e2e_static_avoidance_zero_collision(tmp_path: Path) -> None:
+    """全真物理自由浮动双足 + 纯视觉 + 静态走廊障碍柱端到端绕障闭环，验证零碰撞且精准落箱。"""
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+
+    ep_cfg = EpisodeConfig(
+        trial_id=101,
+        seed=0,
+        run_set="demo",
+        fixed_baseline=True,
+        debug_gt=False,
+        assistance_mode="none",
+        record_video=False,
+        evidence_dir=tmp_path / "avoid_static_e2e",
+        physics_mode="freebase",
+        avoidance_mode="static",
+    )
+    outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg, repo_root=ROOT)
+    rec = outcome.record
+    checks = outcome.offline_checks
+
+    assert outcome.final_state == TaskState.DONE, f"static 避障未完成 DONE: {outcome.final_state}, note={rec.note}"
+    assert (rec.perception, rec.grasp, rec.transport, rec.place, rec.return_home) == ("SUCCESS",) * 5
+    assert checks["avoidance_mode"] == "static"
+    assert checks["avoidance_active_ticks"] > 100
+    assert checks["obstacle_collision_count"] == 0, f"发生碰撞: {checks['obstacle_collision_count']}"
+    assert checks["place_gt_inside"] is True
+    assert checks["place_gt_oob_m"] == 0.0
+
+
+def test_freebase_e2e_dynamic_avoidance_zero_collision(tmp_path: Path) -> None:
+    """全真物理自由浮动双足 + 纯视觉 + 动态横穿障碍端到端避让闭环，验证触发 1.2 s 停让且零碰撞。"""
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+
+    ep_cfg = EpisodeConfig(
+        trial_id=102,
+        seed=0,
+        run_set="demo",
+        fixed_baseline=True,
+        debug_gt=False,
+        assistance_mode="none",
+        record_video=False,
+        evidence_dir=tmp_path / "avoid_dynamic_e2e",
+        physics_mode="freebase",
+        avoidance_mode="dynamic",
+    )
+    outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg, repo_root=ROOT)
+    rec = outcome.record
+    checks = outcome.offline_checks
+
+    assert outcome.final_state == TaskState.DONE, f"dynamic 避障未完成 DONE: {outcome.final_state}, note={rec.note}"
+    assert (rec.perception, rec.grasp, rec.transport, rec.place, rec.return_home) == ("SUCCESS",) * 5
+    assert checks["avoidance_mode"] == "dynamic"
+    assert checks["avoidance_active_ticks"] > 100
+    assert checks["contact_stop_ticks"] > 0, "动态横穿障碍应触发 CONTACT_STOP 让行"
+    assert checks["obstacle_collision_count"] == 0, f"发生碰撞: {checks['obstacle_collision_count']}"
+    assert checks["place_gt_inside"] is True
+    assert checks["place_gt_oob_m"] == 0.0
+
+
+def test_path_visualizer_renders_to_mujoco_scene_without_affecting_head_cam() -> None:
+    """验证 MuJoCo 3D 全局/局部路径可视化可正常注入离屏场景，且不干扰 head_cam 原始像素。"""
+    import numpy as np
+    from scene.env import FactoryEnv
+    from scene.path_visualizer import PathVisData, rollout_velocity_xy
+
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+    env = FactoryEnv(xml_path=ROOT / scene_cfg["robot_model"]["xml_path"], scene_config=scene_cfg, control_config=ctrl_cfg)
+    env.load()
+    try:
+        env.reset(seed=0, run_set="demo", fixed_baseline=True)
+        head_before, _, _ = env.get_camera("head_cam")
+        plain_view = env.render_free_view(width=320, height=240, path_vis=None)
+
+        vis = PathVisData(
+            global_path_xy=[(0.40, 0.0), (0.0, -0.98)],
+            global_goal_xy=(0.0, -0.98),
+            detour_path_xy=[(0.40, 0.0), (-0.20, -0.25), (-0.40, -0.60), (0.0, -0.98)],
+            detour_waypoints_xy=[(-0.20, -0.25), (-0.40, -0.60)],
+            local_best_xy=rollout_velocity_xy(StandPose(0.40, 0.0, -1.5), 0.22, 0.0, 0.15),
+            local_candidates_xy=[
+                rollout_velocity_xy(StandPose(0.40, 0.0, -1.5), 0.22, 0.05, 0.25),
+                rollout_velocity_xy(StandPose(0.40, 0.0, -1.5), 0.22, -0.05, -0.10),
+            ],
+            trail_xy=[(0.0, 0.0), (0.40, 0.0)],
+            avoid_mode="MPPI_DETOUR",
+            robot_xy=(0.40, 0.0),
+        )
+        vis_view = env.render_free_view(width=320, height=240, path_vis=vis)
+        head_after, _, _ = env.get_camera("head_cam")
+
+        assert vis_view.shape == plain_view.shape
+        assert not np.array_equal(vis_view, plain_view), "叠加全局/局部路径后第三人称画面应可见明显变化"
+        assert np.array_equal(head_before, head_after), "路径可视化不应干扰 head_cam 视觉输入"
+    finally:
+        env.close()
+

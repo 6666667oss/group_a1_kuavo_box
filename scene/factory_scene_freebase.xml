@@ -162,6 +162,16 @@
             rgba="0.95 0.78 0.10 0.95"/>
     </body>
 
+    <!-- 可选局部避障演示障碍体（默认隐藏于地下远端，仅 --avoidance static/dynamic 时移入通道，具真实刚体碰撞） -->
+    <body name="corridor_obstacle" mocap="true" pos="10.0 10.0 -5.0">
+      <geom name="corridor_obstacle_geom" type="cylinder" pos="0 0 0.48" size="0.14 0.48"
+            contype="4" conaffinity="15" friction="0.8 0.02 0.01" rgba="0.92 0.36 0.10 1.0"/>
+      <geom name="corridor_obstacle_band" type="cylinder" pos="0 0 0.62" size="0.143 0.06"
+            contype="0" conaffinity="0" rgba="0.98 0.88 0.16 1.0"/>
+      <geom name="corridor_obstacle_top" type="sphere" pos="0 0 0.98" size="0.12"
+            contype="0" conaffinity="0" rgba="0.96 0.80 0.12 1.0"/>
+    </body>
+
     <!-- 纯视觉厂房与产线装饰（全部 contype=0/conaffinity=0，不影响物理、接触力与视觉分割） -->
     <include file="factory_decor.xml"/>
 

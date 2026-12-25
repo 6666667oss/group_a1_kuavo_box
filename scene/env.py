@@ -17,6 +17,7 @@ import numpy as np
 from control.amp_rl_controller import AMP_DEFAULT_JOINT_POS, KuavoAmpRLController
 from control.gait_controller import BipedalGaitController
 from interfaces import StandPose
+from scene.path_visualizer import PathVisData, draw_paths_to_mjv_scene
 
 DEFAULT_LEFT_ARM_JOINTS = (
     "zarm_l1_joint",
@@ -223,6 +224,9 @@ class FactoryEnv:
             self.amp_ctrl = None
 
         self._floor_geom_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+        obs_bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "corridor_obstacle")
+        self._corridor_obs_mocap_id = int(self.model.body_mocapid[obs_bid]) if obs_bid >= 0 else -1
+        self._corridor_obs_geom_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "corridor_obstacle_geom")
 
         self._left_qpos_adrs = [self._resolve_joint_adr(n) for n in self.left_arm_joint_names]
         self._right_qpos_adrs = [self._resolve_joint_adr(n) for n in self.right_arm_joint_names]
@@ -386,6 +390,7 @@ class FactoryEnv:
         """按随机种子或指定偏移完整复位场景并施加料架安全区校验。"""
         model, data = self._require_loaded()
         mujoco.mj_resetData(model, data)
+        self.hide_corridor_obstacle()
         self._apply_nominal_robot_pose()
 
         rack_cfg = self.scene_config.get("rack", {})
@@ -594,6 +599,32 @@ class FactoryEnv:
                 total += abs(float(fbuf[0]))
         return total
 
+    def set_corridor_obstacle_pose(self, x: float, y: float, z: float = 0.0) -> None:
+        """移动可选走廊避障演示障碍体（mocap body）到指定世界坐标。"""
+        _, data = self._require_loaded()
+        if self._corridor_obs_mocap_id >= 0:
+            data.mocap_pos[self._corridor_obs_mocap_id] = [float(x), float(y), float(z)]
+            data.mocap_quat[self._corridor_obs_mocap_id] = [1.0, 0.0, 0.0, 0.0]
+
+    def hide_corridor_obstacle(self) -> None:
+        """将可选走廊障碍体移至地下远端，保持默认无障碍基准 100% 不变。"""
+        if self.model is not None and self.data is not None and getattr(self, "_corridor_obs_mocap_id", -1) >= 0:
+            self.data.mocap_pos[self._corridor_obs_mocap_id] = [10.0, 10.0, -5.0]
+            self.data.mocap_quat[self._corridor_obs_mocap_id] = [1.0, 0.0, 0.0, 0.0]
+
+    def has_corridor_obstacle_collision(self) -> bool:
+        """检查当前物理步机器人或箱体是否与走廊避障演示障碍体发生真实刚体接触。"""
+        _, data = self._require_loaded()
+        gid = getattr(self, "_corridor_obs_geom_id", -1)
+        if gid < 0:
+            return False
+        for i in range(int(data.ncon)):
+            c = data.contact[i]
+            g1, g2 = int(c.geom1), int(c.geom2)
+            if (g1 == gid and g2 != self._floor_geom_id) or (g2 == gid and g1 != self._floor_geom_id):
+                return True
+        return False
+
     def step(self, ctrl: Optional[np.ndarray] = None, n_substeps: Optional[int] = None) -> float:
         """写入控制量（若提供）并推进一个上层控制周期，返回重置后相对仿真时间（s）。"""
         model, data = self._require_loaded()
@@ -650,8 +681,9 @@ class FactoryEnv:
         elevation: float = -24.0,
         width: int = 640,
         height: int = 480,
+        path_vis: Optional[PathVisData] = None,
     ) -> np.ndarray:
-        """渲染第三人称旁观视角 RGB 画面（仅用于可视化与演示录屏）。"""
+        """渲染第三人称旁观视角 RGB 画面（仅用于可视化与演示录屏，可选叠加全局/局部 3D 路径）。"""
         _, data = self._require_loaded()
         renderer = self._get_renderer(width=width, height=height)
         cam = mujoco.MjvCamera()
@@ -663,6 +695,8 @@ class FactoryEnv:
 
         renderer.disable_depth_rendering()
         renderer.update_scene(data, camera=cam)
+        if path_vis is not None:
+            draw_paths_to_mjv_scene(renderer.scene, path_vis, reset_scene=False)
         return renderer.render().copy()
 
     def _check_arm_obstacle_collision(self) -> bool:

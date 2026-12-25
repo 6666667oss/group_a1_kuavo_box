@@ -21,6 +21,7 @@ from control.dual_arm_ik import DualArmIK
 from control.freebase_navigator import FreebaseNavigator
 from control.gait_controller import BipedalGaitController
 from control.grasp_controller import GraspController
+from control.local_mppi_avoidance import AvoidanceDecision, CircleObstacle, LocalMPPIAvoidance, StaticRectObstacle
 from control.trajectory import DualArmTrajectory, quintic_interp
 from interfaces import BoxDetection, GraspFeedback, StandPose, TrialRecord
 from perception.box_detector import BoxDetector
@@ -30,6 +31,7 @@ from planning.grasp_points import rot_z
 from planning.stand_planner import check_box_in_target_zone, wrap_angle_rad
 from planning.state_machine import PlaceCheckInput, TaskState, TaskStateMachine
 from scene.env import FactoryEnv
+from scene.path_visualizer import PathVisData, draw_paths_to_mjv_scene, rollout_velocity_xy
 
 
 @dataclass
@@ -51,6 +53,7 @@ class EpisodeConfig:
     realtime_scale: float = 1.0
     hold_at_end_s: float = 5.0
     max_sim_time_s: float = 120.0
+    avoidance_mode: str = "none"
 
 
 _FREEBASE_Q_READY_14 = np.array(
@@ -165,6 +168,21 @@ def _annotate_video_frame(
     canvas[y0 : y0 + pip_h, x0 : x0 + pip_w] = head_bgr
     cv2.putText(canvas, "head_cam", (x0 + 6, y0 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
+    # 左上角绘制 3D 路径图例（对应 MuJoCo 地面彩色轨迹线）
+    leg_overlay = canvas.copy()
+    cv2.rectangle(leg_overlay, (8, 8), (222, 92), (18, 22, 28), -1)
+    cv2.addWeighted(leg_overlay, 0.68, canvas, 0.32, 0.0, canvas)
+    legend_items = [
+        ((255, 200, 20), "Global Path (Cyan)"),
+        ((76, 245, 30), "Local Path (Grn/Yel/Red)"),
+        ((216, 64, 255), "Detour Guide (Magenta)"),
+        ((235, 235, 240), "Walked Trail (White)"),
+    ]
+    for idx, (bgr, text) in enumerate(legend_items):
+        ly = 24 + idx * 19
+        cv2.line(canvas, (16, ly - 4), (34, ly - 4), bgr, 3)
+        cv2.putText(canvas, text, (42, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (240, 240, 240), 1)
+
     # 底部半透明状态条
     overlay = canvas.copy()
     cv2.rectangle(overlay, (0, h - 46), (w, h), (20, 24, 30), -1)
@@ -231,6 +249,7 @@ def run_episode(
 
         if viewer is not None:
             with viewer.lock():
+                viewer.user_scn.ngeom = 0
                 reset_info = env.reset(
                     seed=episode_cfg.seed,
                     run_set=episode_cfg.run_set,
@@ -283,6 +302,43 @@ def run_episode(
 
         detector = BoxDetector(control_config=ctrl_cfg, scene_config=scene_cfg)
         checker = PlaceChecker(scene_config=scene_cfg, control_config=ctrl_cfg)
+
+        avoidance_mode = str(episode_cfg.avoidance_mode or "none").lower()
+        local_avoid: Optional[LocalMPPIAvoidance] = None
+        corridor_obs_x, corridor_obs_y = 10.0, 10.0
+        corridor_obs_vx, corridor_obs_vy = 0.0, 0.0
+        corridor_obs_radius = 0.14
+        dyn_transport_started = False
+        dyn_return_started = False
+        obs_collision_count = 0
+        min_obs_clearance_m = float("inf")
+        contact_stop_ticks = 0
+        avoidance_active_ticks = 0
+        last_avoid_mode = "PASSTHROUGH"
+        walked_trail_xy: List[Tuple[float, float]] = [(float(home_pose.x), float(home_pose.y))]
+        stage_global_path_xy: List[Tuple[float, float]] = []
+        stage_global_goal_xy: Optional[Tuple[float, float]] = None
+        vis_state_key: Optional[TaskState] = None
+        last_mppi_decision: Optional[AvoidanceDecision] = None
+
+        if avoidance_mode in ("static", "dynamic"):
+            rack_pos = scene_cfg.get("rack", {}).get("position_world", [1.20, 0.0, 0.0])
+            wb_pos_cfg = scene_cfg.get("workbench", {}).get("position_world", [0.0, -1.50, 0.0])
+            local_avoid = LocalMPPIAvoidance(
+                static_rects=[
+                    StaticRectObstacle(float(rack_pos[0]), float(rack_pos[1]), 0.25, 0.50, name="rack"),
+                    StaticRectObstacle(float(wb_pos_cfg[0]), float(wb_pos_cfg[1]), 0.45, 0.30, name="workbench"),
+                ]
+            )
+            local_avoid.reset()
+            if avoidance_mode == "static":
+                corridor_obs_x, corridor_obs_y = 0.44, -0.52
+                env.set_corridor_obstacle_pose(corridor_obs_x, corridor_obs_y, 0.0)
+            else:
+                corridor_obs_x, corridor_obs_y = -1.05, -0.50
+                env.set_corridor_obstacle_pose(corridor_obs_x, corridor_obs_y, 0.0)
+        else:
+            env.hide_corridor_obstacle()
 
         dt_s = float(ctrl_cfg.get("simulation", {}).get("control_dt_s", 0.01))
         gaze_cfg = ctrl_cfg.get("head_gaze", {})
@@ -395,9 +451,78 @@ def run_episode(
             if not env.is_freebase:
                 env.set_head_ctrl(yaw=0.0, pitch=target_pitch)
 
+            # 1b. 可选走廊局部避障障碍物状态更新与真实碰撞监测
+            active_corridor_obstacles: List[CircleObstacle] = []
+            if avoidance_mode == "static":
+                corridor_obs_vx, corridor_obs_vy = 0.0, 0.0
+                env.set_corridor_obstacle_pose(corridor_obs_x, corridor_obs_y, 0.0)
+                active_corridor_obstacles.append(
+                    CircleObstacle(
+                        x=corridor_obs_x,
+                        y=corridor_obs_y,
+                        radius=corridor_obs_radius,
+                        vx=0.0,
+                        vy=0.0,
+                        is_dynamic=False,
+                        name="corridor_static_pillar",
+                    )
+                )
+            elif avoidance_mode == "dynamic":
+                if fsm.state == TaskState.TRANSPORT and not dyn_transport_started:
+                    dyn_transport_started = True
+                    corridor_obs_x, corridor_obs_y = -1.05, -0.50
+                if fsm.state == TaskState.RETURN_HOME and not dyn_return_started:
+                    dyn_return_started = True
+                    corridor_obs_x, corridor_obs_y = 0.90, -0.26
+
+                if dyn_return_started:
+                    if corridor_obs_x > -1.05:
+                        corridor_obs_vx = -0.28
+                        corridor_obs_x = max(-1.05, corridor_obs_x + corridor_obs_vx * dt_s)
+                    else:
+                        corridor_obs_vx = 0.0
+                elif dyn_transport_started:
+                    if corridor_obs_x < 0.95:
+                        corridor_obs_vx = 0.28
+                        corridor_obs_x = min(0.95, corridor_obs_x + corridor_obs_vx * dt_s)
+                    else:
+                        corridor_obs_vx = 0.0
+                else:
+                    corridor_obs_vx = 0.0
+                corridor_obs_vy = 0.0
+                env.set_corridor_obstacle_pose(corridor_obs_x, corridor_obs_y, 0.0)
+                active_corridor_obstacles.append(
+                    CircleObstacle(
+                        x=corridor_obs_x,
+                        y=corridor_obs_y,
+                        radius=corridor_obs_radius,
+                        vx=corridor_obs_vx,
+                        vy=corridor_obs_vy,
+                        is_dynamic=abs(corridor_obs_vx) > 1e-3 or abs(corridor_obs_vy) > 1e-3,
+                        name="corridor_dynamic_worker",
+                    )
+                )
+            if avoidance_mode != "none" and env.has_corridor_obstacle_collision():
+                obs_collision_count += 1
+
             # 2. 底座非阻塞控制与状态反馈
             fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
             fb_approach_arm_cmd: Optional[np.ndarray] = None
+            last_mppi_decision = None
+            planar_vx_body, planar_vy_body, planar_wz = 0.0, 0.0, 0.0
+            if math.hypot(cur_base.x - walked_trail_xy[-1][0], cur_base.y - walked_trail_xy[-1][1]) >= 0.06:
+                walked_trail_xy.append((float(cur_base.x), float(cur_base.y)))
+            if fsm.state != vis_state_key or (not stage_global_path_xy and cmd.base_target is not None and not cmd.stop_base):
+                vis_state_key = fsm.state
+                if cmd.base_target is not None and not cmd.stop_base:
+                    rem_wps = list(fsm.waypoints[fsm.waypoint_idx :]) if fsm.waypoints else [cmd.base_target]
+                    stage_global_path_xy = [(float(cur_base.x), float(cur_base.y))] + [
+                        (float(wp.x), float(wp.y)) for wp in rem_wps
+                    ]
+                    stage_global_goal_xy = (float(rem_wps[-1].x), float(rem_wps[-1].y))
+                else:
+                    stage_global_path_xy = []
+                    stage_global_goal_xy = None
             if env.is_freebase:
                 assert freebase_nav is not None
                 body_vx_now = float(rstate.get("base_body_vx", 0.0))
@@ -539,9 +664,49 @@ def run_episode(
                             smart_return=sm_ret,
                         )
                         last_waypoint = cmd.base_target
-                    fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
-                        cur_base, now_s, body_vx_mps=body_vx_now, body_vy_mps=body_vy_now
-                    )
+                    used_mppi = False
+                    if (
+                        local_avoid is not None
+                        and active_corridor_obstacles
+                        and fsm.state in (TaskState.TRANSPORT, TaskState.RETURN_HOME)
+                    ):
+                        dec = local_avoid.compute_avoidance_cmd(
+                            pose=cur_base,
+                            target=cmd.base_target,
+                            obstacles=active_corridor_obstacles,
+                            sim_time_s=now_s,
+                            carrying=c_flag,
+                        )
+                        min_obs_clearance_m = min(min_obs_clearance_m, float(dec.min_clearance_m))
+                        last_mppi_decision = dec
+                        if dec.active:
+                            used_mppi = True
+                            avoidance_active_ticks += 1
+                            if dec.mode == "CONTACT_STOP":
+                                contact_stop_ticks += 1
+                            if dec.mode != last_avoid_mode:
+                                print(
+                                    f"[local_avoidance t={now_s:5.2f}s {fsm.state.value}] mode={dec.mode} "
+                                    f"gap={dec.min_clearance_m:.2f}m prim={dec.used_primitive}",
+                                    flush=True,
+                                )
+                                last_avoid_mode = dec.mode
+                            fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.filter_external_velocity_cmd(
+                                v_des=dec.v_des,
+                                vy_des=dec.vy_des,
+                                wz_raw=dec.wz_des,
+                                current_pose=cur_base,
+                                sim_time_s=now_s,
+                                body_vx_mps=body_vx_now,
+                                body_vy_mps=body_vy_now,
+                                force_stop=dec.force_stop,
+                            )
+                        else:
+                            last_avoid_mode = "PASSTHROUGH"
+                    if not used_mppi:
+                        fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
+                            cur_base, now_s, body_vx_mps=body_vx_now, body_vy_mps=body_vy_now
+                        )
             else:
                 assert base_ctrl is not None and gait_ctrl is not None
                 if cmd.stop_base or cmd.base_target is None:
@@ -556,6 +721,33 @@ def run_episode(
                         base_ctrl.set_target(cmd.base_target, carrying=carrying_now)
                         last_waypoint = cmd.base_target
                     step_base = base_ctrl.compute_step_ctrl(cur_base, dt_s)
+                    if (
+                        local_avoid is not None
+                        and active_corridor_obstacles
+                        and fsm.state in (TaskState.TRANSPORT, TaskState.RETURN_HOME)
+                    ):
+                        dec_p = local_avoid.compute_avoidance_cmd(
+                            pose=cur_base,
+                            target=cmd.base_target,
+                            obstacles=active_corridor_obstacles,
+                            sim_time_s=now_s,
+                            carrying=carrying_now,
+                        )
+                        min_obs_clearance_m = min(min_obs_clearance_m, float(dec_p.min_clearance_m))
+                        last_mppi_decision = dec_p
+                        if dec_p.active:
+                            avoidance_active_ticks += 1
+                            if dec_p.mode == "CONTACT_STOP":
+                                contact_stop_ticks += 1
+                            last_avoid_mode = dec_p.mode
+                            if dec_p.force_stop:
+                                step_base = np.array([cur_base.x, cur_base.y, cur_base.yaw], dtype=np.float64)
+                            else:
+                                c_p, s_p = math.cos(cur_base.yaw), math.sin(cur_base.yaw)
+                                nx = cur_base.x + (dec_p.v_des * c_p - dec_p.vy_des * s_p) * dt_s
+                                ny = cur_base.y + (dec_p.v_des * s_p + dec_p.vy_des * c_p) * dt_s
+                                nyaw = wrap_angle_rad(cur_base.yaw + dec_p.wz_des * dt_s)
+                                step_base = np.array([nx, ny, nyaw], dtype=np.float64)
                     env.set_base_ctrl(step_base[0], step_base[1], step_base[2])
 
                 # 2b. 12-DOF 下肢无打滑步态规划与 6-DOF 腿部 IK 实时伺服
@@ -565,6 +757,7 @@ def run_episode(
                 cy, sy = math.cos(cur_base.yaw), math.sin(cur_base.yaw)
                 vx_body = cy * vx_w + sy * vy_w
                 vy_body = -sy * vx_w + cy * vy_w
+                planar_vx_body, planar_vy_body, planar_wz = vx_body, vy_body, wz
                 q_leg_l, q_leg_r = gait_ctrl.step(
                     vx_body=vx_body,
                     vy_body=vy_body,
@@ -1060,21 +1253,72 @@ def run_episode(
                     ]
                 )
 
-            if video_writer is not None and (tick % 4 == 0 or fsm.state in (TaskState.DONE, TaskState.FAIL_SAFE)):
-                third_rgb = env.render_free_view()
+            need_video_frame = video_writer is not None and (tick % 4 == 0 or fsm.state in (TaskState.DONE, TaskState.FAIL_SAFE))
+            need_viewer_sync = viewer is not None and (tick % 2 == 0 or fsm.state in (TaskState.DONE, TaskState.FAIL_SAFE))
+            cur_path_vis: Optional[PathVisData] = None
+            if need_video_frame or need_viewer_sync:
+                local_best_xy: List[Tuple[float, float]] = []
+                local_cands_xy: List[List[Tuple[float, float]]] = []
+                detour_wps_xy: List[Tuple[float, float]] = []
+                detour_path_xy: List[Tuple[float, float]] = []
+                vis_avoid_mode = "PASSTHROUGH"
+                if last_mppi_decision is not None and last_mppi_decision.active:
+                    vis_avoid_mode = last_mppi_decision.mode
+                    local_best_xy = list(last_mppi_decision.best_traj_xy)
+                    local_cands_xy = [list(c) for c in last_mppi_decision.candidate_trajs_xy]
+                    detour_wps_xy = list(last_mppi_decision.detour_waypoints_xy)
+                    if detour_wps_xy and cmd.base_target is not None:
+                        detour_path_xy = (
+                            [(float(cur_base.x), float(cur_base.y))]
+                            + detour_wps_xy
+                            + [(float(cmd.base_target.x), float(cmd.base_target.y))]
+                        )
+                elif cmd.base_target is not None and not cmd.stop_base:
+                    if env.is_freebase and fb_stance < 0.5:
+                        v_vis = float(rstate.get("base_body_vx", 0.0))
+                        vy_vis = float(rstate.get("base_body_vy", 0.0))
+                        local_best_xy = rollout_velocity_xy(cur_base, v_vis, vy_vis, fb_wz, horizon_s=1.4, steps=8)
+                    elif not env.is_freebase:
+                        local_best_xy = rollout_velocity_xy(
+                            cur_base, planar_vx_body, planar_vy_body, planar_wz, horizon_s=1.4, steps=8
+                        )
+                cur_path_vis = PathVisData(
+                    global_path_xy=list(stage_global_path_xy),
+                    global_goal_xy=stage_global_goal_xy,
+                    detour_path_xy=detour_path_xy,
+                    detour_waypoints_xy=detour_wps_xy,
+                    local_best_xy=local_best_xy,
+                    local_candidates_xy=local_cands_xy,
+                    trail_xy=list(walked_trail_xy),
+                    avoid_mode=vis_avoid_mode,
+                    robot_xy=(float(cur_base.x), float(cur_base.y)),
+                )
+
+            if need_video_frame:
+                assert video_writer is not None
+                third_rgb = env.render_free_view(path_vis=cur_path_vis)
                 if last_head_rgb is None or tick % 8 == 0:
                     last_head_rgb, _, _ = env.get_camera("head_cam")
+                extra_overlay = fsm.fail_reason if fsm.state == TaskState.FAIL_SAFE else ""
+                if (not extra_overlay) and avoidance_mode != "none":
+                    extra_overlay = (
+                        f"avoid={avoidance_mode} | mode={last_avoid_mode} | "
+                        f"obs_col={obs_collision_count} | stop_ticks={contact_stop_ticks}"
+                    )
                 frame_bgr = _annotate_video_frame(
                     third_rgb=third_rgb,
                     head_rgb=last_head_rgb,
                     state_name=fsm.state.value,
                     sim_time_s=now_s,
                     mode_label=f"{obs_source} | assist={assistance_mode}",
-                    extra_text=fsm.fail_reason if fsm.state == TaskState.FAIL_SAFE else "",
+                    extra_text=extra_overlay,
                 )
                 video_writer.write(frame_bgr)
 
-            if viewer is not None and (tick % 2 == 0 or fsm.state in (TaskState.DONE, TaskState.FAIL_SAFE)):
+            if need_viewer_sync:
+                assert viewer is not None and cur_path_vis is not None
+                with viewer.lock():
+                    draw_paths_to_mjv_scene(viewer.user_scn, cur_path_vis, reset_scene=True)
                 viewer.sync()
 
             if fsm.state in (TaskState.DONE, TaskState.FAIL_SAFE):
@@ -1226,6 +1470,18 @@ def run_episode(
             "max_base_tilt_deg": round(max_base_tilt_deg, 2),
             "mean_foot_ground_force_n": round(float(np.mean(foot_force_samples)), 1) if foot_force_samples else 0.0,
         }
+        if avoidance_mode != "none":
+            offline_checks.update(
+                {
+                    "avoidance_mode": avoidance_mode,
+                    "obstacle_collision_count": int(obs_collision_count),
+                    "min_obstacle_clearance_m": (
+                        round(min_obs_clearance_m, 4) if min_obs_clearance_m < float("inf") else None
+                    ),
+                    "contact_stop_ticks": int(contact_stop_ticks),
+                    "avoidance_active_ticks": int(avoidance_active_ticks),
+                }
+            )
 
         events_path: Optional[Path] = None
         if evidence_dir is not None:
@@ -1324,7 +1580,9 @@ def run_episode(
             viewer.sync()
             print(
                 "[live_viewer] 已启动 MuJoCo 3D 交互窗口（鼠标左键旋转、右键平移、滚轮缩放；"
-                "快捷键：R / Backspace 重新开始运动，Space / P 暂停/继续，Esc 或关窗退出；左侧 Camera 可切换 head_cam）",
+                "快捷键：R / Backspace 重新开始运动，Space / P 暂停/继续，Esc 或关窗退出；左侧 Camera 可切换 head_cam）\n"
+                "[path_vis] 地面 3D 路径颜色：青蓝=全局参考路径 | 亮绿/琥珀黄/亮红=局部预测路径(正常/让行/急停) | "
+                "品红=局部绕行切点引导 | 淡银白=历史实际轨迹",
                 flush=True,
             )
 

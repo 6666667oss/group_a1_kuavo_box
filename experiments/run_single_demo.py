@@ -33,6 +33,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="覆盖配置中的抓取辅助模式（none 纯物理 / gated_weld 门控辅助）",
     )
+    parser.add_argument(
+        "--avoidance",
+        choices=("none", "static", "dynamic"),
+        default="none",
+        help="局部 MPPI 避障演示模式（none 默认无障碍 / static 通道静态障碍绕行 / dynamic 动态行人穿行让行与1.2s碰人停车）",
+    )
     parser.add_argument("--record-video", action="store_true", help="保存第三人称+head_cam画中画演示视频 demo.mp4")
     parser.add_argument(
         "--viewer",
@@ -96,6 +102,7 @@ def main() -> None:
         live_viewer=bool(args.viewer),
         realtime_scale=float(args.speed),
         hold_at_end_s=float(args.hold_end),
+        avoidance_mode=str(args.avoidance),
     )
     outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg)
     rec = outcome.record

@@ -444,6 +444,73 @@ class FreebaseNavigator:
 
         return self._cmd_vx_filt, self._cmd_vy_filt, self._cmd_wz_filt, 0.0
 
+    def filter_external_velocity_cmd(
+        self,
+        v_des: float,
+        vy_des: float,
+        wz_raw: float,
+        current_pose: StandPose,
+        sim_time_s: float,
+        body_vx_mps: Optional[float] = None,
+        body_vy_mps: Optional[float] = None,
+        force_stop: bool = False,
+    ) -> Tuple[float, float, float, float]:
+        """将外部局部避障（MPPI）输出的期望速度经由双足三档前馈、速度阻尼与斜率限幅安全送入 AMP-RL。"""
+        dt = 0.01
+        if self._prev_t_s is not None and (sim_time_s - self._prev_t_s) > 1e-4:
+            dt = float(np.clip(float(sim_time_s) - self._prev_t_s, 0.002, 0.05))
+        vx_act = 0.0 if body_vx_mps is None else float(body_vx_mps)
+        vy_act = 0.0 if body_vy_mps is None else float(body_vy_mps)
+        self._prev_pose = current_pose
+        self._prev_t_s = float(sim_time_s)
+
+        a_vx = float(np.clip(dt / (0.10 + dt), 0.04, 0.25))
+        a_vy = float(np.clip(dt / (0.10 + dt), 0.04, 0.25))
+        a_fast = float(np.clip(dt / (0.025 + dt), 0.15, 0.45))
+        self._vx_lp = (1.0 - a_vx) * self._vx_lp + a_vx * vx_act
+        self._vy_lp = (1.0 - a_vy) * self._vy_lp + a_vy * vy_act
+        self._vx_fast_lp = (1.0 - a_fast) * self._vx_fast_lp + a_fast * vx_act
+
+        if force_stop:
+            self._in_tol_since_s = None
+            self._reached_stable = False
+            self._reset_cmd_filter()
+            return 0.0, 0.0, 0.0, 1.0
+
+        # 若处于异常急刹保护窗口内，维持立定
+        if float(sim_time_s) < self._brake_until_s:
+            self._reset_cmd_filter()
+            return 0.0, 0.0, 0.0, 1.0
+
+        kd_vy = 0.36 if self.carrying else 0.22
+        vy_cmd_raw = float(np.clip(vy_des - kd_vy * self._vy_lp, -0.22, 0.22))
+
+        is_pure_turn = abs(v_des) < 0.03 and abs(wz_raw) > 0.10
+        back_slip = self.carrying and (v_des >= 0.0) and min(self._vx_lp, self._vx_fast_lp) < -0.06
+        if back_slip:
+            kv = 0.85
+            vx_max_eff = max(0.28, self._vx_max)
+            vx_fb = self._vx_fast_lp if self._vx_fast_lp < self._vx_lp else self._vx_lp
+        else:
+            kv = 0.42
+            vx_max_eff = self._vx_max
+            vx_fb = self._vx_lp
+
+        bias_eff = self._turn_bias if is_pure_turn else self._arm_bias
+        vx_ff = bias_eff + self._vx_ff_gain * v_des
+        vx_cmd_raw = float(np.clip(vx_ff + kv * (v_des - vx_fb), self._vx_min, vx_max_eff))
+
+        if self._was_standing:
+            self._cmd_vx_filt = 0.5 * bias_eff if self.arm_raised else 0.0
+            self._cmd_vy_filt = 0.0
+            self._cmd_wz_filt = 0.0
+            self._was_standing = False
+
+        self._cmd_vx_filt = _slew_limit(self._cmd_vx_filt, vx_cmd_raw, (1.80 if back_slip else self.vx_slew_rps) * dt)
+        self._cmd_vy_filt = _slew_limit(self._cmd_vy_filt, vy_cmd_raw, self.vy_slew_rps * dt)
+        self._cmd_wz_filt = _slew_limit(self._cmd_wz_filt, wz_raw, self.wz_slew_rps * dt)
+        return self._cmd_vx_filt, self._cmd_vy_filt, self._cmd_wz_filt, 0.0
+
     def get_status(
         self,
         current_pose: StandPose,
