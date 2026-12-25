@@ -104,14 +104,11 @@ class StandPlanner:
 
     def _check_stand_feasibility(self, pose: StandPose, detection: BoxDetection) -> Tuple[bool, str]:
         """校验候选站位的躯干防碰、立柱净空、双臂可达性与退出空间。"""
-        # 1. 沿料架正面对向方向的躯干前后净空（默认料架法向朝 -X，面向朝 +X）
+        # 1. 沿料架正面对向方向的躯干前后净空（兼容西向 +X 与东向 -X 双向接近）
         fwd_x = math.cos(self.rack_facing_yaw)
         fwd_y = math.sin(self.rack_facing_yaw)
-        front_edge_proj = (
-            self.rack_front_edge_x * fwd_x + self.rack_pos[1] * fwd_y
-            if abs(fwd_x) > 0.5
-            else self.rack_pos[0] * fwd_x + self.rack_pos[1] * fwd_y - 0.30
-        )
+        rack_half_depth = abs(self.rack_pos[0] - self.rack_front_edge_x) if abs(fwd_x) > 0.5 else 0.20
+        front_edge_proj = (self.rack_pos[0] * fwd_x + self.rack_pos[1] * fwd_y) - rack_half_depth
         pose_proj = pose.x * fwd_x + pose.y * fwd_y
         if front_edge_proj - pose_proj < self.min_torso_rack_clearance:
             return False, f"躯干距料架前缘净空不足 ({front_edge_proj - pose_proj:.3f} m)"
@@ -217,20 +214,23 @@ class StandPlanner:
         )
 
     def plan_transport_waypoints(self, clear_pose: StandPose, wb_stand: StandPose) -> List[StandPose]:
-        """生成退架后转运到工作台的无碰撞平滑路径点（先对向过渡，再进位停稳）。"""
-        mid_pose = StandPose(x=wb_stand.x, y=wb_stand.y, yaw=clear_pose.yaw)
-        waypoints: List[StandPose] = []
-        if math.hypot(mid_pose.x - clear_pose.x, mid_pose.y - clear_pose.y) > 0.02:
-            waypoints.append(mid_pose)
-        waypoints.append(wb_stand)
-        return waypoints
+        """生成退架后经主物流通道前往工作台的无碰撞平滑路径点。
+
+        长距离转运时先在工作台正前方预对准点（退后 0.65 m）收正，再沿台面法向直进落位，
+        避免斜向大角度逼近时蹭碰工作台前角。
+        """
+        dist = math.hypot(wb_stand.x - clear_pose.x, wb_stand.y - clear_pose.y)
+        if dist > 1.8:
+            pre_dock = StandPose(
+                x=wb_stand.x - 0.75 * math.cos(wb_stand.yaw),
+                y=wb_stand.y - 0.75 * math.sin(wb_stand.yaw),
+                yaw=wb_stand.yaw,
+            )
+            return [pre_dock, wb_stand]
+        return [wb_stand]
 
     def plan_return_waypoints(self, from_pose: StandPose, home_pose: Optional[StandPose] = None) -> List[StandPose]:
-        """生成空手从工作台返回起点的安全路径点。"""
+        """生成空手从工作台返回起点的安全路径点（先退离台沿，再经主通道直返待命位）。"""
         home = self.home_pose if home_pose is None else home_pose
         retreat = self.plan_workbench_retreat_pose(from_pose)
-        waypoints = [retreat]
-        if math.hypot(home.x - retreat.x, home.y - retreat.y) > 0.02:
-            waypoints.append(StandPose(x=home.x, y=home.y, yaw=retreat.yaw))
-        waypoints.append(home)
-        return waypoints
+        return [retreat, home]

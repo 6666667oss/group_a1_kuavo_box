@@ -1,0 +1,96 @@
+<mujoco>
+  <!--
+    随机避障测试障碍物库（4 组可碰撞 mocap 刚体：2 组路中堆叠纸箱/周转盒 + 2 台静止工业轮式机器人 AMR）。
+    默认停放在地下 z=-10 m（关闭状态不影响基线测试）；启用时由 env.reset() 通过 mocap_pos/mocap_quat
+    随机放置到开阔物流通道 z=0.0 m，并参与完整物理碰撞（contype=4, conaffinity=15）。
+    全部外观避开高饱和红/蓝/绿，防止干扰三色料箱视觉分割。
+  -->
+  <worldbody>
+    <!-- 障碍物 1：木托盘 + 路中堆叠瓦楞纸箱（外廓约 0.72×0.64×0.74 m） -->
+    <body name="obs_box_stack_1" mocap="true" pos="0 0 -10">
+      <!-- 碰撞包络与主体 -->
+      <geom name="obs_box_stack_1_pal" type="box" pos="0 0 0.055" size="0.36 0.32 0.055"
+            contype="4" conaffinity="15" material="pallet_mat"/>
+      <geom name="obs_box_stack_1_c1" type="box" pos="-0.08 -0.04 0.28" size="0.24 0.22 0.17"
+            contype="4" conaffinity="15" material="carton_mat"/>
+      <geom name="obs_box_stack_1_c2" type="box" pos="0.22 0.05 0.22" size="0.11 0.17 0.11"
+            contype="4" conaffinity="15" rgba="0.46 0.49 0.52 1"/>
+      <geom name="obs_box_stack_1_c3" type="box" pos="-0.06 -0.02 0.58" size="0.18 0.16 0.13"
+            quat="0.985 0 0 0.174" contype="4" conaffinity="15" material="carton_mat"/>
+      <!-- 视觉细节：灰盒顶边与标签 -->
+      <geom name="obs_box_stack_1_c2_lid" type="box" pos="0.22 0.05 0.335" size="0.116 0.176 0.006"
+            contype="0" conaffinity="0" rgba="0.26 0.29 0.32 1"/>
+      <geom name="obs_box_stack_1_c2_lbl" type="box" pos="0.22 -0.122 0.23" size="0.042 0.002 0.020"
+            contype="0" conaffinity="0" rgba="0.93 0.93 0.90 1"/>
+    </body>
+
+    <!-- 障碍物 2：平板小推车/滑轮底座 + 双层堆叠灰箱与纸箱（外廓约 0.62×0.50×0.80 m） -->
+    <body name="obs_box_stack_2" mocap="true" pos="0 0 -10">
+      <geom name="obs_box_stack_2_deck" type="box" pos="0 0 0.09" size="0.31 0.25 0.025"
+            contype="4" conaffinity="15" rgba="0.25 0.28 0.32 1"/>
+      <geom name="obs_box_stack_2_tote1" type="box" pos="0 0 0.235" size="0.24 0.19 0.12"
+            contype="4" conaffinity="15" rgba="0.44 0.47 0.50 1"/>
+      <geom name="obs_box_stack_2_tote2" type="box" pos="-0.02 0.01 0.48" size="0.23 0.18 0.115"
+            contype="4" conaffinity="15" rgba="0.52 0.55 0.58 1"/>
+      <geom name="obs_box_stack_2_top" type="box" pos="0.02 -0.01 0.695" size="0.17 0.14 0.10"
+            quat="0.991 0 0 -0.131" contype="4" conaffinity="15" material="carton_mat"/>
+      <!-- 视觉细节：4 只万向脚轮、箱体加强沿与推车扶手 -->
+      <geom name="obs_box_stack_2_w1" type="cylinder" pos="0.24 0.19 0.035" size="0.035 0.016" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.16 0.17 0.19 1"/>
+      <geom name="obs_box_stack_2_w2" type="cylinder" pos="0.24 -0.19 0.035" size="0.035 0.016" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.16 0.17 0.19 1"/>
+      <geom name="obs_box_stack_2_w3" type="cylinder" pos="-0.24 0.19 0.035" size="0.035 0.016" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.16 0.17 0.19 1"/>
+      <geom name="obs_box_stack_2_w4" type="cylinder" pos="-0.24 -0.19 0.035" size="0.035 0.016" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.16 0.17 0.19 1"/>
+      <geom name="obs_box_stack_2_rim1" type="box" pos="0 0 0.352" size="0.248 0.198 0.010" contype="0" conaffinity="0" rgba="0.28 0.31 0.35 1"/>
+      <geom name="obs_box_stack_2_rim2" type="box" pos="-0.02 0.01 0.592" size="0.238 0.188 0.010" contype="0" conaffinity="0" rgba="0.28 0.31 0.35 1"/>
+      <geom name="obs_box_stack_2_h_l" type="cylinder" pos="-0.30 0.21 0.46" size="0.014 0.36" contype="0" conaffinity="0" rgba="0.78 0.58 0.18 1"/>
+      <geom name="obs_box_stack_2_h_r" type="cylinder" pos="-0.30 -0.21 0.46" size="0.014 0.36" contype="0" conaffinity="0" rgba="0.78 0.58 0.18 1"/>
+      <geom name="obs_box_stack_2_h_t" type="cylinder" pos="-0.30 0.00 0.82" size="0.015 0.22" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.22 0.24 0.27 1"/>
+    </body>
+
+    <!-- 障碍物 3：静止工业轮式搬运机器人 AMR-01（背负载货平台 + 纸箱 + 激光雷达，外廓约 0.70×0.52×0.66 m） -->
+    <body name="obs_wheeled_robot_1" mocap="true" pos="0 0 -10">
+      <!-- 碰撞底盘与顶部载物 -->
+      <geom name="obs_amr1_chassis" type="box" pos="0 0 0.16" size="0.34 0.24 0.11"
+            contype="4" conaffinity="15" rgba="0.74 0.76 0.78 1"/>
+      <geom name="obs_amr1_cargo" type="box" pos="-0.02 0 0.43" size="0.20 0.17 0.12"
+            contype="4" conaffinity="15" material="carton_mat"/>
+      <!-- 视觉细节：深灰下围裙 / 琥珀色灯带 / 4 轮毂 / 前后激光雷达 / 顶升托盘 / 天线 -->
+      <geom name="obs_amr1_skirt"  type="box" pos="0 0 0.085" size="0.352 0.252 0.042" contype="0" conaffinity="0" rgba="0.20 0.23 0.26 1"/>
+      <geom name="obs_amr1_led"    type="box" pos="0 0 0.132" size="0.354 0.254 0.009" contype="0" conaffinity="0" rgba="0.90 0.66 0.18 1"/>
+      <geom name="obs_amr1_deck"   type="box" pos="0 0 0.290" size="0.27 0.21 0.016"   contype="0" conaffinity="0" rgba="0.26 0.29 0.33 1"/>
+      <geom name="obs_amr1_lidar_f" type="cylinder" pos="0.32 0.0 0.17" size="0.042 0.032" contype="0" conaffinity="0" rgba="0.12 0.13 0.15 1"/>
+      <geom name="obs_amr1_lidar_r" type="cylinder" pos="-0.32 0.0 0.17" size="0.042 0.032" contype="0" conaffinity="0" rgba="0.12 0.13 0.15 1"/>
+      <geom name="obs_amr1_whl_fl" type="cylinder" pos="0.20 0.255 0.075" size="0.075 0.024" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.14 0.15 0.16 1"/>
+      <geom name="obs_amr1_whl_fr" type="cylinder" pos="0.20 -0.255 0.075" size="0.075 0.024" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.14 0.15 0.16 1"/>
+      <geom name="obs_amr1_whl_rl" type="cylinder" pos="-0.20 0.255 0.075" size="0.075 0.024" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.14 0.15 0.16 1"/>
+      <geom name="obs_amr1_whl_rr" type="cylinder" pos="-0.20 -0.255 0.075" size="0.075 0.024" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.14 0.15 0.16 1"/>
+      <geom name="obs_amr1_hub_fl" type="cylinder" pos="0.20 0.278 0.075" size="0.035 0.006" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.62 0.65 0.68 1"/>
+      <geom name="obs_amr1_hub_fr" type="cylinder" pos="0.20 -0.278 0.075" size="0.035 0.006" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.62 0.65 0.68 1"/>
+      <geom name="obs_amr1_hub_rl" type="cylinder" pos="-0.20 0.278 0.075" size="0.035 0.006" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.62 0.65 0.68 1"/>
+      <geom name="obs_amr1_hub_rr" type="cylinder" pos="-0.20 -0.278 0.075" size="0.035 0.006" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.62 0.65 0.68 1"/>
+      <geom name="obs_amr1_ant"    type="cylinder" pos="-0.26 0.16 0.45" size="0.007 0.18" contype="0" conaffinity="0" rgba="0.20 0.22 0.25 1"/>
+    </body>
+
+    <!-- 障碍物 4：静止轮式巡检机器人 AMR-02（差速底盘 + 传感器立柱 + 顶置 3D 雷达，高约 1.06 m） -->
+    <body name="obs_wheeled_robot_2" mocap="true" pos="0 0 -10">
+      <geom name="obs_amr2_chassis" type="box" pos="0 0 0.15" size="0.29 0.22 0.10"
+            contype="4" conaffinity="15" rgba="0.30 0.34 0.38 1"/>
+      <geom name="obs_amr2_mast" type="box" pos="-0.06 0 0.62" size="0.055 0.055 0.37"
+            contype="4" conaffinity="15" rgba="0.66 0.69 0.72 1"/>
+      <!-- 视觉细节：顶壳、防撞条、4 轮、前雷达、顶部云台相机与 3D 激光雷达 -->
+      <geom name="obs_amr2_cap"   type="box" pos="0 0 0.255" size="0.26 0.20 0.012" contype="0" conaffinity="0" rgba="0.76 0.78 0.80 1"/>
+      <geom name="obs_amr2_led"   type="box" pos="0 0 0.125" size="0.302 0.232 0.010" contype="0" conaffinity="0" rgba="0.88 0.64 0.18 1"/>
+      <geom name="obs_amr2_lidar_f" type="cylinder" pos="0.27 0 0.15" size="0.038 0.028" contype="0" conaffinity="0" rgba="0.12 0.13 0.15 1"/>
+      <geom name="obs_amr2_head"  type="box" pos="-0.02 0 0.96" size="0.09 0.12 0.045" contype="0" conaffinity="0" rgba="0.22 0.25 0.28 1"/>
+      <geom name="obs_amr2_lens"  type="box" pos="0.072 0 0.96" size="0.006 0.09 0.022" contype="0" conaffinity="0" rgba="0.10 0.11 0.13 1"/>
+      <geom name="obs_amr2_3d_lidar" type="cylinder" pos="-0.05 0 1.04" size="0.048 0.038" contype="0" conaffinity="0" rgba="0.14 0.16 0.18 1"/>
+      <geom name="obs_amr2_whl_fl" type="cylinder" pos="0.17 0.232 0.070" size="0.070 0.022" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.14 0.15 0.16 1"/>
+      <geom name="obs_amr2_whl_fr" type="cylinder" pos="0.17 -0.232 0.070" size="0.070 0.022" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.14 0.15 0.16 1"/>
+      <geom name="obs_amr2_whl_rl" type="cylinder" pos="-0.17 0.232 0.070" size="0.070 0.022" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.14 0.15 0.16 1"/>
+      <geom name="obs_amr2_whl_rr" type="cylinder" pos="-0.17 -0.232 0.070" size="0.070 0.022" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.14 0.15 0.16 1"/>
+      <geom name="obs_amr2_hub_fl" type="cylinder" pos="0.17 0.252 0.070" size="0.032 0.006" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.62 0.65 0.68 1"/>
+      <geom name="obs_amr2_hub_fr" type="cylinder" pos="0.17 -0.252 0.070" size="0.032 0.006" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.62 0.65 0.68 1"/>
+      <geom name="obs_amr2_hub_rl" type="cylinder" pos="-0.17 0.252 0.070" size="0.032 0.006" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.62 0.65 0.68 1"/>
+      <geom name="obs_amr2_hub_rr" type="cylinder" pos="-0.17 -0.252 0.070" size="0.032 0.006" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.62 0.65 0.68 1"/>
+    </body>
+  </worldbody>
+</mujoco>

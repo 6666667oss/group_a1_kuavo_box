@@ -5,44 +5,89 @@
   -->
   <compiler angle="radian" autolimits="true" meshdir="../robots/kuavo/meshes/" texturedir="assets"/>
   <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" solver="Newton" iterations="60"/>
+  <visual>
+    <headlight ambient="0.32 0.32 0.34" diffuse="0.16 0.16 0.16" specular="0.03 0.03 0.03"/>
+  </visual>
 
   <include file="../robots/kuavo/kuavo_s45_planar.xml"/>
+  <include file="factory_obstacles.xml"/>
 
   <asset>
-    <texture type="skybox" builtin="gradient" rgb1="0.88 0.91 0.96" rgb2="0.65 0.72 0.80" width="256" height="256"/>
-    <texture name="floor_tex" type="2d" builtin="checker" rgb1="0.86 0.87 0.89" rgb2="0.78 0.80 0.83" width="256" height="256"/>
-    <material name="floor_mat" texture="floor_tex" texrepeat="12 12" reflectance="0.05"/>
-    <!-- 厂房/标识装饰纹理（scene/assets 下 PNG，可由 generate_assets.py 重新生成） -->
+    <texture type="skybox" builtin="gradient" rgb1="0.92 0.94 0.97" rgb2="0.76 0.80 0.85" width="256" height="256"/>
+    <texture name="floor_tex" type="2d" file="floor_epoxy.png"/>
+    <material name="floor_mat" texture="floor_tex" texrepeat="10 10" reflectance="0.0" specular="0.03" shininess="0.05"/>
+    <!-- 厂房、工业道具与极简工位标识纹理（scene/assets 下 PNG，可由 generate_assets.py 重新生成） -->
     <texture name="wall_tex" type="2d" file="wall_panel.png"/>
     <texture name="hazard_tex" type="2d" file="hazard_stripe.png"/>
-    <texture name="sign_a1_tex" type="2d" file="sign_a1_cell.png"/>
+    <texture name="carton_tex" type="2d" file="carton_box.png"/>
+    <texture name="pallet_tex" type="2d" file="pallet_wood.png"/>
+    <texture name="bench_top_tex" type="2d" file="bench_top.png"/>
+    <texture name="belt_tex" type="2d" file="conveyor_belt.png"/>
     <texture name="sign_rack_tex" type="2d" file="sign_rack.png"/>
+    <texture name="sign_rack_02_tex" type="2d" file="sign_rack_02.png"/>
+    <texture name="sign_rack_03_tex" type="2d" file="sign_rack_03.png"/>
+    <texture name="sign_rack_04_tex" type="2d" file="sign_rack_04.png"/>
     <texture name="sign_bench_tex" type="2d" file="sign_bench.png"/>
-    <texture name="sign_conveyor_tex" type="2d" file="sign_conveyor.png"/>
-    <material name="wall_mat" texture="wall_tex" texrepeat="4 2" reflectance="0.02"/>
+    <texture name="sign_bench_02_tex" type="2d" file="sign_bench_02.png"/>
+    <material name="wall_mat" texture="wall_tex" texrepeat="8 2" reflectance="0.01"/>
     <material name="hazard_mat" texture="hazard_tex" texrepeat="2 1"/>
-    <material name="sign_a1_mat" texture="sign_a1_tex" texrepeat="1 1"/>
+    <material name="carton_mat" texture="carton_tex" texrepeat="1 1" specular="0.04"/>
+    <material name="pallet_mat" texture="pallet_tex" texrepeat="1 1" specular="0.04"/>
+    <material name="bench_top_mat" texture="bench_top_tex" texrepeat="1 1" specular="0.08"/>
+    <material name="belt_mat" texture="belt_tex" texrepeat="4 1" specular="0.10"/>
     <material name="sign_rack_mat" texture="sign_rack_tex" texrepeat="1 1"/>
+    <material name="sign_rack_02_mat" texture="sign_rack_02_tex" texrepeat="1 1"/>
+    <material name="sign_rack_03_mat" texture="sign_rack_03_tex" texrepeat="1 1"/>
+    <material name="sign_rack_04_mat" texture="sign_rack_04_tex" texrepeat="1 1"/>
     <material name="sign_bench_mat" texture="sign_bench_tex" texrepeat="1 1"/>
-    <material name="sign_conveyor_mat" texture="sign_conveyor_tex" texrepeat="1 1"/>
+    <material name="sign_bench_02_mat" texture="sign_bench_02_tex" texrepeat="1 1"/>
   </asset>
 
   <worldbody>
-    <light pos="0.5 -0.5 3.5" dir="0 0 -1" diffuse="0.95 0.95 0.95" specular="0.2 0.2 0.2"/>
-    <light pos="-1.0 0.5 2.4" dir="0.6 -0.2 -0.8" diffuse="0.55 0.55 0.55" castshadow="false"/>
-    <geom name="floor" type="plane" size="6 6 0.1" material="floor_mat" contype="2" conaffinity="2"/>
+    <!-- 6 组带距离衰减的均匀工业高棚照明（3×2 网格覆盖 12m × 10m 全车间，明亮均匀且不色偏） -->
+    <light pos="0.4 -1.0 3.40"  dir="0 0 -1" diffuse="0.44 0.44 0.45" specular="0.04 0.04 0.04" attenuation="0.8 0.06 0.03"/>
+    <light pos="-2.4 1.2 3.40"  dir="0 0 -1" diffuse="0.38 0.38 0.39" specular="0.03 0.03 0.03" attenuation="0.8 0.06 0.03" castshadow="false"/>
+    <light pos="3.8 1.2 3.40"   dir="0 0 -1" diffuse="0.38 0.38 0.39" specular="0.03 0.03 0.03" attenuation="0.8 0.06 0.03" castshadow="false"/>
+    <light pos="-2.4 -3.6 3.40" dir="0 0 -1" diffuse="0.38 0.38 0.39" specular="0.03 0.03 0.03" attenuation="0.8 0.06 0.03" castshadow="false"/>
+    <light pos="3.4 -3.6 3.40"  dir="0 0 -1" diffuse="0.36 0.36 0.37" specular="0.03 0.03 0.03" attenuation="0.8 0.06 0.03" castshadow="false"/>
+    <light pos="2.2 -1.0 3.40"  dir="0 0 -1" diffuse="0.34 0.34 0.35" specular="0.03 0.03 0.03" attenuation="0.8 0.06 0.03" castshadow="false"/>
+    <geom name="floor" type="plane" size="12 12 0.1" material="floor_mat" contype="2" conaffinity="2"/>
 
-    <!-- 两层原料架：中心 (1.20, 0.0, 0.0)，深 0.40 m (x∈[1.00, 1.40])，宽 1.00 m (y∈[-0.50, 0.50]) -->
+    <!-- 统一规格双面可接近取箱货架排（4 联：R-01~R-04，均高 0.82 m、深 0.40 m、宽 1.00 m，东西双向开放） -->
     <body name="rack" pos="1.20 0.0 0.0">
-      <!-- 4 根立柱：高 0.82 m（取箱层上方开放，无遮挡） -->
       <geom name="rack_post_fl" type="box" pos="-0.18 0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
       <geom name="rack_post_fr" type="box" pos="-0.18 -0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
       <geom name="rack_post_bl" type="box" pos="0.18 0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
       <geom name="rack_post_br" type="box" pos="0.18 -0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
-      <!-- 第 1 层存储层板：顶面 z=0.35 m -->
       <geom name="rack_lower_shelf" type="box" pos="0.0 0.0 0.33" size="0.20 0.50 0.02" rgba="0.48 0.50 0.54 1"/>
-      <!-- 第 2 层取箱层板：顶面 z=0.82 m -->
       <geom name="rack_pick_shelf" type="box" pos="0.0 0.0 0.80" size="0.20 0.50 0.02"
+            friction="1.0 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.56 0.58 0.62 1"/>
+    </body>
+    <body name="rack_2" pos="1.20 1.20 0.0">
+      <geom name="rack_2_post_fl" type="box" pos="-0.18 0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_2_post_fr" type="box" pos="-0.18 -0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_2_post_bl" type="box" pos="0.18 0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_2_post_br" type="box" pos="0.18 -0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_2_lower_shelf" type="box" pos="0.0 0.0 0.33" size="0.20 0.50 0.02" rgba="0.48 0.50 0.54 1"/>
+      <geom name="rack_2_pick_shelf" type="box" pos="0.0 0.0 0.80" size="0.20 0.50 0.02"
+            friction="1.0 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.56 0.58 0.62 1"/>
+    </body>
+    <body name="rack_3" pos="1.20 2.40 0.0">
+      <geom name="rack_3_post_fl" type="box" pos="-0.18 0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_3_post_fr" type="box" pos="-0.18 -0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_3_post_bl" type="box" pos="0.18 0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_3_post_br" type="box" pos="0.18 -0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_3_lower_shelf" type="box" pos="0.0 0.0 0.33" size="0.20 0.50 0.02" rgba="0.48 0.50 0.54 1"/>
+      <geom name="rack_3_pick_shelf" type="box" pos="0.0 0.0 0.80" size="0.20 0.50 0.02"
+            friction="1.0 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.56 0.58 0.62 1"/>
+    </body>
+    <body name="rack_4" pos="1.20 -1.20 0.0">
+      <geom name="rack_4_post_fl" type="box" pos="-0.18 0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_4_post_fr" type="box" pos="-0.18 -0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_4_post_bl" type="box" pos="0.18 0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_4_post_br" type="box" pos="0.18 -0.48 0.41" size="0.02 0.02 0.41" rgba="0.32 0.34 0.38 1"/>
+      <geom name="rack_4_lower_shelf" type="box" pos="0.0 0.0 0.33" size="0.20 0.50 0.02" rgba="0.48 0.50 0.54 1"/>
+      <geom name="rack_4_pick_shelf" type="box" pos="0.0 0.0 0.80" size="0.20 0.50 0.02"
             friction="1.0 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.56 0.58 0.62 1"/>
     </body>
 
@@ -142,19 +187,35 @@
             contype="0" conaffinity="0" rgba="0.88 0.36 0.12 1.0"/>
     </body>
 
-    <!-- 目标工作台：中心 (0.0, -1.50, 0.0)，顶面 z=0.80 m，宽 0.90 m (X)，深 0.60 m (Y∈[-1.80, -1.20]) -->
-    <body name="workbench" pos="0.0 -1.50 0.0">
+    <!-- 目标工作台 1（南侧产线工位 ST-01）：中心 (-1.60, -3.80, 0.0)，顶面 z=0.80 m -->
+    <body name="workbench" pos="-1.60 -3.80 0.0">
       <geom name="workbench_top_geom" type="box" pos="0.0 0.0 0.78" size="0.45 0.30 0.02"
-            friction="1.2 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" rgba="0.58 0.52 0.45 1"/>
-      <geom name="wb_leg_fl" type="box" pos="-0.40 0.25 0.38" size="0.025 0.025 0.38" rgba="0.35 0.35 0.38 1"/>
-      <geom name="wb_leg_fr" type="box" pos="0.40 0.25 0.38" size="0.025 0.025 0.38" rgba="0.35 0.35 0.38 1"/>
-      <geom name="wb_leg_bl" type="box" pos="-0.40 -0.25 0.38" size="0.025 0.025 0.38" rgba="0.35 0.35 0.38 1"/>
-      <geom name="wb_leg_br" type="box" pos="0.40 -0.25 0.38" size="0.025 0.025 0.38" rgba="0.35 0.35 0.38 1"/>
-      <!-- 醒目黄色目标放置框（0.46 m × 0.36 m）：对应目标朝向 -pi/2（Y_box=0.34 沿 X_world, X_box=0.24 沿 Y_world） -->
+            friction="1.2 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" material="bench_top_mat"/>
+      <geom name="wb_leg_fl" type="box" pos="-0.40 0.25 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
+      <geom name="wb_leg_fr" type="box" pos="0.40 0.25 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
+      <geom name="wb_leg_bl" type="box" pos="-0.40 -0.25 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
+      <geom name="wb_leg_br" type="box" pos="0.40 -0.25 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
       <geom name="target_zone_marker"
             type="box"
             pos="0.0 0.0 0.801"
             size="0.23 0.18 0.001"
+            contype="0"
+            conaffinity="0"
+            rgba="0.95 0.78 0.10 0.95"/>
+    </body>
+
+    <!-- 目标工作台 2（东侧转运/复核终点 ST-02）：中心 (4.15, 0.20, 0.0)，顶面 z=0.80 m -->
+    <body name="workbench_east" pos="4.15 0.20 0.0">
+      <geom name="workbench_east_top_geom" type="box" pos="0.0 0.0 0.78" size="0.30 0.45 0.02"
+            friction="1.2 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" material="bench_top_mat"/>
+      <geom name="wb_east_leg_fl" type="box" pos="-0.25 0.40 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
+      <geom name="wb_east_leg_fr" type="box" pos="-0.25 -0.40 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
+      <geom name="wb_east_leg_bl" type="box" pos="0.25 0.40 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
+      <geom name="wb_east_leg_br" type="box" pos="0.25 -0.40 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
+      <geom name="target_zone_marker_east"
+            type="box"
+            pos="0.0 0.0 0.801"
+            size="0.18 0.23 0.001"
             contype="0"
             conaffinity="0"
             rgba="0.95 0.78 0.10 0.95"/>

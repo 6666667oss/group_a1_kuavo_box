@@ -35,6 +35,8 @@ class BoxDetector:
 
         box_cfg = self.scene_config.get("blue_box", {})
         self.nominal_box_size = np.array(box_cfg.get("size_m", [0.34, 0.24, 0.18]), dtype=np.float64)
+        self.target_color: str = str(perc_cfg.get("target_color", box_cfg.get("active_color", "auto"))).lower()
+        self.last_detected_color: str = "blue"
 
         self.last_debug_info: Dict[str, Any] = {}
 
@@ -51,23 +53,58 @@ class BoxDetector:
             camera_id=str(camera_id),
         )
 
-    def segment_blue_mask(self, rgb: np.ndarray) -> np.ndarray:
-        """RGB -> HSV 蓝色分割、开闭运算去噪并保留最大连通域。"""
-        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-        raw_mask = cv2.inRange(hsv, self.hsv_lower, self.hsv_upper)
+    def _clean_largest_blob(self, raw_mask: np.ndarray) -> tuple[np.ndarray, int]:
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
         cleaned = cv2.morphologyEx(raw_mask, cv2.MORPH_OPEN, kernel)
         cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel)
 
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
         if num_labels <= 1:
-            return np.zeros_like(cleaned)
+            return np.zeros_like(cleaned), 0
 
         areas = stats[1:, cv2.CC_STAT_AREA]
-        best_label = int(np.argmax(areas)) + 1
+        best_idx = int(np.argmax(areas))
+        best_label = best_idx + 1
         out_mask = np.zeros_like(cleaned)
         out_mask[labels == best_label] = 255
-        return out_mask
+        return out_mask, int(areas[best_idx])
+
+    def _raw_mask_for_color(self, hsv: np.ndarray, color: str) -> np.ndarray:
+        c = color.lower()
+        if c == "blue":
+            return cv2.inRange(hsv, self.hsv_lower, self.hsv_upper)
+        if c == "red":
+            m1 = cv2.inRange(hsv, np.array([0, 130, 60], dtype=np.uint8), np.array([10, 255, 255], dtype=np.uint8))
+            m2 = cv2.inRange(hsv, np.array([168, 130, 60], dtype=np.uint8), np.array([180, 255, 255], dtype=np.uint8))
+            return cv2.bitwise_or(m1, m2)
+        if c == "green":
+            return cv2.inRange(hsv, np.array([42, 120, 50], dtype=np.uint8), np.array([86, 255, 255], dtype=np.uint8))
+        raise ValueError(f"不支持的分割颜色: {color}")
+
+    def segment_color_mask(self, rgb: np.ndarray, target_color: Optional[str] = None) -> np.ndarray:
+        """RGB -> HSV 多色周转箱分割（支持 blue / red / green / auto），保留最大连通域。"""
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        mode = (target_color or self.target_color or "auto").lower()
+        if mode in ("blue", "red", "green"):
+            mask, _ = self._clean_largest_blob(self._raw_mask_for_color(hsv, mode))
+            self.last_detected_color = mode
+            return mask
+
+        best_mask = np.zeros(rgb.shape[:2], dtype=np.uint8)
+        best_area = 0
+        best_color = "blue"
+        for cname in ("blue", "red", "green"):
+            m, area = self._clean_largest_blob(self._raw_mask_for_color(hsv, cname))
+            if area > best_area:
+                best_area = area
+                best_mask = m
+                best_color = cname
+        self.last_detected_color = best_color
+        return best_mask
+
+    def segment_blue_mask(self, rgb: np.ndarray) -> np.ndarray:
+        """兼容接口：按当前目标颜色（默认 auto 支持红/蓝/绿）分割周转箱掩膜。"""
+        return self.segment_color_mask(rgb, self.target_color)
 
     def detect(
         self,
