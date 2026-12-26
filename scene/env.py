@@ -185,6 +185,9 @@ class FactoryEnv:
         self._lidar_rng: np.random.Generator = np.random.default_rng(0)
         self._palm_geom_ids: set[int] = set()
         self._obstacle_geom_ids: set[int] = set()
+        self._corridor_obs_mocap_id: int = -1
+        self._corridor_obs_geom_id: int = -1
+        self._random_obs_geom_ids: set[int] = set()
         self._init_box_z_m: float = 0.0
         self.active_box_color: str = "blue"
         self.active_rack_id: str = "R-01"
@@ -256,6 +259,13 @@ class FactoryEnv:
         obs_bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "corridor_obstacle")
         self._corridor_obs_mocap_id = int(self.model.body_mocapid[obs_bid]) if obs_bid >= 0 else -1
         self._corridor_obs_geom_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "corridor_obstacle_geom")
+        self._random_obs_geom_ids = set()
+        for spec in self.scene_config.get("obstacles", {}).get("pool", []):
+            rbid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, str(spec.get("body", "")))
+            if rbid >= 0:
+                for gid in range(int(self.model.ngeom)):
+                    if int(self.model.geom_bodyid[gid]) == rbid and int(self.model.geom_contype[gid]) > 0:
+                        self._random_obs_geom_ids.add(gid)
 
         self._left_qpos_adrs = [self._resolve_joint_adr(n) for n in self.left_arm_joint_names]
         self._right_qpos_adrs = [self._resolve_joint_adr(n) for n in self.right_arm_joint_names]
@@ -922,6 +932,25 @@ class FactoryEnv:
             c = data.contact[i]
             g1, g2 = int(c.geom1), int(c.geom2)
             if (g1 == gid and g2 != self._floor_geom_id) or (g2 == gid and g1 != self._floor_geom_id):
+                return True
+        return False
+
+    def has_any_obstacle_collision(self) -> bool:
+        """检查当前物理步机器人或箱体是否与任意走廊障碍体（mocap 演示柱或随机纸箱堆/AMR）发生真实刚体接触。"""
+        _, data = self._require_loaded()
+        obs_gids = set(getattr(self, "_random_obs_geom_ids", set()))
+        cid = getattr(self, "_corridor_obs_geom_id", -1)
+        if cid >= 0:
+            obs_gids.add(cid)
+        if not obs_gids:
+            return False
+        for i in range(int(data.ncon)):
+            c = data.contact[i]
+            g1, g2 = int(c.geom1), int(c.geom2)
+            # 忽略障碍物与地面接触，以及同一障碍物内部多几何体自接触
+            if g1 in obs_gids and g2 != self._floor_geom_id and g2 not in obs_gids:
+                return True
+            if g2 in obs_gids and g1 != self._floor_geom_id and g1 not in obs_gids:
                 return True
         return False
 

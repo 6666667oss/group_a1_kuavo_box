@@ -260,3 +260,77 @@ def test_kuavo4pro_head_lidar_scan_and_obstacle_tracker() -> None:
         env.close()
 
 
+def test_global_grid_planner_cross_aisle_and_lidar_replan() -> None:
+    """验证 2D 栅格 A* 全局规划器跨料架绕行南通道、避开南侧输送线，并支持激光雷达静态障碍重规划。"""
+    from planning.global_planner import GlobalGridPlanner
+
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    planner = GlobalGridPlanner.from_scene_config(scene_cfg)
+
+    # 1. 西通道 (S-02) 到东工位 (ST-02)：必须经南横向通道 (y∈[-3.3, -2.0]) 绕过中央料架排且不穿南侧输送线
+    wps = planner.plan_path(
+        start=StandPose(-1.60, 2.00, 0.0),
+        goal=StandPose(3.63, 0.20, 0.0),
+        carrying=True,
+        pre_dock_dist_m=0.65,
+    )
+    assert len(wps) >= 3, f"跨通道路径应包含南通道拐点与台前预对准点，实际: {wps}"
+    assert any(wp.y < -1.85 for wp in wps), f"未绕行南横向通道: {wps}"
+    assert all(wp.y > -3.55 for wp in wps), f"路径误入南侧输送线禁区: {wps}"
+    assert math.hypot(wps[-1].x - 3.63, wps[-1].y - 0.20) < 1e-6
+
+    # 2. 激光雷达感知到走廊正中大尺寸静态堆叠箱后，触发阻断判定并生成无碰撞绕行路径
+    p_start = StandPose(-1.60, 1.50, -0.5 * math.pi)
+    p_goal = StandPose(-1.60, -2.60, -0.5 * math.pi)
+    static_obs = [CircleObstacle(x=-1.60, y=-0.40, radius=0.46, is_dynamic=False, name="lidar_box_stack")]
+    assert planner.is_segment_blocked((p_start.x, p_start.y), (p_goal.x, p_goal.y), carrying=True, lidar_obstacles=static_obs)
+    replan_wps = planner.plan_path(p_start, p_goal, carrying=True, lidar_obstacles=static_obs)
+    assert len(replan_wps) >= 2
+    assert any(abs(wp.x - (-1.60)) > 0.55 for wp in replan_wps), f"全局 A* 未绕开雷达静态障碍: {replan_wps}"
+
+    # 3. 动态障碍物交由局部 MPPI 避让，不污染静态全局规划栅格
+    dyn_obs = [CircleObstacle(x=-1.60, y=-0.40, radius=0.15, vx=0.28, is_dynamic=True, name="lidar_dyn")]
+    assert not planner.is_segment_blocked((p_start.x, p_start.y), (p_goal.x, p_goal.y), carrying=True, lidar_obstacles=dyn_obs)
+
+
+def test_freebase_e2e_random_scene_with_lidar_and_global_planner() -> None:
+    """验证扩建车间多起点/多料架/红箱/跨通道工位与随机刚体障碍物全链路闭环（纯视觉+纯激光雷达+A*+MPPI，0 碰撞）。"""
+    scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
+    ctrl_cfg = yaml.safe_load((ROOT / "configs" / "control_freebase_config.yaml").read_text(encoding="utf-8"))
+
+    outcome = run_episode(
+        scene_config=scene_cfg,
+        control_config=ctrl_cfg,
+        episode_cfg=EpisodeConfig(
+            trial_id=903,
+            seed=5,
+            run_set="dev",
+            fixed_baseline=False,
+            physics_mode="freebase",
+            start_id="S-03",
+            rack_id="R-04",
+            box_color="red",
+            goal_id="ST-01",
+            num_obstacles=2,
+            avoidance_mode="none",
+        ),
+        repo_root=ROOT,
+    )
+    assert outcome.final_state == TaskState.DONE, f"跨通道随机障碍场景未完成: {outcome.record.note}"
+    assert outcome.record.perception == "SUCCESS"
+    assert outcome.record.grasp == "SUCCESS"
+    assert outcome.record.transport == "SUCCESS"
+    assert outcome.record.place == "SUCCESS"
+    assert outcome.record.return_home == "SUCCESS"
+    assert outcome.offline_checks["place_gt_inside"] is True
+    assert outcome.offline_checks["reset_info"]["active_rack_id"] == "R-04"
+    assert outcome.offline_checks["reset_info"]["active_box_color"] == "red"
+    assert outcome.offline_checks["reset_info"]["active_approach_side"] == "east"
+    assert outcome.offline_checks["reset_info"]["active_obstacles_count"] == 2
+    assert outcome.offline_checks["avoidance_sensor"] == "head_lidar_livox_mid360"
+    assert outcome.offline_checks["lidar_scans_count"] > 100
+    assert outcome.offline_checks["avoidance_active_ticks"] > 0
+    assert outcome.offline_checks["obstacle_collision_count"] == 0
+
+
+

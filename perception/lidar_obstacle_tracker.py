@@ -27,25 +27,29 @@ from interfaces import StandPose
 class LidarTrackerConfig:
     """头部 Livox Mid-360 点云聚类与多帧跟踪参数。"""
 
-    z_min_m: float = 0.15
+    z_min_m: float = 0.06
     z_max_m: float = 1.55
-    workcell_x_bounds: Tuple[float, float] = (-2.95, 3.60)
-    workcell_y_bounds: Tuple[float, float] = (-3.45, 2.35)
+    workcell_x_bounds: Tuple[float, float] = (-3.25, 4.95)
+    workcell_y_bounds: Tuple[float, float] = (-3.38, 3.10)
     static_rect_pad_m: float = 0.09         # 已知料架/工作台外扩掩膜裕量
-    cluster_eps_m: float = 0.24             # 欧氏聚类邻域阈值
+    cluster_eps_m: float = 0.34             # 欧氏聚类邻域阈值（覆盖 0.72×0.64 m 托盘纸箱堆与轮式 AMR）
     min_cluster_pts: int = 3                # 有效障碍最少命中点数
     min_radius_m: float = 0.15              # 最小障碍半径下限（含 1 cm 雷达单侧估距安全裕量）
-    max_radius_m: float = 0.28
+    max_radius_m: float = 0.58              # 支持大尺寸堆叠纸箱与轮式搬运机器人外包半径
     default_radius_m: float = 0.15
-    arc_center_comp_ratio: float = 0.56     # 单侧圆弧质心沿射线后推补偿系数
-    assoc_gate_m: float = 0.38              # 帧间关联门限
+    arc_center_comp_ratio: float = 0.54     # 单侧迎光面质心沿射线后推补偿系数
+    assoc_gate_m: float = 0.45              # 帧间关联门限
     pos_alpha: float = 0.58                 # 位置平滑系数（抑制转头视角变化引起的质心抖动）
     vel_alpha: float = 0.38                 # 速度指数平滑系数
     max_speed_mps: float = 1.60
-    dyn_enter_speed_mps: float = 0.15       # 判定为动态障碍的速度阈值（高于静态柱质心抖动）
-    dyn_exit_speed_mps: float = 0.06        # 退出动态状态的迟滞阈值
+    dyn_enter_speed_mps: float = 0.18       # 判定为动态障碍的速度阈值（高于静态障碍视角变化引起的质心漂移）
+    dyn_exit_speed_mps: float = 0.07        # 退出动态状态的迟滞阈值
     dyn_confirm_scans: int = 3              # 连续满足帧数（0.3 s）后确认动态状态
-    max_coast_s: float = 0.45               # 短暂遮挡下的航迹外推保持时长
+    dyn_min_disp_compact_m: float = 0.065   # 紧凑障碍（r<=0.22m，如动态柱）确认运动的滑窗最小净位移
+    dyn_min_disp_wide_m: float = 0.30       # 宽体障碍（r>0.22m，如托盘纸箱堆/AMR）确认运动的滑窗最小净位移
+    dyn_window_s: float = 0.90              # 滑窗位移统计时长（抑制静态大矩形物体因视角旋转产生的瞬时质心漂移）
+    max_coast_s: float = 0.50               # 动态目标短暂遮挡下的航迹外推保持时长
+    static_persist_s: float = 6.0           # 已确认静态障碍（如矮纸箱堆/AMR）在绕行遮挡期间的局部记忆时长
 
 
 @dataclass
@@ -61,6 +65,7 @@ class _LidarTrack:
     static_streak: int = 0
     last_seen_s: float = 0.0
     hits: int = 1
+    history: List[Tuple[float, float, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -222,18 +227,26 @@ class LidarObstacleTracker:
             u_ray = ray / ray_norm
             u_perp = np.array([-u_ray[1], u_ray[0]], dtype=np.float64)
 
-            # 估算迎光弦宽：按垂直射线方向投影极差，并补偿单侧圆弧质心前偏
+            # 估算迎光弦宽与沿射线深度跨度：兼容细圆柱与大尺寸矩形托盘纸箱/轮式 AMR
             lat_proj = (c_xy - mean_xy) @ u_perp
+            ray_proj = (c_xy - mean_xy) @ u_ray
             chord_w = float(np.max(lat_proj) - np.min(lat_proj))
+            depth_w = float(np.max(ray_proj) - np.min(ray_proj))
+            # 宽体障碍（如 0.72×0.64 m 托盘或轮式 AMR）以对角外接半径估计，避免漏估底盘边角导致擦碰
+            geom_r = 0.5 * math.hypot(chord_w, max(depth_w, 0.55 * chord_w if chord_w > 0.34 else 0.0)) + 0.02
             est_r = float(
                 np.clip(
-                    max(0.5 * chord_w + 0.015, self.cfg.default_radius_m),
+                    max(geom_r, self.cfg.default_radius_m),
                     self.cfg.min_radius_m,
                     self.cfg.max_radius_m,
                 )
             )
-            # 按最近点到质心的深度特征自适应后推圆心
-            center_xy = mean_xy + (self.cfg.arc_center_comp_ratio * est_r) * u_ray
+            # 仅对宽体多面物体（如托盘/AMR）按超出弧深的顶面深度减弱补偿，紧凑圆柱保持全额单侧弧补偿
+            if est_r <= 0.22:
+                comp_shift = self.cfg.arc_center_comp_ratio * est_r
+            else:
+                comp_shift = max(0.0, self.cfg.arc_center_comp_ratio * est_r - 0.42 * max(0.0, depth_w - 0.12))
+            center_xy = mean_xy + comp_shift * u_ray
             detections.append((float(center_xy[0]), float(center_xy[1]), est_r))
 
         return detections
@@ -291,12 +304,27 @@ class LidarObstacleTracker:
                     tr.vy = (1.0 - av) * tr.vy + av * inst_vy
 
                 spd_filt = math.hypot(tr.vx, tr.vy)
-                if spd_filt >= self.cfg.dyn_enter_speed_mps:
+                # 滑窗净位移核验：防止静止宽体托盘纸箱/AMR 因机器人绕行视角切换导致的质心漂移被误判为动态障碍
+                tr.history.append((t_now, mx, my))
+                cutoff_t = t_now - self.cfg.dyn_window_s
+                while len(tr.history) > 2 and tr.history[0][0] < cutoff_t:
+                    tr.history.pop(0)
+                t0_h, x0_h, y0_h = tr.history[0]
+                dt_h = max(t_now - t0_h, 1e-3)
+                win_disp = math.hypot(mx - x0_h, my - y0_h)
+                win_spd = win_disp / dt_h
+                min_disp_req = (
+                    self.cfg.dyn_min_disp_wide_m if tr.radius > 0.22 else self.cfg.dyn_min_disp_compact_m
+                )
+                enter_spd_req = (
+                    max(self.cfg.dyn_enter_speed_mps, 0.22) if tr.radius > 0.22 else self.cfg.dyn_enter_speed_mps
+                )
+                if spd_filt >= enter_spd_req and win_spd >= enter_spd_req * 0.85 and win_disp >= min_disp_req:
                     tr.dyn_streak += 1
                     tr.static_streak = 0
                     if tr.dyn_streak >= self.cfg.dyn_confirm_scans:
                         tr.is_dynamic = True
-                elif spd_filt <= self.cfg.dyn_exit_speed_mps:
+                elif spd_filt <= self.cfg.dyn_exit_speed_mps or win_spd <= self.cfg.dyn_exit_speed_mps * 1.3:
                     tr.static_streak += 1
                     tr.dyn_streak = 0
                     if tr.static_streak >= self.cfg.dyn_confirm_scans:
@@ -305,7 +333,11 @@ class LidarObstacleTracker:
             ap = self.cfg.pos_alpha
             tr.x = (1.0 - ap) * tr.x + ap * mx
             tr.y = (1.0 - ap) * tr.y + ap * my
-            tr.radius = 0.65 * tr.radius + 0.35 * mr
+            # 视角靠近时允许半径快速放大以覆盖完整底盘，短暂半遮挡时缓慢衰减防止半径骤缩
+            if mr >= tr.radius:
+                tr.radius = 0.45 * tr.radius + 0.55 * mr
+            else:
+                tr.radius = 0.90 * tr.radius + 0.10 * mr
             tr.last_seen_s = t_now
             tr.hits += 1
 
@@ -320,12 +352,19 @@ class LidarObstacleTracker:
                     y=my,
                     radius=mr,
                     last_seen_s=t_now,
+                    history=[(t_now, mx, my)],
                 )
             )
             self._next_id += 1
 
-        # 淘汰超时航迹
-        self._tracks = [tr for tr in self._tracks if (t_now - tr.last_seen_s) <= self.cfg.max_coast_s]
+        # 淘汰超时航迹（已确认的静态障碍保留较长局部记忆，防止绕行经过矮纸箱/AMR 旁时因短暂遮挡遗忘）
+        kept_tracks: List[_LidarTrack] = []
+        for tr in self._tracks:
+            age = t_now - tr.last_seen_s
+            ttl = self.cfg.max_coast_s if (tr.is_dynamic or tr.hits < 2) else self.cfg.static_persist_s
+            if age <= ttl:
+                kept_tracks.append(tr)
+        self._tracks = kept_tracks
         self._last_scan_time_s = t_now
 
         result = LidarPerceptionResult(
@@ -344,7 +383,8 @@ class LidarObstacleTracker:
         out: List[CircleObstacle] = []
         for tr in self._tracks:
             dt = max(0.0, t_now - tr.last_seen_s)
-            if dt > self.cfg.max_coast_s:
+            ttl = self.cfg.max_coast_s if (tr.is_dynamic or tr.hits < 2) else self.cfg.static_persist_s
+            if dt > ttl:
                 continue
             vx = tr.vx if tr.is_dynamic else 0.0
             vy = tr.vy if tr.is_dynamic else 0.0
