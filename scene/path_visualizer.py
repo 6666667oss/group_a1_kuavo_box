@@ -308,10 +308,10 @@ def draw_paths_to_mjv_scene(
         _add_flat_disc(scn, wx, wy, z=0.0090, radius=0.040, half_height=0.0008, rgba=COLOR_DETOUR_HALO, emission=0.30)
         _add_flat_disc(scn, wx, wy, z=0.0104, radius=0.015, half_height=0.0011, rgba=COLOR_DETOUR_CORE, emission=0.38)
 
-    # 3. 局部最优预测路径：RoboCup 金黄色高亮扁平带 + 精致方向箭头（让行亮橙 / 急停警示红）
-    if vis.avoid_mode == "CONTACT_STOP":
+    # 3. 局部最优预测路径：RoboCup 金黄色高亮扁平带 + 精致方向箭头（让行/脱困亮橙 / 急停警示红）
+    if vis.avoid_mode in ("CONTACT_STOP", "FAIL_SAFE"):
         local_rgba = COLOR_LOCAL_STOP
-    elif vis.avoid_mode == "MPPI_YIELD":
+    elif vis.avoid_mode in ("MPPI_YIELD", "RECOVERY"):
         local_rgba = COLOR_LOCAL_YIELD
     else:
         local_rgba = COLOR_LOCAL_OPTIMAL
@@ -338,7 +338,7 @@ def draw_paths_to_mjv_scene(
             arrow_start = (float(p_end[0]) - 0.015 * ux, float(p_end[1]) - 0.015 * uy)
             arrow_end = (float(p_end[0]) + 0.095 * ux, float(p_end[1]) + 0.095 * uy)
             _add_flat_arrow(scn, arrow_start, arrow_end, z=0.015, width=0.012, rgba=local_rgba, emission=0.44)
-    elif vis.avoid_mode == "CONTACT_STOP" and vis.robot_xy is not None:
+    elif vis.avoid_mode in ("CONTACT_STOP", "FAIL_SAFE") and vis.robot_xy is not None:
         rx, ry = float(vis.robot_xy[0]), float(vis.robot_xy[1])
         _add_flat_disc(scn, rx, ry, z=0.010, radius=0.28, half_height=0.0010, rgba=COLOR_LOCAL_STOP_HALO, emission=0.34)
         _add_flat_disc(scn, rx, ry, z=0.012, radius=0.068, half_height=0.0014, rgba=COLOR_LOCAL_STOP, emission=0.44)

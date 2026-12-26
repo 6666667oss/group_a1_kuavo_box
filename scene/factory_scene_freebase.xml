@@ -9,7 +9,7 @@
     - 机身刚体碰撞体(躯干/大小腿/上下臂/头): contype=8, conaffinity=1 (绝不自碰撞，与地面及料架/工作台全碰撞)
   -->
   <compiler angle="radian" autolimits="true" meshdir="../robots/kuavo/meshes/" texturedir="assets"/>
-  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" solver="Newton" iterations="60"/>
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" solver="Newton" iterations="60" noslip_iterations="2"/>
   <visual>
     <headlight ambient="0.32 0.32 0.34" diffuse="0.16 0.16 0.16" specular="0.03 0.03 0.03"/>
   </visual>

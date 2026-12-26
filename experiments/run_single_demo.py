@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import random
 from pathlib import Path
 
 import yaml
@@ -21,18 +22,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--config", type=Path, default=None, help="场景配置文件路径（默认随 --physics-mode 自动选用）")
     parser.add_argument("--control-config", type=Path, default=None, help="控制配置文件路径（默认随 --physics-mode 自动选用）")
-    parser.add_argument("--seed", type=int, default=0, help="随机种子（固定位默认 0）")
-    parser.add_argument("--fixed-baseline", action="store_true", help="使用固定基准箱位（零扰动）")
+    parser.add_argument("--seed", type=int, default=None, help="随机种子（默认每次自动随机；传具体整数可复现）")
+    parser.add_argument("--fixed-baseline", action="store_true", help="使用固定基准箱位（零扰动、无随机障碍）")
     parser.add_argument("--dx", type=float, default=None, help="确定性自定义箱体 X 偏移 (m)")
     parser.add_argument("--dy", type=float, default=None, help="确定性自定义箱体 Y 偏移 (m)")
     parser.add_argument("--dyaw", type=float, default=None, help="确定性自定义箱体偏航角偏移 (deg)")
-    parser.add_argument("--rack-id", type=str, default=None, help="指定料箱所在货架（R-01~R-04；未指定且非固定位时按 seed 随机）")
-    parser.add_argument("--box-color", choices=("red", "blue", "green"), default=None, help="指定料箱颜色（未指定且非固定位时按 seed 随机）")
-    parser.add_argument("--start-id", type=str, default=None, help="指定机器人初始待机位（S-01~S-04）")
-    parser.add_argument("--goal-id", type=str, default=None, help="指定目标放箱工位（ST-01 / ST-02）")
-    parser.add_argument("--random-start", action="store_true", help="在东西通道自由空间内连续随机选择初始起点")
-    parser.add_argument("--random-goal", action="store_true", help="在 ST-01 / ST-02 中随机选择目标终点")
-    parser.add_argument("--obstacles", type=int, default=None, help="通道中随机摆放的障碍物数量（0~4，含堆叠纸箱与静止轮式机器人；非固定位默认随机 2~4 个）")
+    parser.add_argument("--rack-id", type=str, default=None, help="指定料箱所在货架（R-01~R-04；默认随机）")
+    parser.add_argument("--box-color", choices=("red", "blue", "green"), default=None, help="指定料箱颜色（默认随机）")
+    parser.add_argument("--start-id", type=str, default=None, help="指定机器人初始待机位（S-01~S-04；默认通道连续随机）")
+    parser.add_argument("--goal-id", type=str, default=None, help="指定目标放箱工位（ST-01 / ST-02；默认随机）")
+    parser.add_argument("--random-start", action="store_true", help="兼容参数（默认已开启连续随机起点）")
+    parser.add_argument("--random-goal", action="store_true", help="兼容参数（默认已开启随机终点）")
+    parser.add_argument("--obstacles", type=int, default=None, help="随机静态障碍物数量（0~4，默认自动随机 2~4 个，不含动态行人）")
     parser.add_argument("--debug-gt", action="store_true", help="开发模式：允许使用仿真真值（禁止用于正式验收）")
     parser.add_argument(
         "--assistance",
@@ -44,7 +45,7 @@ def parse_args() -> argparse.Namespace:
         "--avoidance",
         choices=("none", "static", "dynamic"),
         default="none",
-        help="局部 MPPI 避障演示模式（none 默认无障碍 / static 通道静态障碍绕行 / dynamic 动态行人穿行让行与1.2s碰人停车）",
+        help="额外走廊演示柱模式（默认 none：仅启用随机静态障碍纯激光雷达避障，不含动态行人）",
     )
     parser.add_argument("--record-video", action="store_true", help="保存第三人称+head_cam画中画演示视频 demo.mp4")
     parser.add_argument(
@@ -56,8 +57,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--hold-end",
         type=float,
-        default=5.0,
-        help="任务结束后窗口停留秒数（默认 5.0 s；设为 -1 表示一直保留直到手动关闭）",
+        default=None,
+        help="任务结束后窗口停留秒数（--viewer 模式默认 -1 一直保留，无窗口模式默认 0）",
     )
     parser.add_argument("--no-plot-curves", action="store_true", help="跳过自动生成 control_curves.png 诊断图")
     parser.add_argument(
@@ -95,11 +96,22 @@ def main() -> None:
     scene_cfg = yaml.safe_load(scene_cfg_path.read_text(encoding="utf-8"))
     ctrl_cfg = yaml.safe_load(ctrl_cfg_path.read_text(encoding="utf-8"))
 
+    use_fixed = bool(args.fixed_baseline)
+    seed_val = int(args.seed) if args.seed is not None else (0 if use_fixed else random.randint(1, 99999))
+    rand_start = (not use_fixed) and (args.start_id is None)
+    rand_goal = (not use_fixed) and (args.goal_id is None)
+    hold_end_s = float(args.hold_end) if args.hold_end is not None else (-1.0 if args.viewer else 0.0)
+    print(
+        f"[run_single_demo] seed={seed_val} | fixed_baseline={use_fixed} | "
+        f"random_start={rand_start} | random_goal={rand_goal} | avoidance={args.avoidance}",
+        flush=True,
+    )
+
     ep_cfg = EpisodeConfig(
         trial_id=1,
-        seed=int(args.seed),
+        seed=seed_val,
         run_set="demo",
-        fixed_baseline=bool(args.fixed_baseline),
+        fixed_baseline=use_fixed,
         debug_gt=bool(args.debug_gt),
         assistance_mode=args.assistance,
         record_video=bool(args.record_video),
@@ -108,14 +120,14 @@ def main() -> None:
         physics_mode=str(args.physics_mode),
         live_viewer=bool(args.viewer),
         realtime_scale=float(args.speed),
-        hold_at_end_s=float(args.hold_end),
+        hold_at_end_s=hold_end_s,
         avoidance_mode=str(args.avoidance),
         rack_id=args.rack_id,
         box_color=args.box_color,
         start_id=args.start_id,
         goal_id=args.goal_id,
-        randomize_start=bool(args.random_start),
-        randomize_goal=bool(args.random_goal),
+        randomize_start=rand_start,
+        randomize_goal=rand_goal,
         num_obstacles=args.obstacles,
     )
     outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg)

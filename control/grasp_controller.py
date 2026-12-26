@@ -53,12 +53,14 @@ class GraspController:
         self.min_contact_hold_s: float = float(ctrl_cfg.get("min_contact_hold_s", 0.3))
         self.contact_force_thresh_n: float = float(ctrl_cfg.get("contact_force_thresh_n", 1.0))
         self.table_support_force_thresh_n: float = float(ctrl_cfg.get("table_support_force_thresh_n", 2.0))
+        self.table_support_hold_s: float = float(ctrl_cfg.get("table_support_hold_s", 0.08))
         self.base_level_alpha: float = float(ctrl_cfg.get("base_level_alpha", 0.25))
 
         self.T_base_left_hold: Optional[np.ndarray] = None
         self.T_base_right_hold: Optional[np.ndarray] = None
         self._filtered_base_z: Optional[float] = None
         self._both_contact_since_s: Optional[float] = None
+        self._table_support_since_s: Optional[float] = None
         self._assistance_active: bool = False
         self.assist_events: List[AssistanceEvent] = []
 
@@ -68,6 +70,7 @@ class GraspController:
         self.T_base_right_hold = None
         self._filtered_base_z = None
         self._both_contact_since_s = None
+        self._table_support_since_s = None
         self._assistance_active = False
         self.assist_events = []
 
@@ -192,7 +195,7 @@ class GraspController:
         )
         left_ok = forces["left_force_n"] >= self.contact_force_thresh_n
         right_ok = forces["right_force_n"] >= self.contact_force_thresh_n
-        table_ok = forces["table_support_force_n"] >= self.table_support_force_thresh_n
+        table_raw_ok = forces["table_support_force_n"] >= self.table_support_force_thresh_n
 
         if left_ok and right_ok:
             if self._both_contact_since_s is None:
@@ -202,16 +205,24 @@ class GraspController:
             self._both_contact_since_s = None
             both_stable = False
 
+        if table_raw_ok:
+            if self._table_support_since_s is None:
+                self._table_support_since_s = float(now_s)
+            table_confirmed = (float(now_s) - self._table_support_since_s) >= (self.table_support_hold_s - 1e-9)
+        else:
+            self._table_support_since_s = None
+            table_confirmed = False
+
         extra: Dict[str, Any] = {
             **forces,
-            "table_support_confirmed": table_ok,
+            "table_support_raw": table_raw_ok,
+            "table_support_confirmed": table_confirmed,
         }
 
-        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, box_body_name)
-        if bid >= 0:
-            box_pos = data.xpos[bid].copy()
-            extra["box_world_pos"] = box_pos
-            if rack_box_init_z_m is not None:
+        if rack_box_init_z_m is not None:
+            bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, box_body_name)
+            if bid >= 0:
+                box_pos = data.xpos[bid]
                 extra["box_lift_height_m"] = float(box_pos[2] - rack_box_init_z_m)
 
         return GraspFeedback(
