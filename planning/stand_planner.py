@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -100,7 +101,320 @@ class StandPlanner:
 
         plan_cfg = self.control_config.get("planning", {})
         self.stand_dist_range = [float(v) for v in plan_cfg.get("stand_dist_range_m", [0.42, 0.52])]
+        self.pick_racks = list(self.scene_config.get("pick_racks", []))
+        self.goal_stations = list(self.scene_config.get("goal_stations", []))
+        self.static_obstacles: List[Tuple[float, float, float, float]] = []
         self._grasp_gen = GraspPointGenerator(scene_config=self.scene_config, control_config=self.control_config)
+
+    def set_static_obstacles(self, obstacles: Sequence[Dict[str, Any]]) -> None:
+        """注册当前回合真实车间中的静态随机障碍物（堆叠箱/静止轮式机器人），供全局走廊路由避让。"""
+        parsed: List[Tuple[float, float, float, float]] = []
+        for o in obstacles:
+            pos = o.get("pos")
+            if pos is None or len(pos) < 2:
+                continue
+            parsed.append(
+                (
+                    float(pos[0]),
+                    float(pos[1]),
+                    float(o.get("radius_m", 0.45)),
+                    float(o.get("z_max", 0.96)),
+                )
+            )
+        self.static_obstacles = parsed
+
+    def _static_rect_boxes(self) -> List[Tuple[float, float, float, float, bool]]:
+        """返回全车间静态货架与工作台矩形 (cx, cy, hx, hy, is_rack)。"""
+        rects: List[Tuple[float, float, float, float, bool]] = []
+        if self.pick_racks:
+            for rk in self.pick_racks:
+                rp = rk["position_world"]
+                rects.append((float(rp[0]), float(rp[1]), 0.24, float(self.rack_half_width_y) + 0.02, True))
+        else:
+            rects.append((float(self.rack_pos[0]), float(self.rack_pos[1]), 0.24, float(self.rack_half_width_y) + 0.02, True))
+        if self.goal_stations:
+            for gs in self.goal_stations:
+                gp = gs["position_world"]
+                gyaw = float(gs.get("facing_yaw_rad", -0.5 * math.pi))
+                hx, hy = (0.30, 0.45) if abs(math.cos(gyaw)) > 0.5 else (0.45, 0.30)
+                rects.append((float(gp[0]), float(gp[1]), hx, hy, False))
+        else:
+            hx, hy = (0.30, 0.45) if abs(math.cos(self.wb_facing_yaw)) > 0.5 else (0.45, 0.30)
+            rects.append((float(self.wb_pos[0]), float(self.wb_pos[1]), hx, hy, False))
+        return rects
+
+    @staticmethod
+    def _rect_gap(x: float, y: float, cx: float, cy: float, hx: float, hy: float) -> float:
+        dx = abs(x - cx) - hx
+        dy = abs(y - cy) - hy
+        return math.hypot(max(dx, 0.0), max(dy, 0.0)) + min(max(dx, dy), 0.0)
+
+    def _point_clearance(
+        self,
+        x: float,
+        y: float,
+        rects: Sequence[Tuple[float, float, float, float, bool]],
+        obs_clear_high: float = 0.42,
+        obs_clear_low: float = 0.38,
+        rect_pad: float = 0.34,
+    ) -> float:
+        """评估平面点相对厂房墙体、货架/工作台与静态车间障碍物的最小净空（>=0 为合法）。"""
+        min_gap = min(x - (-4.40), 5.95 - x, y - (-5.35), 3.08 - y)
+        if min_gap < 0.0:
+            return min_gap
+        for cx, cy, hx, hy, is_rack in rects:
+            pad_r = (rect_pad + 0.08) if is_rack else rect_pad
+            g_r = self._rect_gap(x, y, cx, cy, hx, hy) - pad_r
+            if g_r < min_gap:
+                min_gap = g_r
+        for ox, oy, r_obs, z_max in self.static_obstacles:
+            pad_o = obs_clear_high if z_max >= 0.85 else obs_clear_low
+            g_o = math.hypot(x - ox, y - oy) - (r_obs + pad_o)
+            if g_o < min_gap:
+                min_gap = g_o
+        return min_gap
+
+    def _segment_clear(
+        self,
+        ax: float,
+        ay: float,
+        bx: float,
+        by: float,
+        rects: Sequence[Tuple[float, float, float, float, bool]],
+        obs_clear_high: float = 0.42,
+        obs_clear_low: float = 0.38,
+        rect_pad: float = 0.34,
+        step_m: float = 0.12,
+    ) -> bool:
+        dist = math.hypot(bx - ax, by - ay)
+        n = max(2, int(math.ceil(dist / max(step_m, 0.05))))
+        for i in range(1, n):
+            u = i / float(n)
+            px = ax + u * (bx - ax)
+            py = ay + u * (by - ay)
+            if self._point_clearance(px, py, rects, obs_clear_high, obs_clear_low, rect_pad) < 0.0:
+                return False
+        return True
+
+    def _plan_grid_astar(self, start_pose: StandPose, end_pose: StandPose) -> List[StandPose]:
+        """在 0.15 m 车间栅格上运行 8 邻域 A* + 视线拉直，自动绕开 4 联货架排与多静态障碍 U 型夹角。"""
+        rects = self._static_rect_boxes()
+        x0, y0, res = -4.35, -5.25, 0.15
+        nx, ny = 69, 56  # [-4.35, 5.85] x [-5.25, 3.00]
+
+        def to_grid(wx: float, wy: float) -> Tuple[int, int]:
+            ix = max(0, min(nx - 1, int(round((wx - x0) / res))))
+            iy = max(0, min(ny - 1, int(round((wy - y0) / res))))
+            return ix, iy
+
+        def to_world(ix: int, iy: int) -> Tuple[float, float]:
+            return x0 + ix * res, y0 + iy * res
+
+        sx, sy = to_grid(start_pose.x, start_pose.y)
+        gx, gy = to_grid(end_pose.x, end_pose.y)
+        dirs = [
+            (1, 0, res), (-1, 0, res), (0, 1, res), (0, -1, res),
+            (1, 1, res * 1.41421356), (1, -1, res * 1.41421356),
+            (-1, 1, res * 1.41421356), (-1, -1, res * 1.41421356),
+        ]
+
+        for obs_hi, obs_lo, r_pad in ((0.42, 0.38, 0.34), (0.35, 0.32, 0.28)):
+            clearance_grid: List[List[float]] = [
+                [self._point_clearance(x0 + ix * res, y0 + iy * res, rects, obs_hi, obs_lo, r_pad) for iy in range(ny)]
+                for ix in range(nx)
+            ]
+
+            def nearest_free(cx: int, cy: int) -> Tuple[int, int]:
+                if clearance_grid[cx][cy] >= 0.0:
+                    return cx, cy
+                best = (cx, cy)
+                best_d = 1e9
+                for r in range(1, 6):
+                    for dx_i in range(-r, r + 1):
+                        for dy_i in range(-r, r + 1):
+                            tx, ty = cx + dx_i, cy + dy_i
+                            if 0 <= tx < nx and 0 <= ty < ny and clearance_grid[tx][ty] >= 0.0:
+                                d2 = dx_i * dx_i + dy_i * dy_i
+                                if d2 < best_d:
+                                    best_d = d2
+                                    best = (tx, ty)
+                    if best_d < 1e9:
+                        return best
+                return best
+
+            s_node = nearest_free(sx, sy)
+            g_node = nearest_free(gx, gy)
+            if s_node == g_node:
+                return []
+
+            open_heap: List[Tuple[float, float, int, int]] = [(0.0, 0.0, s_node[0], s_node[1])]
+            g_cost: Dict[Tuple[int, int], float] = {s_node: 0.0}
+            parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
+            found = False
+            while open_heap:
+                _, cur_g, cx, cy = heapq.heappop(open_heap)
+                if cur_g > g_cost.get((cx, cy), 1e18) + 1e-9:
+                    continue
+                if (cx, cy) == g_node:
+                    found = True
+                    break
+                for dx_i, dy_i, step_c in dirs:
+                    nx_i, ny_i = cx + dx_i, cy + dy_i
+                    if not (0 <= nx_i < nx and 0 <= ny_i < ny):
+                        continue
+                    clr = clearance_grid[nx_i][ny_i]
+                    if clr < 0.0:
+                        continue
+                    # 通道居中软代价：让全局路点自然贴合宽敞主过道，为局部 MPPI 留出充足机动余量
+                    soft_pen = 0.25 * max(0.0, 0.40 - clr)
+                    ng = cur_g + step_c + soft_pen
+                    if ng + 1e-9 < g_cost.get((nx_i, ny_i), 1e18):
+                        g_cost[(nx_i, ny_i)] = ng
+                        parent[(nx_i, ny_i)] = (cx, cy)
+                        h = math.hypot((g_node[0] - nx_i) * res, (g_node[1] - ny_i) * res)
+                        heapq.heappush(open_heap, (ng + h, ng, nx_i, ny_i))
+            if not found:
+                continue
+
+            raw_pts: List[Tuple[float, float]] = [(start_pose.x, start_pose.y)]
+            cell_path: List[Tuple[int, int]] = []
+            cur = g_node
+            while cur != s_node:
+                cell_path.append(cur)
+                cur = parent[cur]
+            cell_path.append(s_node)
+            cell_path.reverse()
+            for ix, iy in cell_path:
+                raw_pts.append(to_world(ix, iy))
+            raw_pts.append((end_pose.x, end_pose.y))
+
+            # 贪心视线拉直（String-pulling），将栅格路径压缩为 1–4 个干净走廊转折点
+            smooth_pts: List[Tuple[float, float]] = [raw_pts[0]]
+            idx = 0
+            while idx < len(raw_pts) - 1:
+                best_j = idx + 1
+                for j in range(len(raw_pts) - 1, idx, -1):
+                    if self._segment_clear(
+                        raw_pts[idx][0], raw_pts[idx][1],
+                        raw_pts[j][0], raw_pts[j][1],
+                        rects, obs_hi, obs_lo, r_pad,
+                    ):
+                        best_j = j
+                        break
+                smooth_pts.append(raw_pts[best_j])
+                idx = best_j
+
+            # 仅返回起终点之间的中间路点（过滤紧贴起终点的冗余点）
+            mid_pts: List[Tuple[float, float]] = []
+            for px, py in smooth_pts[1:-1]:
+                if (
+                    math.hypot(px - start_pose.x, py - start_pose.y) < 0.35
+                    or math.hypot(px - end_pose.x, py - end_pose.y) < 0.35
+                ):
+                    continue
+                if mid_pts and math.hypot(px - mid_pts[-1][0], py - mid_pts[-1][1]) < 0.35:
+                    continue
+                mid_pts.append((px, py))
+
+            wps: List[StandPose] = []
+            for i, (px, py) in enumerate(mid_pts):
+                nx_p, ny_p = mid_pts[i + 1] if (i + 1 < len(mid_pts)) else (end_pose.x, end_pose.y)
+                wps.append(StandPose(x=px, y=py, yaw=math.atan2(ny_p - py, nx_p - px)))
+            return wps
+        return []
+
+    def _rack_row_bounds(self) -> Optional[Tuple[float, float, float, float]]:
+        """返回多联货架排在世界系下的包围盒 (x_min, x_max, y_min, y_max)，单货架场景返回 None。"""
+        if len(self.pick_racks) < 2:
+            return None
+        xs = [float(r["position_world"][0]) for r in self.pick_racks]
+        ys = [float(r["position_world"][1]) for r in self.pick_racks]
+        return (min(xs) - 0.25, max(xs) + 0.25, min(ys) - self.rack_half_width_y, max(ys) + self.rack_half_width_y)
+
+    @staticmethod
+    def _segment_intersects_aabb(
+        ax: float,
+        ay: float,
+        bx: float,
+        by: float,
+        xmin: float,
+        xmax: float,
+        ymin: float,
+        ymax: float,
+    ) -> bool:
+        """2D 线段与轴对齐矩形相交检测（Liang-Barsky / Slab 法）。"""
+        dx, dy = bx - ax, by - ay
+        t0, t1 = 0.0, 1.0
+        for p, q in ((-dx, ax - xmin), (dx, xmax - ax), (-dy, ay - ymin), (dy, ymax - ay)):
+            if abs(p) < 1e-12:
+                if q < 0.0:
+                    return False
+            else:
+                r = q / p
+                if p < 0.0:
+                    if r > t1:
+                        return False
+                    if r > t0:
+                        t0 = r
+                else:
+                    if r < t0:
+                        return False
+                    if r < t1:
+                        t1 = r
+        return t0 <= t1
+
+    def plan_corridor_route(self, start_pose: StandPose, end_pose: StandPose) -> List[StandPose]:
+        """规划无碰撞全局走廊路点：多障碍车间启用 2D A* 避障+跨通道路由，无随机障碍时保持南过道跨架路由。"""
+        if self.static_obstacles:
+            rects = self._static_rect_boxes()
+            if self._segment_clear(start_pose.x, start_pose.y, end_pose.x, end_pose.y, rects, 0.42, 0.38, 0.34):
+                return []
+            astar_wps = self._plan_grid_astar(start_pose, end_pose)
+            if astar_wps:
+                return astar_wps
+        bounds = self._rack_row_bounds()
+        if bounds is None:
+            return []
+        xmin, xmax, ymin, ymax = bounds
+        pad = 0.34
+        if not self._segment_intersects_aabb(
+            start_pose.x, start_pose.y, end_pose.x, end_pose.y,
+            xmin - pad, xmax + pad, ymin - pad, ymax + pad,
+        ):
+            return []
+
+        x_mid = 0.5 * (xmin + xmax)
+        x_west = xmin - 0.65
+        x_east = xmax + 0.75
+        y_south = ymin - 0.78  # R-04 南缘 (-1.70) 以南 0.78 m -> y=-2.48 m，与 ST-01 北缘 (-3.50) 之间留有宽敞通廊
+
+        wps: List[StandPose] = []
+        going_east = start_pose.x < x_mid and end_pose.x >= x_mid
+        going_west = start_pose.x > x_mid and end_pose.x <= x_mid
+        if going_east:
+            if start_pose.y > y_south + 0.25:
+                wps.append(StandPose(x=x_west, y=y_south, yaw=0.0))
+            yaw_exit = math.atan2(end_pose.y - y_south, end_pose.x - x_east)
+            if end_pose.y > y_south + 0.25 or not wps:
+                wps.append(StandPose(x=x_east, y=y_south, yaw=yaw_exit))
+        elif going_west:
+            if start_pose.y > y_south + 0.25:
+                wps.append(StandPose(x=x_east, y=y_south, yaw=math.pi))
+            yaw_exit = math.atan2(end_pose.y - y_south, end_pose.x - x_west)
+            if end_pose.y > y_south + 0.25 or not wps:
+                wps.append(StandPose(x=x_west, y=y_south, yaw=yaw_exit))
+        else:
+            # 同侧起终点但因斜切擦过货架端角：在外侧走廊插入单个过渡点
+            x_safe = x_west if start_pose.x < x_mid else x_east
+            y_mid = 0.5 * (start_pose.y + end_pose.y)
+            wps.append(StandPose(x=x_safe, y=y_mid, yaw=math.atan2(end_pose.y - y_mid, end_pose.x - x_safe)))
+        return wps
+
+    def plan_rack_vantage_pose(self, dist_m: float = 1.20) -> StandPose:
+        """计算目标货架正前方 dist_m 处的纯视觉观测点（支持东西双向接近 R-01~R-04）。"""
+        vx = float(self.rack_pos[0]) - float(dist_m) * math.cos(self.rack_facing_yaw)
+        vy = float(self.rack_pos[1]) - float(dist_m) * math.sin(self.rack_facing_yaw)
+        return StandPose(x=vx, y=vy, yaw=self.rack_facing_yaw)
 
     def _check_stand_feasibility(self, pose: StandPose, detection: BoxDetection) -> Tuple[bool, str]:
         """校验候选站位的躯干防碰、立柱净空、双臂可达性与退出空间。"""
@@ -214,23 +528,41 @@ class StandPlanner:
         )
 
     def plan_transport_waypoints(self, clear_pose: StandPose, wb_stand: StandPose) -> List[StandPose]:
-        """生成退架后经主物流通道前往工作台的无碰撞平滑路径点。
+        """生成退架后经主物流通道（含跨东西通道绕行货架排）前往工作台的无碰撞平滑路径点。
 
-        长距离转运时先在工作台正前方预对准点（退后 0.65 m）收正，再沿台面法向直进落位，
+        长距离转运或跨通道时先在工作台正前方预对准点（退后 0.75 m）收正，再沿台面法向直进落位，
         避免斜向大角度逼近时蹭碰工作台前角。
         """
-        dist = math.hypot(wb_stand.x - clear_pose.x, wb_stand.y - clear_pose.y)
-        if dist > 1.8:
-            pre_dock = StandPose(
-                x=wb_stand.x - 0.75 * math.cos(wb_stand.yaw),
-                y=wb_stand.y - 0.75 * math.sin(wb_stand.yaw),
-                yaw=wb_stand.yaw,
-            )
-            return [pre_dock, wb_stand]
-        return [wb_stand]
+        pre_dock = StandPose(
+            x=wb_stand.x - 0.75 * math.cos(wb_stand.yaw),
+            y=wb_stand.y - 0.75 * math.sin(wb_stand.yaw),
+            yaw=wb_stand.yaw,
+        )
+        pre_dock_clear = True
+        if self.static_obstacles:
+            rects = self._static_rect_boxes()
+            if self._point_clearance(pre_dock.x, pre_dock.y, rects, 0.40, 0.36, 0.30) < 0.0:
+                pre_dock_clear = False
+        direct_dist = math.hypot(wb_stand.x - clear_pose.x, wb_stand.y - clear_pose.y)
+        use_pre_dock = pre_dock_clear and (direct_dist > 1.8) and (
+            math.hypot(pre_dock.x - clear_pose.x, pre_dock.y - clear_pose.y) > 0.35
+        )
+        if use_pre_dock:
+            cross_wps = self.plan_corridor_route(clear_pose, pre_dock)
+            return cross_wps + [pre_dock, wb_stand]
+        cross_wps = self.plan_corridor_route(clear_pose, wb_stand)
+        anchor = cross_wps[-1] if cross_wps else clear_pose
+        if (
+            pre_dock_clear
+            and bool(cross_wps)
+            and math.hypot(pre_dock.x - anchor.x, pre_dock.y - anchor.y) > 0.35
+        ):
+            return cross_wps + [pre_dock, wb_stand]
+        return cross_wps + [wb_stand]
 
     def plan_return_waypoints(self, from_pose: StandPose, home_pose: Optional[StandPose] = None) -> List[StandPose]:
-        """生成空手从工作台返回起点的安全路径点（先退离台沿，再经主通道直返待命位）。"""
+        """生成空手从工作台返回起点的安全路径点（先退离台沿，必要时经南过道跨通道绕行货架排）。"""
         home = self.home_pose if home_pose is None else home_pose
         retreat = self.plan_workbench_retreat_pose(from_pose)
-        return [retreat, home]
+        cross_wps = self.plan_corridor_route(retreat, home)
+        return [retreat] + cross_wps + [home]
