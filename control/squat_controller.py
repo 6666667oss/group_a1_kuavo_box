@@ -30,6 +30,11 @@ class FreebaseSquatController:
     KP_SQUAT = np.array([280.0, 160.0, 320.0, 360.0, 200.0, 140.0] * 2, dtype=np.float64)
     KD_SQUAT = np.array([22.0, 12.0, 26.0, 28.0, 18.0, 12.0] * 2, dtype=np.float64)
 
+    # 直腿站立伸臂（upright_balance）时叠加的踝部质心偏移 / 速度反馈与积分泄放系数（每 2 ms）
+    UPRIGHT_ANKLE_KP: float = 2.5
+    UPRIGHT_ANKLE_KV: float = 0.8
+    UPRIGHT_DX_INT_LEAK: float = 0.999
+
     def __init__(self, max_depth_m: float = 0.18) -> None:
         self.max_depth_m: float = float(max_depth_m)
         self._active: bool = False
@@ -120,8 +125,13 @@ class FreebaseSquatController:
         extra_load_mass_kg: float = 0.0,
         com_fwd_bias_m: float = 0.0,
         dt_s: float = 0.002,
+        upright_balance: bool = False,
     ) -> np.ndarray:
-        """在单个 500 Hz 物理步计算 12-DOF 下肢平衡与下蹲力矩（N·m）。"""
+        """在单个 500 Hz 物理步计算 12-DOF 下肢平衡与下蹲力矩（N·m）。
+
+        upright_balance=True 用于直腿站立伸臂作业（上层货架）：直腿时重心更高、踝部等效刚度不足以抵抗
+        伸臂与收箱引起的重心移动，需加大踝部对质心偏移与速度的反馈，并让积分项缓慢泄放以免过冲后仰。
+        """
         leg_qpos = list(left_leg_qpos_adrs) + list(right_leg_qpos_adrs)
         leg_dof = list(left_leg_dof_adrs) + list(right_leg_dof_adrs)
 
@@ -161,7 +171,8 @@ class FreebaseSquatController:
         pitch_err = pitch - target_pitch
 
         dx_err = dx_com - (self._dx_com_ref + float(com_fwd_bias_m))
-        self._dx_int = float(np.clip(self._dx_int + dx_err * dt_s, -0.06, 0.06))
+        dx_int_leak = self.UPRIGHT_DX_INT_LEAK if upright_balance else 1.0
+        self._dx_int = float(np.clip(dx_int_leak * self._dx_int + dx_err * dt_s, -0.06, 0.06))
         self._pitch_int = float(np.clip(self._pitch_int + pitch_err * dt_s, -0.15, 0.15))
 
         # 足底支反力重力前馈（含可选持箱附加负载）
@@ -187,6 +198,8 @@ class FreebaseSquatController:
         q_leg_des[2] += hip_p_corr
         q_leg_des[8] += hip_p_corr
         ank_p_corr = 1.00 * dx_err + 2.0 * self._dx_int + 0.22 * vx_b + 0.35 * pitch_err + 0.06 * float(ang_vel[1])
+        if upright_balance:
+            ank_p_corr += float(np.clip(self.UPRIGHT_ANKLE_KP * dx_err + self.UPRIGHT_ANKLE_KV * vx_b, -0.20, 0.20))
         q_leg_des[4] += ank_p_corr
         q_leg_des[10] += ank_p_corr
 

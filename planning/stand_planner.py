@@ -80,6 +80,8 @@ class StandPlanner:
         self.rack_half_width_y: float = float(rack_cfg.get("half_width_y_m", 0.50))
         self.rack_pillar_margin: float = float(rack_cfg.get("pillar_margin_m", 0.08))
         self.clear_rack_dist_m: float = float(rack_cfg.get("clear_rack_dist_m", 0.38))
+        # 身后空旷时，离架终点到货架前缘希望达到的间距（0 表示只按 clear_rack_dist_m 后退）
+        self.clear_rack_roomy_gap_m: float = float(rack_cfg.get("clear_rack_roomy_gap_m", 0.0))
 
         wb_cfg = self.scene_config.get("workbench", {})
         self.wb_pos = [float(v) for v in wb_cfg.get("position_world", [0.0, -1.50, 0.0])]
@@ -100,6 +102,8 @@ class StandPlanner:
 
         plan_cfg = self.control_config.get("planning", {})
         self.stand_dist_range = [float(v) for v in plan_cfg.get("stand_dist_range_m", [0.42, 0.52])]
+        # 抓取前预演不合格、重新靠架时叠加的站距修正（正值站远、负值站近），每回合清零
+        self.stand_dist_correction_m: float = 0.0
         self._grasp_gen = GraspPointGenerator(scene_config=self.scene_config, control_config=self.control_config)
 
     def update_active_rack(self, rack_pos: Sequence[float], facing_yaw_rad: float) -> None:
@@ -133,6 +137,8 @@ class StandPlanner:
         pre_targets = self._grasp_gen.make_pre_grasp_targets(detection)
         T_world_base = pose_to_transform(pose.x, pose.y, 0.0, pose.yaw)
         T_base_world = np.linalg.inv(T_world_base)
+        tier_prof = self._grasp_gen.tier_profiles.get(tier, {})
+        reach_x_max = float(tier_prof.get("reach_x_max_m", self.reach_x_range[1]))
 
         for side_name, T_world_hand in (
             ("left", pre_targets.T_frame_left),
@@ -143,8 +149,8 @@ class StandPlanner:
                 return False, f"{side_name} 抓点高度 {p_world[2]:.3f} m 超出双臂 Z 范围"
 
             p_base = (T_base_world @ np.append(p_world, 1.0))[:3]
-            if not (self.reach_x_range[0] <= p_base[0] <= self.reach_x_range[1]):
-                return False, f"{side_name} 抓点前向 {p_base[0]:.3f} m 超出可达范围 {self.reach_x_range}"
+            if not (self.reach_x_range[0] <= p_base[0] <= reach_x_max):
+                return False, f"{side_name} 抓点前向 {p_base[0]:.3f} m 超出可达范围 [{self.reach_x_range[0]}, {reach_x_max}]"
             if abs(p_base[1]) > self.reach_y_abs_max:
                 return False, f"{side_name} 抓点横向 {p_base[1]:.3f} m 超出可达范围"
 
@@ -166,11 +172,14 @@ class StandPlanner:
             d_min, d_max = float(tier_range[0]), float(tier_range[1])
         else:
             d_min, d_max = self.stand_dist_range[0], self.stand_dist_range[1]
+        d_min, d_max = d_min + self.stand_dist_correction_m, d_max + self.stand_dist_correction_m
         d_mid = 0.5 * (d_min + d_max)
         distances = [d_mid, d_mid - 0.020, d_mid + 0.020, d_min, d_max]
 
         # 候选朝向：优先对准箱体偏航（限幅在料架正前方 ±22° 内），其次严格正对料架
         yaw_diff = wrap_angle_rad(float(detection.yaw_world) - self.rack_facing_yaw)
+        # stand_yaw_follow < 1 时机身仅部分跟随箱体偏航，避免转角一侧的前臂探到层板前缘上方（上层货架）
+        yaw_diff *= float(tier_prof.get("stand_yaw_follow", 1.0))
         yaw_clamped = wrap_angle_rad(self.rack_facing_yaw + max(-math.radians(22.0), min(math.radians(22.0), yaw_diff)))
         yaw_candidates = [yaw_clamped]
         if abs(wrap_angle_rad(yaw_clamped - self.rack_facing_yaw)) > 1e-3:
@@ -203,15 +212,23 @@ class StandPlanner:
                 unique_poses.append(pose)
         return unique_poses
 
-    def plan_clear_rack_pose(self, stand_pose: StandPose) -> StandPose:
+    def plan_clear_rack_pose(self, stand_pose: StandPose, extra_m: float = 0.0) -> StandPose:
         """抬箱后沿料架正面法向直退安全距离，保持姿态不变直至肘部与箱体离开料架。"""
         nx = -math.cos(self.rack_facing_yaw)
         ny = -math.sin(self.rack_facing_yaw)
+        dist = self.clear_rack_dist_m + extra_m
         return StandPose(
-            x=stand_pose.x + self.clear_rack_dist_m * nx,
-            y=stand_pose.y + self.clear_rack_dist_m * ny,
+            x=stand_pose.x + dist * nx,
+            y=stand_pose.y + dist * ny,
             yaw=stand_pose.yaw,
         )
+
+    def roomy_clear_rack_poses(self, stand_pose: StandPose) -> List[StandPose]:
+        """比基本离架距离退得更远的候选终点（由远到近）；由执行层按身后障碍挑选，都不合适时仍用基本距离。"""
+        nx, ny = -math.cos(self.rack_facing_yaw), -math.sin(self.rack_facing_yaw)
+        gap_now = (stand_pose.x - self.rack_pos[0]) * nx + (stand_pose.y - self.rack_pos[1]) * ny - 0.20
+        extra = self.clear_rack_roomy_gap_m - gap_now - self.clear_rack_dist_m
+        return [self.plan_clear_rack_pose(stand_pose, k * extra) for k in (1.0, 0.67, 0.34)] if extra > 0.02 else []
 
     def plan_workbench_stand(self) -> StandPose:
         """按工作台目标区中心与面对朝向计算落台前站位。"""

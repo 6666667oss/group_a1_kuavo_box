@@ -143,6 +143,8 @@ class MultiTierRackSearcher:
 
         self.viewpoints: List[SearchViewpoint] = self._build_patrol_plan()
         self.vp_idx: int = 0
+        self._deferred_rack_ids: set[str] = set()
+        self._revisited_rack_ids: set[str] = set()
         self.gaze_idx: int = 0
 
     def _gaze_sequence_for_rack(
@@ -235,6 +237,29 @@ class MultiTierRackSearcher:
             return
         vp.stand_pose = new_pose
         vp.gaze_sequence = self._gaze_sequence_for_rack(new_pose, vp.rack_pos)
+
+    def defer_current_viewpoint(self) -> bool:
+        """当前观察点一时走不过去（如通道被障碍卡窄）时，把它移到队尾先去看别的货架；每个货架最多推迟一次。"""
+        vp = self.current_viewpoint()
+        if vp is None or vp.rack_id in self._deferred_rack_ids or self.vp_idx + 1 >= len(self.viewpoints):
+            return False
+        self._deferred_rack_ids.add(vp.rack_id)
+        self.viewpoints.append(self.viewpoints.pop(self.vp_idx))
+        self.gaze_idx = 0
+        return True
+
+    def jump_to_rack(self, rack_id: str) -> bool:
+        """在别的货架前斜着瞥见目标箱时，把该货架的观察点提为当前目标，走到正前方再精确定位；每个货架最多一次。"""
+        idx = next((i for i, vp in enumerate(self.viewpoints) if vp.rack_id == rack_id), None)
+        if idx is None or idx == self.vp_idx or rack_id in self._revisited_rack_ids:
+            return False
+        self._revisited_rack_ids.add(rack_id)
+        vp = self.viewpoints.pop(idx)
+        if idx < self.vp_idx:
+            self.vp_idx -= 1
+        self.viewpoints.insert(self.vp_idx, vp)
+        self.gaze_idx = 0
+        return True
 
     def advance_gaze_or_viewpoint(self) -> Tuple[bool, bool]:
         """推进当前观察点的下一俯仰角；若三层均扫完则切至下一货架观察点。

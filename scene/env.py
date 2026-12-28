@@ -219,6 +219,11 @@ class FactoryEnv:
         self._workshop_max_penetration_mm: float = 0.0
         self._workshop_contact_geom_pairs: set[Tuple[str, str]] = set()
         self._workshop_collision_this_step: bool = False
+        self._arm_geom_mask: Optional[np.ndarray] = None
+        self._rack_geom_mask: Optional[np.ndarray] = None
+        self._arm_rack_contact_max_n: float = 0.0
+        self._robot_geom_mask: Optional[np.ndarray] = None
+        self._body_contact_max_n: Dict[str, float] = {}
         self._init_box_z_m: float = 0.0
         self.active_box_color: str = "blue"
         self.active_rack_id: str = "R-01"
@@ -961,6 +966,7 @@ class FactoryEnv:
         squat_depth_m: Optional[float] = None,
         extra_load_mass_kg: float = 0.0,
         com_fwd_bias_m: float = 0.0,
+        upright_balance: bool = False,
     ) -> None:
         model, data = self._require_loaded()
         assert self.amp_ctrl is not None
@@ -992,6 +998,7 @@ class FactoryEnv:
                 right_leg_dof_adrs=self._right_leg_dof_adrs,
                 extra_load_mass_kg=float(extra_load_mass_kg),
                 com_fwd_bias_m=float(com_fwd_bias_m),
+                upright_balance=bool(upright_balance),
             )
             if external_arm_q_14 is not None:
                 q_arm_ref = np.asarray(external_arm_q_14, dtype=np.float64).reshape(14)
@@ -1039,6 +1046,7 @@ class FactoryEnv:
             data.ctrl[aid] = float(val)
         mujoco.mj_step(model, data)
         self._record_corridor_substep_contacts()
+        self._record_arm_rack_substep_contacts()
 
     def step_freebase_control(
         self,
@@ -1052,6 +1060,7 @@ class FactoryEnv:
         squat_depth_m: Optional[float] = None,
         extra_load_mass_kg: float = 0.0,
         com_fwd_bias_m: float = 0.0,
+        upright_balance: bool = False,
     ) -> float:
         """在 freebase_amp_rl 模式下以 500 Hz 物理步推进并同步运行 50 Hz ONNX 步态推理（支持下蹲平衡接管）。"""
         if not self.is_freebase or self.amp_ctrl is None:
@@ -1070,6 +1079,7 @@ class FactoryEnv:
                 squat_depth_m=squat_depth_m,
                 extra_load_mass_kg=extra_load_mass_kg,
                 com_fwd_bias_m=com_fwd_bias_m,
+                upright_balance=upright_balance,
             )
         _, data = self._require_loaded()
         self.sim_time_s = float(data.time) - self._time_offset_s
@@ -1131,6 +1141,43 @@ class FactoryEnv:
         self._workshop_max_penetration_mm = 0.0
         self._workshop_contact_geom_pairs = set()
         self._workshop_collision_this_step = False
+
+    def _record_arm_rack_substep_contacts(self) -> None:
+        """在每个 500 Hz 子步锁存手臂与货架、以及全身与货架/随机障碍的最大接触力，仅用于离线评测。"""
+        model, data = self._require_loaded()
+        if self._arm_geom_mask is None or self._arm_geom_mask.shape[0] != model.ngeom:
+            names = [model.geom(i).name for i in range(model.ngeom)]
+            self._arm_geom_mask = np.array([n.endswith(("arm_col", "_wrist_col")) for n in names], dtype=bool)
+            self._rack_geom_mask = np.array([n.startswith("rack_") for n in names], dtype=bool)
+            root_id = int(model.body_rootid[self._base_body_id])
+            self._robot_geom_mask = model.body_rootid[model.geom_bodyid] == root_id
+        if int(data.ncon) == 0:
+            return
+        assert self._rack_geom_mask is not None and self._robot_geom_mask is not None
+        obs_mask = np.zeros(model.ngeom, dtype=bool)
+        obs_mask[list(self._workshop_obs_geom_ids)] = True
+        g1, g2 = data.contact.geom1, data.contact.geom2
+        robot = self._robot_geom_mask
+        fbuf = np.zeros(6, dtype=np.float64)
+        for kind, env_mask in (("rack", self._rack_geom_mask), ("obstacle", obs_mask)):
+            for i in np.flatnonzero((robot[g1] & env_mask[g2]) | (robot[g2] & env_mask[g1])):
+                mujoco.mj_contactForce(model, data, int(i), fbuf)
+                force_n = float(np.linalg.norm(fbuf[:3]))
+                self._body_contact_max_n[kind] = max(self._body_contact_max_n.get(kind, 0.0), force_n)
+                if kind == "rack" and (self._arm_geom_mask[g1[i]] or self._arm_geom_mask[g2[i]]):
+                    self._arm_rack_contact_max_n = max(self._arm_rack_contact_max_n, force_n)
+
+    def pop_arm_rack_contact_max_n(self) -> float:
+        """返回自上次调用以来手臂与货架的最大接触力（N）并清零。"""
+        val = self._arm_rack_contact_max_n
+        self._arm_rack_contact_max_n = 0.0
+        return val
+
+    def pop_body_contact_max_n(self) -> Dict[str, float]:
+        """返回自上次调用以来全身与货架（rack）/随机障碍（obstacle）的最大接触力（N）并清零。"""
+        val = self._body_contact_max_n
+        self._body_contact_max_n = {}
+        return val
 
     def _tracked_obstacle_geom_ids(self) -> set[int]:
         obs_gids = set(getattr(self, "_random_obs_geom_ids", set()))

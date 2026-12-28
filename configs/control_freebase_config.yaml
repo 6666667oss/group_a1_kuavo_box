@@ -24,6 +24,7 @@ planning:
   grasp_toe_in_deg: 13.0
   lift_height_m: 0.128
   lift_verify_range_m: [0.080, 0.16]
+  lift_max_ik_error_m: 0.030        # 抬箱结束时 IK 误差超过该值不放行离架
   tier_grasp_profiles:
     low:
       grasp_pitch_deg: 14.0
@@ -32,6 +33,7 @@ planning:
       pre_grasp_offset_m: 0.062
       grasp_squeeze_m: 0.056
       lift_height_m: 0.128
+      place_x_comp_m: -0.040           # 下层箱体在手中后仰约 15°，落平时中心会前移，落点相应提前
       stand_dist_range_m: [0.455, 0.480]
       squat_depth_m: 0.165
     mid:
@@ -43,15 +45,39 @@ planning:
       stand_dist_range_m: [0.39, 0.43]
       squat_depth_m: 0.0
     high:
-      grasp_pitch_deg: -26.0
-      grasp_x_offset_m: -0.028
-      grasp_z_offset_m: 0.065
+      # 上层：站得更远、手更高，前臂从层板前缘上方越过再下探（原姿态前臂先撞层板，把机身顶偏后掉箱）
+      grasp_pitch_deg: -28.0
+      grasp_toe_in_deg: 5.0
+      grasp_x_offset_m: -0.050
+      grasp_z_offset_m: 0.088
       pre_grasp_offset_m: 0.062
+      pre_grasp_retract_m: 0.120        # 先在箱体近侧张开双手，再前伸到预抱位
       grasp_squeeze_m: 0.044
-      lift_height_m: 0.132
-      stand_dist_range_m: [0.495, 0.520]
+      lift_height_m: 0.130
+      lift_back_m: 0.050                # 抬箱同时后收，避免高位伸臂时肘部伸直
+      lift_min_box_dist_m: 0.550        # 后收后双手与机身前向距离不小于该值
+      stand_dist_range_m: [0.635, 0.655]
+      stand_yaw_follow: 0.35            # 机身只跟随箱体转角的 35%
+      reach_x_max_m: 0.70
       squat_depth_m: 0.0
-      place_x_comp_m: -0.060
+      ready_arm_q_left: [0.19, 0.44, -0.30, -2.48, 0.0, 0.0, 0.0]   # 右臂镜像
+      # 双脚停下后按视觉箱距前后移动重心，补偿步行到位误差
+      stance_box_dist_ref_m: 0.610
+      stance_com_bias_range_m: [-0.015, 0.045]
+      # 离架前先原地收到胸前高位（机身系手部位姿），再后退
+      pull_in_base_x_m: 0.25
+      pull_in_drop_m: 0.098
+      pull_in_pitch_deg: -42.0
+      pull_in_duration_s: 2.0
+      place_pitch_deg: -20.0
+      place_x_comp_m: 0.012
+      # 抓取前用自身运动学 + 已知货架几何预演手臂路径，不合格则调整站距重新靠架
+      pre_grasp_check:
+        min_clearance_m: 0.010
+        max_ik_error_m: 0.020
+        reach_back_m: 0.02
+        stand_correction_m: 0.03
+        hands_fwd_ref_m: 0.56           # IK 不可达时，双手前向距离小于该值判为站得过近，否则过远
   place_hover_height_m: 0.15
   release_retreat_offset_m: 0.12
   place_settle_wait_s: 1.0
@@ -67,6 +93,7 @@ planning:
 retries:
   max_perceive_retries: 2
   max_replan_stand_retries: 1
+  max_pre_grasp_retries: 2          # 抓取前预演不合格时重新靠架的次数上限
 
 timeouts_s:
   PERCEIVE_BOX: 10.0

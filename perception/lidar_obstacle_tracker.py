@@ -49,7 +49,11 @@ class LidarTrackerConfig:
     dyn_min_disp_wide_m: float = 0.30       # 宽体障碍（r>0.22m，如托盘纸箱堆/AMR）确认运动的滑窗最小净位移
     dyn_window_s: float = 0.90              # 滑窗位移统计时长（抑制静态大矩形物体因视角旋转产生的瞬时质心漂移）
     max_coast_s: float = 0.50               # 动态目标短暂遮挡下的航迹外推保持时长
-    static_persist_s: float = 6.0           # 已确认静态障碍（如矮纸箱堆/AMR）在绕行遮挡期间的局部记忆时长
+    static_persist_s: float = 6.0           # 仅短暂见过的静态目标（命中帧数不足 static_confirm_hits）的记忆时长
+    static_confirm_hits: int = 10           # 累计命中 10 帧（约 1 s）后视为可靠的静止障碍
+    static_confirmed_persist_s: float = 180.0  # 可靠静止障碍看不到时也不遗忘（雷达近身有盲区、抱箱或背对时会被遮挡）
+    clear_min_rays: int = 3                 # 单帧至少 3 条射线从障碍位置穿过、打到其后方，才算看到此处已空
+    clear_confirm_scans: int = 5            # 连续 5 帧看到已空后删除该障碍
 
 
 @dataclass
@@ -66,6 +70,7 @@ class _LidarTrack:
     static_streak: int = 0
     last_seen_s: float = 0.0
     hits: int = 1
+    clear_streak: int = 0
     history: List[Tuple[float, float, float]] = field(default_factory=list)
 
 
@@ -353,6 +358,7 @@ class LidarObstacleTracker:
                 tr.z_max = 0.985 * tr.z_max + 0.015 * mz
             tr.last_seen_s = t_now
             tr.hits += 1
+            tr.clear_streak = 0
 
         # 新建未匹配聚类的航迹
         for di, (mx, my, mr, mz) in enumerate(detections):
@@ -371,12 +377,14 @@ class LidarObstacleTracker:
             )
             self._next_id += 1
 
-        # 淘汰超时航迹（已确认的静态障碍保留较长局部记忆，防止绕行经过矮纸箱/AMR 旁时因短暂遮挡遗忘）
+        # 淘汰航迹：动态/短暂目标按时间过期；可靠的静止障碍要等射线确实穿过该位置（看到已空）才删除
         kept_tracks: List[_LidarTrack] = []
         for tr in self._tracks:
             age = t_now - tr.last_seen_s
-            ttl = self.cfg.max_coast_s if (tr.is_dynamic or tr.hits < 2) else self.cfg.static_persist_s
-            if age <= ttl:
+            if age > 1e-6 and not tr.is_dynamic:
+                seen_empty = self._count_rays_through(tr, points_world, lidar_origin_world) >= self.cfg.clear_min_rays
+                tr.clear_streak = tr.clear_streak + 1 if seen_empty else 0
+            if age <= self._track_ttl_s(tr) and tr.clear_streak < self.cfg.clear_confirm_scans:
                 kept_tracks.append(tr)
         self._tracks = kept_tracks
         self._last_scan_time_s = t_now
@@ -391,14 +399,37 @@ class LidarObstacleTracker:
         self._last_result = result
         return result
 
+    def _track_ttl_s(self, tr: _LidarTrack) -> float:
+        if tr.is_dynamic or tr.hits < 2:
+            return self.cfg.max_coast_s
+        if tr.hits < self.cfg.static_confirm_hits:
+            return self.cfg.static_persist_s
+        return self.cfg.static_confirmed_persist_s
+
+    @staticmethod
+    def _count_rays_through(tr: _LidarTrack, points_world: np.ndarray, lidar_origin_world: np.ndarray) -> int:
+        """统计从障碍记忆位置的中心区域穿过、且打到其后方的射线数（真有障碍时这些射线会被挡住）。"""
+        if points_world is None or len(points_world) == 0:
+            return 0
+        o = np.asarray(lidar_origin_world, dtype=np.float64).reshape(3)
+        d = np.asarray(points_world, dtype=np.float64).reshape(-1, 3) - o
+        c = np.array([tr.x - o[0], tr.y - o[1]])
+        core_r = 0.5 * tr.radius
+        len2 = np.maximum(d[:, 0] ** 2 + d[:, 1] ** 2, 1e-9)
+        s = (d[:, 0] * c[0] + d[:, 1] * c[1]) / len2  # 射线水平投影离障碍中心最近处的比例位置
+        miss = np.hypot(s * d[:, 0] - c[0], s * d[:, 1] - c[1])
+        z_at = o[2] + s * d[:, 2]
+        beyond = (1.0 - s) * np.sqrt(len2) > core_r
+        through = (s > 0.0) & beyond & (miss <= core_r) & (z_at > 0.05) & (z_at < 0.6 * tr.z_max)
+        return int(np.count_nonzero(through))
+
     def predict_obstacles(self, sim_time_s: float) -> List[CircleObstacle]:
         """在两帧 10 Hz 雷达扫描之间，利用雷达自估计速度匀速外推当前障碍位置。"""
         t_now = float(sim_time_s)
         out: List[CircleObstacle] = []
         for tr in self._tracks:
             dt = max(0.0, t_now - tr.last_seen_s)
-            ttl = self.cfg.max_coast_s if (tr.is_dynamic or tr.hits < 2) else self.cfg.static_persist_s
-            if dt > ttl:
+            if dt > self._track_ttl_s(tr):
                 continue
             vx = tr.vx if tr.is_dynamic else 0.0
             vy = tr.vy if tr.is_dynamic else 0.0

@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from interfaces import (
     BaseStatus,
@@ -109,6 +109,7 @@ class TaskStateMachine:
         retries = self.config.get("retries", {})
         self.max_perceive_retries: int = int(retries.get("max_perceive_retries", 2))
         self.max_replan_stand_retries: int = int(retries.get("max_replan_stand_retries", 1))
+        self.max_pre_grasp_retries: int = int(retries.get("max_pre_grasp_retries", 2))
 
         plan_cfg = self.config.get("planning", {})
         self.lift_min_height_m: float = float(plan_cfg.get("lift_verify_range_m", [0.10, 0.15])[0])
@@ -119,6 +120,10 @@ class TaskStateMachine:
         self.recheck_replan_pos_thresh_m: float = float(plan_cfg.get("recheck_replan_pos_thresh_m", 0.06))
         self.recheck_replan_yaw_thresh_rad: float = math.radians(float(plan_cfg.get("recheck_replan_yaw_thresh_deg", 12.0)))
         self.contact_loss_grace_s: float = float(plan_cfg.get("contact_loss_grace_s", 0.5))
+        # 抬箱结束时双臂 IK 误差超过该值即不放行离架（误差过大说明手臂已接近极限位形，离架时会继续发散并掉箱）
+        self.lift_max_ik_error_m: float = float(plan_cfg.get("lift_max_ik_error_m", 0.030))
+        # 可选的抓取前运动学预演：由执行层注入，返回 ok / reason / stand_dist_correction_m
+        self.pre_grasp_check: Optional[Callable[[List[DualArmTargets]], Any]] = None
 
         ctrl_cfg = self.config.get("control", {})
         self.base_mode: str = str(ctrl_cfg.get("base_mode", "planar_3dof"))
@@ -130,6 +135,8 @@ class TaskStateMachine:
         self.fail_reason: str = ""
         self.perceive_retry_count: int = 0
         self.replan_stand_count: int = 0
+        self.pre_grasp_retry_count: int = 0
+        self.pre_grasp_waypoint: Optional[DualArmTargets] = None
 
         self.latest_detection: Optional[BoxDetection] = None
         self.initial_detection: Optional[BoxDetection] = None
@@ -163,6 +170,9 @@ class TaskStateMachine:
         self.fail_reason = ""
         self.perceive_retry_count = 0
         self.replan_stand_count = 0
+        self.pre_grasp_retry_count = 0
+        self.pre_grasp_waypoint = None
+        self.stand_planner.stand_dist_correction_m = 0.0
 
         self.latest_detection = None
         self.initial_detection = None
@@ -376,7 +386,26 @@ class TaskStateMachine:
                 self.transition(TaskState.PLAN_STAND, now_s, "复测偏差超限，重新规划站位")
                 return self.state
 
-            self.current_arm_targets = self.grasp_generator.make_pre_grasp_targets(detection)
+            pre_targets = self.grasp_generator.make_pre_grasp_targets(detection)
+            self.pre_grasp_waypoint = self.grasp_generator.make_pre_grasp_waypoint(detection, pre_targets)
+            if self.pre_grasp_check is not None:
+                close_targets = self.grasp_generator.make_close_targets(detection)
+                lift_targets = self.grasp_generator.make_lift_targets(close_targets, base_pose=self.current_base_pose)
+                chain = [t for t in (self.pre_grasp_waypoint, pre_targets, close_targets, lift_targets) if t is not None]
+                check = self.pre_grasp_check(chain)
+                if (not check.ok) and self.pre_grasp_retry_count >= self.max_pre_grasp_retries:
+                    if check.blocking:
+                        self.trigger_fail_safe(f"多次靠架后仍无法安全抓取：{check.reason}", now_s)
+                        return self.state
+                    # 预演仍无穿透、仅余量偏小：继续抓取，不再反复挪站位
+                elif not check.ok:
+                    self.pre_grasp_retry_count += 1
+                    self.initial_detection = detection
+                    self.stand_planner.stand_dist_correction_m += float(check.stand_dist_correction_m)
+                    self.transition(TaskState.PLAN_STAND, now_s, f"{check.reason}，调整站距重新靠架")
+                    return self.state
+
+            self.current_arm_targets = pre_targets
             self.transition(TaskState.PRE_GRASP, now_s, "更新双侧预抱目标")
             return self.state
 
@@ -399,7 +428,9 @@ class TaskStateMachine:
                         return self.state
                     self.assist_enable_requested = False
                     assert self.close_targets is not None
-                    self.current_arm_targets = self.grasp_generator.make_lift_targets(self.close_targets)
+                    self.current_arm_targets = self.grasp_generator.make_lift_targets(
+                        self.close_targets, base_pose=self.current_base_pose
+                    )
                     self.carrying_box = True
                     self.transition(TaskState.LIFT_BOX, now_s, "双侧接触稳定，开始竖直抬箱")
                 else:
@@ -415,6 +446,13 @@ class TaskStateMachine:
                 if box_lift is not None and float(box_lift) < self.lift_min_height_m:
                     self.trigger_fail_safe(
                         f"只抬手未抬箱或离架高度不足 ({float(box_lift):.3f} m < {self.lift_min_height_m:.3f} m)",
+                        now_s,
+                    )
+                    return self.state
+                ik_error_m = max(float(grasp_feedback.left_tracking_error_m), float(grasp_feedback.right_tracking_error_m))
+                if ik_error_m > self.lift_max_ik_error_m:
+                    self.trigger_fail_safe(
+                        f"抬箱后手臂 IK 误差过大 ({1000 * ik_error_m:.0f} mm > {1000 * self.lift_max_ik_error_m:.0f} mm)，不放行离架",
                         now_s,
                     )
                     return self.state

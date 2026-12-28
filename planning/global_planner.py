@@ -33,6 +33,13 @@ class GlobalPlannerConfig:
     carrying_inflate_m: float = 0.36
     empty_inflate_m: float = 0.30
     workbench_inflate_m: float = 0.24
+    # 多层货架高于手臂，按上身外形 + 步态晃动余量膨胀；窄处无解时退回上面的通用膨胀
+    rack_carrying_inflate_m: float = 0.46
+    rack_empty_inflate_m: float = 0.48
+    # 工作台/输送线面高 0.80 m，空手摆动的手会扫到；从旁边或背后路过时同样留足余量
+    workbench_wide_inflate_m: float = 0.44
+    # 首选路径对随机障碍额外多留的余量（摆动的手指外缘约 0.45 m），走不通时去掉
+    obstacle_extra_inflate_m: float = 0.10
     lidar_obs_extra_margin_m: float = 0.04
     replan_hysteresis_m: float = 0.10
     proximity_weight: float = 1.6
@@ -58,9 +65,10 @@ class GlobalGridPlanner:
         ys = self.cfg.y_min + (np.arange(self.ny, dtype=np.float64) + 0.5) * self.cfg.resolution_m
         self._grid_x, self._grid_y = np.meshgrid(xs, ys, indexing="ij")
 
-        # 预计算空手与持箱两套静态基底占据栅格
-        self._static_occ_empty = self._build_static_grid(carrying=False)
-        self._static_occ_carry = self._build_static_grid(carrying=True)
+        # 预计算静态基底占据栅格，键为 (持箱与否, 货架余量收紧, 工作台余量收紧)
+        self._static_occ: Dict[Tuple[bool, bool, bool], np.ndarray] = {
+            (c, tr, tb): self._build_static_grid(c, tr, tb) for c in (False, True) for tr in (False, True) for tb in (False, True)
+        }
 
     @classmethod
     def from_scene_config(
@@ -97,10 +105,13 @@ class GlobalGridPlanner:
 
         return cls(rack_rects=rack_rects, workbench_rects=wb_rects, config=config)
 
-    def _build_static_grid(self, carrying: bool) -> np.ndarray:
+    def _build_static_grid(self, carrying: bool, tight_rack: bool, tight_bench: bool) -> np.ndarray:
         occ = np.zeros((self.nx, self.ny), dtype=bool)
-        inf_rack = self.cfg.carrying_inflate_m if carrying else self.cfg.empty_inflate_m
-        inf_wb = self.cfg.workbench_inflate_m
+        if tight_rack:
+            inf_rack = self.cfg.carrying_inflate_m if carrying else self.cfg.empty_inflate_m
+        else:
+            inf_rack = self.cfg.rack_carrying_inflate_m if carrying else self.cfg.rack_empty_inflate_m
+        inf_wb = self.cfg.workbench_inflate_m if tight_bench else self.cfg.workbench_wide_inflate_m
 
         for rect in self.rack_rects:
             hit = (
@@ -174,6 +185,8 @@ class GlobalGridPlanner:
             carrying=carrying,
             lidar_obstacles=lidar_obstacles,
             extra_margin_offset=-self.cfg.replan_hysteresis_m,
+            tight_rack=True,
+            tight_bench=True,
         )
         return not self._line_is_free(occ, p0, p1)
 
@@ -182,9 +195,14 @@ class GlobalGridPlanner:
         carrying: bool,
         lidar_obstacles: Sequence[CircleObstacle],
         extra_margin_offset: float = 0.0,
+        tight_rack: bool = False,
+        tight_bench: bool = False,
+        wide_obstacles: bool = False,
     ) -> np.ndarray:
-        occ = (self._static_occ_carry if carrying else self._static_occ_empty).copy()
+        occ = self._static_occ[(bool(carrying), bool(tight_rack), bool(tight_bench))].copy()
         base_inf = self.cfg.carrying_inflate_m if carrying else self.cfg.empty_inflate_m
+        if wide_obstacles:
+            base_inf += self.cfg.obstacle_extra_inflate_m
         inf_r = max(0.18, base_inf + self.cfg.lidar_obs_extra_margin_m + extra_margin_offset)
         for obs in lidar_obstacles:
             if obs.is_dynamic:
@@ -193,6 +211,25 @@ class GlobalGridPlanner:
             hit = ((self._grid_x - float(obs.x)) ** 2 + (self._grid_y - float(obs.y)) ** 2) <= (r_eff * r_eff)
             occ |= hit
         return occ
+
+    def rack_clearance(self, x: float, y: float) -> float:
+        """机身中心到最近货架外沿的精确距离（米，不受栅格分辨率影响）。"""
+        return min(
+            (math.hypot(max(abs(x - r.cx) - r.hx, 0.0), max(abs(y - r.cy) - r.hy, 0.0)) for r in self.rack_rects),
+            default=float("inf"),
+        )
+
+    def is_rack_clear(self, p0: Tuple[float, float], p1: Tuple[float, float], carrying: bool) -> bool:
+        """直线 p0->p1 是否全程与货架保持上身余量；用于判断能否提前切向下一路点而不蹭到货架端头。
+
+        起点已在余量带内时（如刚离架），只要求沿途不再靠近货架。
+        """
+        need = (self.cfg.rack_carrying_inflate_m if carrying else self.cfg.rack_empty_inflate_m) - 0.03
+        need = min(need, self.rack_clearance(*p0) - 0.01, self.rack_clearance(*p1) - 0.01)
+        n = max(2, int(math.ceil(math.hypot(p1[0] - p0[0], p1[1] - p0[1]) / 0.04)))
+        return all(
+            self.rack_clearance(p0[0] + k / n * (p1[0] - p0[0]), p0[1] + k / n * (p1[1] - p0[1])) >= need for k in range(n + 1)
+        )
 
     def plan_path(
         self,
@@ -203,11 +240,36 @@ class GlobalGridPlanner:
         pre_dock_dist_m: float = 0.0,
     ) -> List[StandPose]:
         """规划从 start 到 goal 的无碰撞平滑路点队列（末项恒为 goal）。"""
-        dist_direct = math.hypot(goal.x - start.x, goal.y - start.y)
-        if dist_direct < 0.20:
+        if math.hypot(goal.x - start.x, goal.y - start.y) < 0.20:
             return [goal]
+        # 余量由宽到窄依次尝试：全部留足 -> 随机障碍收紧 -> 货架收紧 -> 全部最小余量
+        for tight_rack, tight_bench, wide in (
+            (False, False, True),
+            (False, False, False),
+            (True, False, False),
+            (True, True, False),
+        ):
+            occ = self._build_occ_with_lidar(
+                carrying=carrying,
+                lidar_obstacles=lidar_obstacles,
+                tight_rack=tight_rack,
+                tight_bench=tight_bench,
+                wide_obstacles=wide,
+            )
+            path, found = self._plan_on_grid(occ, start, goal, pre_dock_dist_m)
+            if found:
+                break
+        return path
 
-        occ = self._build_occ_with_lidar(carrying=carrying, lidar_obstacles=lidar_obstacles)
+    def _plan_on_grid(
+        self,
+        occ: np.ndarray,
+        start: StandPose,
+        goal: StandPose,
+        pre_dock_dist_m: float,
+    ) -> Tuple[List[StandPose], bool]:
+        """在给定占据栅格上做 A* + 视线拉直，返回 (路点, 是否找到)；无解时路点退化为直达。"""
+        dist_direct = math.hypot(goal.x - start.x, goal.y - start.y)
 
         # 若指定台前预对准点（如进入工作台前 0.65 m 处），先规划至预对准点，再直线对正进位
         nav_goal = goal
@@ -222,7 +284,7 @@ class GlobalGridPlanner:
 
         # 快速路径：若起终点直线本身完全无障碍，直接返回直达/预对准路点，不产生多余绕弯
         if self._line_is_free(occ, (start.x, start.y), (nav_goal.x, nav_goal.y)):
-            return [nav_goal, goal] if append_final_goal else [goal]
+            return ([nav_goal, goal] if append_final_goal else [goal]), True
 
         s_cell = self._nearest_free_cell(occ, self._world_to_grid(start.x, start.y))
         g_cell = self._nearest_free_cell(occ, self._world_to_grid(nav_goal.x, nav_goal.y))
@@ -285,7 +347,7 @@ class GlobalGridPlanner:
                     heapq.heappush(pq, (ng + h, nxt))
 
         if not found:
-            return [nav_goal, goal] if append_final_goal else [goal]
+            return ([nav_goal, goal] if append_final_goal else [goal]), False
 
         # 回溯栅格路径
         raw_pts: List[Tuple[float, float]] = [(nav_goal.x, nav_goal.y)]
@@ -318,7 +380,7 @@ class GlobalGridPlanner:
                 wyaw = math.atan2(ny_p - py, nx_p - px)
             else:
                 wyaw = nav_goal.yaw
-            if math.hypot(px - start.x, py - start.y) < 0.25 and i < len(smooth_pts) - 1:
+            if math.hypot(px - start.x, py - start.y) < 0.25 and i < len(smooth_pts) - 1 and self._line_is_free(occ, (start.x, start.y), smooth_pts[i + 1]):
                 continue
             waypoints.append(StandPose(x=float(px), y=float(py), yaw=float(wyaw)))
 
@@ -326,4 +388,4 @@ class GlobalGridPlanner:
             waypoints = [nav_goal]
         if append_final_goal:
             waypoints.append(goal)
-        return waypoints
+        return waypoints, True

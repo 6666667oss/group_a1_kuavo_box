@@ -663,6 +663,9 @@ class FreebaseNavigator:
         # 迟滞进入近距全向精调模式（进入近距后一次性锁存关闭返程短退）
         near_enter = 0.38 if self._is_return_mode else 0.34
         near_exit = 0.62 if self._is_return_mode else 0.50
+        if not self.carrying and abs(_wrap_angle_rad(self.target_pose.yaw - math.atan2(dy_w, dx_w))) > 0.90:
+            # 目标在侧方时，“先转向目标”与“混合到终态朝向”会在 0.34~0.55 m 处互相抵消而原地停住，提前改用全向微移
+            near_enter, near_exit = max(near_enter, 0.55), max(near_exit, 0.72)
         if self._force_near:
             self._near_mode = True
             self._smart_return = False

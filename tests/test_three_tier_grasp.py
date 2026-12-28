@@ -10,9 +10,11 @@ import numpy as np
 import pytest
 import yaml
 
-from experiments.runner import EpisodeConfig, _FREEBASE_Q_READY_LOW_14, run_episode
-from interfaces import BoxDetection, StandPose
-from planning.state_machine import TaskState
+from control.dual_arm_ik import DualArmIK
+from control.pregrasp_check import PreGraspChecker, PreGraspCheckResult, capsule_box_gap
+from experiments.runner import EpisodeConfig, _FREEBASE_Q_READY_LOW_14, _freebase_ready_q_for_tier, run_episode
+from interfaces import BaseStatus, BoxDetection, GraspFeedback, StandPose
+from planning.state_machine import TaskState, TaskStateMachine
 from perception.box_detector import BoxDetector, MultiFrameBoxFilter, compute_head_gaze_for_world_point
 from perception.camera_utils import compute_intrinsics_from_fovy
 from perception.multi_tier_search import (
@@ -334,3 +336,171 @@ def test_freebase_e2e_autonomous_multi_rack_patrol_without_gt() -> None:
     assert ck["inferred_rack_id"] == "R-02"
     assert ck["inferred_shelf_level"] == "mid"
     assert ck["place_gt_inside"] is True and float(ck["place_gt_oob_m"]) == 0.0
+
+
+_HIGH_GRASP_STATES = ("PRE_GRASP", "GRASP_CLOSE", "LIFT_BOX", "CLEAR_RACK")
+
+
+def _assert_high_tier_clean_done(out) -> None:
+    """上层抓取通过标准：从预抱到离架手臂全程不碰货架（500 Hz 锁存），且全流程 DONE、箱体入框。"""
+    ck = out.offline_checks
+    assert out.final_state == TaskState.DONE, f"未完赛: {out.record.note}"
+    assert ck["inferred_shelf_level"] == "high"
+    assert ck["place_gt_inside"] is True
+    hits = {k: v for k, v in ck["arm_rack_contact_max_n"].items() if k in _HIGH_GRASP_STATES}
+    assert hits == {}, f"抓取阶段手臂碰到货架 (N): {hits}"
+    assert ck["lift_end_ik_error_mm"] is not None and float(ck["lift_end_ik_error_mm"]) <= 30.0
+
+
+@pytest.mark.parametrize(
+    "offset",
+    [(0.0, 0.0, 10.0), (0.0, 0.0, -10.0), (0.025, -0.075, 12.0), (-0.025, 0.075, -12.0)],
+    ids=["yaw_pos", "yaw_neg", "shift_yaw_pos", "shift_yaw_neg"],
+)
+def test_freebase_e2e_high_tier_with_yaw_and_lateral_offsets(offset) -> None:
+    """回归：上层箱体正/负转角及横移+转角组合下，前臂不碰层板并完成全流程。"""
+    scene_cfg, ctrl_cfg = _load_freebase_configs()
+    ep_cfg = EpisodeConfig(
+        seed=0,
+        run_set="demo",
+        custom_offset=offset,
+        assistance_mode="none",
+        physics_mode="freebase",
+        rack_id="R-01",
+        shelf_level="high",
+        box_color="red",
+        start_id="S-01",
+        goal_id="ST-01",
+        num_obstacles=0,
+    )
+    _assert_high_tier_clean_done(
+        run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg, repo_root=ROOT)
+    )
+
+
+def test_freebase_e2e_high_tier_seed_13239_regression() -> None:
+    """回归：seed=13239（上层红箱 + 横移转角 + 3 障碍 + 动态行人）曾在 CLEAR_RACK 掉箱。"""
+    scene_cfg, ctrl_cfg = _load_freebase_configs()
+    ep_cfg = EpisodeConfig(
+        seed=13239,
+        run_set="demo",
+        assistance_mode="none",
+        physics_mode="freebase",
+        randomize_start=True,
+        randomize_goal=True,
+        dynamic_pedestrian=True,
+    )
+    out = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg, repo_root=ROOT)
+    assert out.offline_checks["reset_info"]["active_shelf_level"] == "high"
+    _assert_high_tier_clean_done(out)
+
+
+def test_capsule_box_gap_matches_analytic_values() -> None:
+    """胶囊-长方体间隙：外侧、棱边与穿透三种情形与解析值一致。"""
+    half = np.array([0.2, 0.5, 0.01])
+    y_axis = np.array([0.0, 1.0, 0.0])
+    args = dict(axis=y_axis, half_len=0.1, radius=0.04, box_pos=np.zeros(3), box_mat=np.eye(3), box_half=half)
+    assert capsule_box_gap(np.array([0.0, 0.0, 0.10]), **args) == pytest.approx(0.05, abs=1e-9)
+    assert capsule_box_gap(np.array([0.23, 0.0, 0.05]), **args) == pytest.approx(0.01, abs=1e-9)
+    assert capsule_box_gap(np.array([0.0, 0.0, 0.03]), **args) == pytest.approx(-0.02, abs=1e-9)
+
+
+def _high_box_detection(yaw_rad: float = 0.0) -> BoxDetection:
+    return BoxDetection(
+        valid=True,
+        center_world=np.array([1.20, 0.0, 1.29]),
+        yaw_world=yaw_rad,
+        box_size=np.array([0.34, 0.24, 0.18]),
+        confidence=0.95,
+        source="camera_vision",
+        frame_time_s=0.0,
+        camera_id="head_cam",
+    )
+
+
+def test_pre_grasp_checker_flags_too_close_and_too_far_stands() -> None:
+    """抓取前预演：标称站距通过；站得过近/过远时判不合格，并给出方向正确的站距修正。"""
+    scene_cfg, ctrl_cfg = _load_freebase_configs()
+    env = FactoryEnv(ROOT / scene_cfg["robot_model"]["xml_path"], scene_config=scene_cfg, control_config=ctrl_cfg)
+    env.load()
+    try:
+        env.reset(seed=0, run_set="dev", fixed_baseline=True, rack_id="R-01", shelf_level="high", num_obstacles=0)
+        fsm = TaskStateMachine(control_config=ctrl_cfg, formal_mode=True, scene_config=scene_cfg)
+        gen = fsm.grasp_generator
+        rm = scene_cfg["robot_model"]
+        ik = DualArmIK(control_config=ctrl_cfg, left_joint_names=rm["left_arm_joints"], right_joint_names=rm["right_arm_joints"])
+        checker = PreGraspChecker(env.model, ik, env._base_free_qpos_adr, **gen.tier_profiles["high"]["pre_grasp_check"])
+        q_ready = _freebase_ready_q_for_tier("high", gen.tier_profiles)
+        det = _high_box_detection(math.radians(10.0))
+        adr = env._base_free_qpos_adr
+
+        def _check(dist_m: float):
+            base = StandPose(1.20 - dist_m, 0.0, 0.0)
+            env.data.qpos[adr : adr + 2] = base.x, base.y
+            env.data.qpos[adr + 3 : adr + 7] = 1.0, 0.0, 0.0, 0.0
+            pre = gen.make_pre_grasp_targets(det)
+            close = gen.make_close_targets(det)
+            chain = [gen.make_pre_grasp_waypoint(det, pre), pre, close, gen.make_lift_targets(close, base_pose=base)]
+            qpos_before = env.data.qpos.copy()
+            res = checker.evaluate(env.data, chain, q_ready[:7], q_ready[7:])
+            assert np.array_equal(qpos_before, env.data.qpos), "预演不得改动仿真状态"
+            return res
+
+        nominal, near, far = _check(0.635), _check(0.50), _check(0.80)
+        assert nominal.ok, nominal
+        assert (not near.ok) and near.blocking and near.stand_dist_correction_m > 0.0, near
+        assert (not far.ok) and far.blocking and far.stand_dist_correction_m < 0.0, far
+    finally:
+        env.close()
+
+
+def _fsm_at_recheck(scene_cfg, ctrl_cfg, check):
+    fsm = TaskStateMachine(control_config=ctrl_cfg, formal_mode=True, scene_config=scene_cfg)
+    fsm.pre_grasp_check = check
+    fsm.step(0.0)
+    fsm.step(0.1, detection=_high_box_detection())
+    return fsm
+
+
+def _drive_to_recheck(fsm, now_s: float) -> StandPose:
+    fsm.step(now_s)
+    stand = fsm.get_command().base_target
+    fsm.step(now_s + 0.1, base_status=BaseStatus(True, False, stand, 0.0, 0.0))
+    assert fsm.state == TaskState.RECHECK
+    return stand
+
+
+def test_fsm_pre_grasp_check_retries_then_blocks_or_proceeds() -> None:
+    """预演不合格先调整站距重新靠架；次数用尽后，预测会碰撞则停机，仅余量偏小则继续抓取。"""
+    scene_cfg, ctrl_cfg = _load_freebase_configs()
+    det = _high_box_detection()
+    for blocking, final_state in ((True, TaskState.FAIL_SAFE), (False, TaskState.PRE_GRASP)):
+        bad = PreGraspCheckResult(False, 0.004, 0.0, 0.03, "间隙不足", blocking)
+        fsm = _fsm_at_recheck(scene_cfg, ctrl_cfg, lambda chain: bad)
+        t, stands = 1.0, []
+        for _ in range(fsm.max_pre_grasp_retries):
+            stands.append(_drive_to_recheck(fsm, t))
+            assert fsm.step(t + 0.2, detection=det) == TaskState.PLAN_STAND
+            t += 1.0
+        stands.append(_drive_to_recheck(fsm, t))
+        assert fsm.step(t + 0.2, detection=det) == final_state
+        # 每次重试都按修正量站得更远
+        assert np.allclose(np.diff([s.x for s in stands]), -0.03, atol=1e-6)
+        fsm.reset(0.0)
+        assert fsm.stand_planner.stand_dist_correction_m == 0.0
+
+
+@pytest.mark.parametrize("ik_error_m, expected", [(0.005, TaskState.CLEAR_RACK), (0.063, TaskState.FAIL_SAFE)])
+def test_fsm_blocks_clear_rack_when_lift_ik_error_is_large(ik_error_m: float, expected: TaskState) -> None:
+    """抬箱结束时手臂 IK 误差过大（旧版 63 mm 仍放行后掉箱）不得进入离架。"""
+    scene_cfg, ctrl_cfg = _load_freebase_configs()
+    fsm = _fsm_at_recheck(scene_cfg, ctrl_cfg, None)
+    _drive_to_recheck(fsm, 1.0)
+    assert fsm.step(1.2, detection=_high_box_detection()) == TaskState.PRE_GRASP
+
+    def _fb(err: float = 0.0) -> GraspFeedback:
+        return GraspFeedback(True, True, True, True, False, True, err, 0.0, extra={"box_lift_height_m": 0.12})
+
+    assert fsm.step(2.0, grasp_feedback=_fb()) == TaskState.GRASP_CLOSE
+    assert fsm.step(3.0, grasp_feedback=_fb()) == TaskState.LIFT_BOX
+    assert fsm.step(4.0, grasp_feedback=_fb(ik_error_m)) == expected

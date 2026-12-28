@@ -122,6 +122,12 @@ class LocalMPPIConfig:
     safety_box_inflate_m: float = 0.020
     safety_hand_y_pad_m: float = 0.025
     empty_arm_radius_m: float = 0.345
+    # 高于手臂的货架（rect.z_max >= tall_rect_min_z_m）按实测上身外形避让：持箱肘部外缘 0.41 m、空手摆臂 0.46 m
+    tall_rect_min_z_m: float = 1.00
+    tall_rect_radius_carrying_m: float = 0.42
+    tall_rect_radius_empty_m: float = 0.46
+    tall_rect_radius_min_m: float = 0.30
+    dock_rect_radius_m: float = 0.21   # 正在靠架的目标货架允许贴近，只按躯干/腿部包络校核
     arm_sweep_margin_m: float = 0.050
     arm_sweep_tracking_margin_m: float = 0.020
     static_hard_margin_m: float = 0.050
@@ -156,6 +162,9 @@ class LocalMPPIConfig:
             "safety_box_inflate_m",
             "safety_hand_y_pad_m",
             "empty_arm_radius_m",
+            "tall_rect_radius_carrying_m",
+            "tall_rect_radius_empty_m",
+            "dock_rect_radius_m",
             "arm_sweep_margin_m",
             "arm_sweep_tracking_margin_m",
             "static_hard_margin_m",
@@ -487,6 +496,8 @@ class LocalMPPIAvoidance:
     ) -> None:
         self.cfg = config or LocalMPPIConfig()
         self.static_rects: List[StaticRectObstacle] = list(static_rects or [])
+        self.dock_rect_name: Optional[str] = None  # 正在靠架作业的货架名，由执行层按任务阶段设置
+        self._guide_xy: Optional[Tuple[float, float]] = None
         self._rng = np.random.default_rng(self.cfg.seed)
         self._last_cmd = np.zeros(3, dtype=np.float64)
         self._warm_u: Optional[np.ndarray] = None
@@ -512,6 +523,8 @@ class LocalMPPIAvoidance:
         self.infeasible_normal_cmd_count: int = 0
 
     def reset(self) -> None:
+        self.dock_rect_name = None
+        self._guide_xy = None
         self._rng = np.random.default_rng(self.cfg.seed)
         self._last_cmd.fill(0.0)
         self._warm_u = None
@@ -535,6 +548,20 @@ class LocalMPPIAvoidance:
         self._mode_last_switch_s = -1e9
         self._guide_mode = "DIRECT"
         self.infeasible_normal_cmd_count = 0
+
+    def _rect_body_radius(self, rect: StaticRectObstacle, carrying: bool) -> float:
+        """机身相对静态矩形的避让半径：矮工作台只会碰到躯干/腿部，高货架会碰到肘部与摆动的手臂。"""
+        if rect.z_max < self.cfg.tall_rect_min_z_m:
+            return 0.16
+        if rect.name == self.dock_rect_name:
+            return self.cfg.dock_rect_radius_m
+        radius = self.cfg.tall_rect_radius_carrying_m if carrying else self.cfg.tall_rect_radius_empty_m
+        if self._guide_xy is not None:
+            # 全局规划只在没有更宽通道时才给出贴近货架的路点，此时按路点间距放行，避免在通道口停死
+            gx, gy = self._guide_xy
+            guide_gap = float(self._rect_signed_gap(np.array([gx]), np.array([gy]), rect, 0.0)[0])
+            radius = min(radius, max(self.cfg.tall_rect_radius_min_m, guide_gap - 0.02))
+        return radius
 
     @staticmethod
     def _rect_signed_gap(px: np.ndarray, py: np.ndarray, rect: StaticRectObstacle, r_body: float) -> np.ndarray:
@@ -861,7 +888,8 @@ class LocalMPPIAvoidance:
             py = np.array([[p[1] for p in sample_pts]], dtype=np.float64)
             min_rect_gap = float("inf")
             for rect in self.static_rects:
-                g = float(np.min(self._rect_signed_gap(px, py, rect, self.cfg.torso_radius_m)))
+                r_rect = max(self.cfg.torso_radius_m, self._rect_body_radius(rect, carrying))
+                g = float(np.min(self._rect_signed_gap(px, py, rect, r_rect)))
                 min_rect_gap = min(min_rect_gap, g)
             rect_pen = (
                 (20.0 if min_rect_gap < 0.0 else 0.0)
@@ -995,14 +1023,20 @@ class LocalMPPIAvoidance:
         p0y = np.array([pose.y], dtype=np.float64)
         p0w = np.array([pose.yaw], dtype=np.float64)
 
-        # 1. 静态矩形障碍（料架/工作台台面高 0.80 m，低于持箱/端臂高度，使用躯干/腿部包络 0.16 m）
+        # 1. 静态矩形障碍（工作台面高 0.80 m 低于持箱高度，用躯干/腿部包络；多层货架高于手臂，用上身外形）
         for rect in self.static_rects:
-            gap = self._rect_signed_gap(px_sub, py_sub, rect, 0.16)
+            r_rect = self._rect_body_radius(rect, carrying)
+            tall = r_rect > 0.16
+            gap = self._rect_signed_gap(px_sub, py_sub, rect, r_rect)
             g_min_k = np.min(gap, axis=1)
-            min_all_gap = np.minimum(min_all_gap, g_min_k)
-            g0_r = float(self._rect_signed_gap(p0x, p0y, rect, 0.16)[0])
+            # min_all_gap 供急停让行判定使用，保持躯干口径：站在货架旁停让行人仍视为安全
+            min_all_gap = np.minimum(min_all_gap, g_min_k + (r_rect - 0.16))
+            g0_r = float(self._rect_signed_gap(p0x, p0y, rect, r_rect)[0])
             if g0_r >= 0.01:
                 feasible_mask &= g_min_k >= 0.01
+            elif tall:
+                # 离架后或避让行人时可能已处于上身余量带内：只要求不再靠近，由代价项引导向外离开
+                feasible_mask &= g_min_k >= g0_r - 0.01
             else:
                 feasible_mask &= (g_min_k >= g0_r - 0.005) & (np.min(gap[:, escape_start_idx:], axis=1) >= 0.01)
             hit_mask = gap < 0.02
@@ -1132,7 +1166,7 @@ class LocalMPPIAvoidance:
 
         hit_mask = np.zeros((num_arcs, n_steps), dtype=bool)
         for rect in self.static_rects:
-            g_r = self._rect_signed_gap(fx, fy, rect, 0.16)
+            g_r = self._rect_signed_gap(fx, fy, rect, self._rect_body_radius(rect, carrying))
             hit_mask |= g_r < 0.02
         for obs in obstacles:
             if obs.is_dynamic:
@@ -1367,6 +1401,7 @@ class LocalMPPIAvoidance:
     ) -> AvoidanceDecision:
         """100 Hz 安全监控 + 40 ms 整数 tick MPPI 硬可行性规划 + 7.5 s 动态解析横穿停让。"""
         t_now = float(sim_time_s)
+        self._guide_xy = (float(target.x), float(target.y))
         tick_idx = int(round(t_now / 0.01)) if tick_index is None else int(tick_index)
         dt_since_monitor = (t_now - self._last_monitor_time_s) if self._last_monitor_time_s >= 0.0 else 0.01
         self._last_monitor_time_s = t_now
@@ -1701,7 +1736,12 @@ class LocalMPPIAvoidance:
         )
         # 检查动态障碍在未来 7.5 s 内是否会横穿 pose -> target 走廊中段
         path_crossing_threat = False
-        if has_dynamic_raw:
+        # “行人是否够近需要停让”只看到动态障碍自身的净空；若误用含静态障碍的最近净空，
+        # 站在纸箱旁时几米外的行人也会触发停让并长时间不解除
+        dyn_gap = self.current_safety_clearance(
+            pose, [o for o in obstacles if o.is_dynamic], carrying, arm_raised=arm_raised
+        )
+        if has_dynamic_raw and dyn_gap < 1.50:
             s_pts = np.linspace(0.15, 0.85, 6)
             sx = pose.x + s_pts * (target.x - pose.x)
             sy = pose.y + s_pts * (target.y - pose.y)
@@ -1732,8 +1772,8 @@ class LocalMPPIAvoidance:
                 want_dynamic_stop = True
             elif stop_is_safe and (
                 (cur_cross_gap < 0.28 and cur_cross_t <= 2.6)
-                or (corridor_blocking_soon and cur_safety_gap < 0.85)
-                or (path_crossing_threat and cur_safety_gap < 1.35)
+                or (corridor_blocking_soon and dyn_gap < 0.85)
+                or (path_crossing_threat and dyn_gap < 1.35)
             ):
                 want_dynamic_stop = True
 

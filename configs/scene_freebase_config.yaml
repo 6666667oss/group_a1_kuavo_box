@@ -145,6 +145,7 @@ rack:
   half_width_y_m: 0.50
   pillar_margin_m: 0.08
   clear_rack_dist_m: 0.42
+  clear_rack_roomy_gap_m: 1.00        # 身后没有障碍时退到离货架前缘这么远再转身；持箱转身会侧漂约 0.3 m
   pick_shelf_height_m: 0.82
   num_levels: 3
   default_shelf_level: "mid"
