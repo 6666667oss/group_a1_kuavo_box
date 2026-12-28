@@ -9,9 +9,9 @@
 ## 1. 核心能力概览
 
 - **全真物理自由浮动双足（`freebase`，默认模式）**：基于 Kuavo `biped_s45` 6-DOF `<freejoint/>`、28 路 500 Hz 纯力矩执行器、26 个鞋底真实地面碰撞体与 10 处全身连杆碰撞体，集成官方 50 Hz ONNX AMP-RL 步行策略（`robots/kuavo/policy_v45_amp.onnx`）与 `FreebaseNavigator` 三档速度闭环控制；同时保留 `planar` 兼容基线（12-DOF 解析腿部 IK + 3-DOF 平面平衡引导）。
-- **4 联 × 3 层货架双向取放与真物理下蹲**：支持 `R-01`~`R-04` 四个三层货架（下层 `L1=0.44 m` / 中层 `L2=0.82 m` / 上层 `L3=1.20 m`）西/东双向接近；下层抓取通过 `FreebaseSquatController`（500 Hz 矢状面 IK + 足底支反力前馈 + CoM 闭环）完成平滑深蹲、抱箱、起身并无扰切回 AMP-RL 步行。
-- **零真值泄漏的多色多面视觉感知**：支持 `red / blue / green` 三色 2×3 六料格注塑箱（12 个结构碰撞体），通过 `BoxDetector` 顶面+立面融合定位、`MultiFrameBoxFilter` 多帧离群剔除及 `MultiTierRackSearcher` 跨货架主动巡检，纯视觉反推目标货架、接近侧与层高；落台后由 `PlaceChecker` 执行顶面点云 SVD 倾角与四角入框核验。
-- **头部激光雷达感知与动静态避障**：头部倒装 Livox Mid-360 3D 激光雷达（10 Hz）驱动 `LidarObstacleTracker` 聚类与速度估计，结合 `GlobalGridPlanner`（2D 栅格 A\* 实时重规划）、`LocalMPPIAvoidance`（25 Hz 硬可行 MPPI + 100 Hz 安全监控 + `ArmSweepChecker`）与 500 Hz 障碍碰撞锁存，在随机静态障碍（堆叠箱/静止 AMR）与车间随机路径动态行人环境下实现零碰撞转运。
+- **4 联 × 3 层货架双向取放与真物理下蹲**：支持 `R-01`~`R-04` 四个三层货架（下层 `L1=0.44 m` / 中层 `L2=0.82 m` / 上层 `L3=1.20 m`）西/东双向接近；下层抓取通过 `FreebaseSquatController`（500 Hz 矢状面 IK + 足底支反力前馈 + CoM 闭环）完成平滑深蹲、抱箱、起身并无扰切回 AMP-RL 步行。三层共用同一套靠架、抓取和离架流程；伸手前先预演整个动作（`PreGraspChecker`），离货架太近或够不到就调整站位。
+- **零真值泄漏的多色多面视觉感知**：支持 `red / blue / green` 三色 2×3 六料格注塑箱（12 个结构碰撞体），通过 `BoxDetector` 顶面+立面融合定位、`MultiFrameBoxFilter` 多帧离群剔除及 `MultiTierRackSearcher` 主动搜箱（先在起点扫视全部货架，看到后直接前往；没看到再逐个走近），纯视觉反推目标货架、接近侧与层高；落台后由 `PlaceChecker` 执行顶面点云 SVD 倾角与四角入框核验。
+- **头部激光雷达感知与动静态避障**：头部倒装 Livox Mid-360 3D 激光雷达（10 Hz）驱动 `ObstacleMap` 静止障碍格子地图与 `LidarObstacleTracker` 动态目标跟踪，结合 `RouteKeeper` + `GlobalGridPlanner`（2D 栅格 A\* 实时重规划）、`LocalMPPIAvoidance`（25 Hz 硬可行 MPPI + 100 Hz 安全监控 + `ArmSweepChecker`）与 500 Hz 障碍碰撞锁存，在随机静态障碍（堆叠箱/静止 AMR）与车间随机路径动态行人环境下完成避障转运。
 - **纯物理双臂抓持**：双臂 7-DOF DLS-IK（`mujoco.mj_jacSite`）+ 五次多项式 SE(3) 插值 + 9 块仿生指掌刚体碰撞体 + 局部高静摩擦接触对，默认无任何吸附约束（`assistance_mode: "none"`），同时保留可选门控 `gated_weld` 验证模式。
 
 ---
@@ -43,19 +43,23 @@ group_a1_kuavo_box/
 │   └── assets/                      # 自生成纹理与 generate_assets.py
 ├── perception/
 │   ├── camera_utils.py              # 相机内参、深度反投影与 MuJoCo <-> OpenCV 坐标转换
+│   ├── obstacle_map.py              # 静止障碍格子地图（盲区内不遗忘）
 │   ├── box_detector.py              # 多色三层周转箱顶面+立面融合检测与多帧滤波
-│   ├── multi_tier_search.py         # 零真值多货架×三层主动视觉巡检与纯视觉层高推断
-│   ├── lidar_obstacle_tracker.py    # 头部 Livox Mid-360 点云聚类与动态目标速度跟踪
+│   ├── multi_tier_search.py         # 起点扫视 + 逐架搜箱，纯视觉反推货架与层高
+│   ├── lidar_obstacle_tracker.py    # 头部 Livox Mid-360 点云聚类与走动目标跟踪
 │   └── place_checker.py             # 工作台放置区域 SVD 倾角与入框核验
 ├── planning/
+│   ├── route_keeper.py              # 行走路线统一入口（没有路时等待并重试）
 │   ├── global_planner.py            # 2D 栅格 A* 全局路径规划器（支持雷达实时重规划）
 │   ├── stand_planner.py             # 货架双侧与双工位站位规划、可达性筛查
 │   ├── grasp_points.py              # 分层抓点与阶段目标 SE(3) 位姿生成
 │   └── state_machine.py             # 18 状态任务有限状态机（含 formal_mode 真值门禁）
 ├── control/
+│   ├── robot_outline.py             # 机器人外形的唯一定义（规划与避障共用）
+│   ├── pregrasp_check.py            # 伸手前预演，检查全身与货架间隙
 │   ├── amp_rl_controller.py         # 乐聚 kuavo_v45 50 Hz ONNX AMP-RL 策略与 500 Hz 腿部 PD
 │   ├── freebase_navigator.py        # 自由浮动双足三档速度闭环、阻尼与刹车滞回导航器
-│   ├── squat_controller.py          # L1 下层抓取 500 Hz 准静态深蹲/起身平衡控制器
+│   ├── squat_controller.py          # 500 Hz 准静态下蹲/起身平衡控制器
 │   ├── local_mppi_avoidance.py      # 25 Hz 硬可行局部 MPPI 避障与挥臂防碰守卫
 │   ├── dual_arm_ik.py               # 基于 mujoco.mj_jacSite 的 7-DOF 双臂 DLS-IK
 │   ├── grasp_controller.py          # 双臂夹持、持箱基座随动、接触力校验与门控辅助
@@ -74,7 +78,7 @@ group_a1_kuavo_box/
 ├── docs/
 │   ├── scene_beautify_report.md     # 2×3 料格箱与早期场景美化回归报告
 │   └── figures/                     # 诊断曲线与视觉叠加图
-├── tests/                           # 共 91 项单元、物理、避障、三层抓取与扩展车间 E2E 测试
+├── tests/                           # 共 138 项单元、物理、避障、三层抓取与扩展车间 E2E 测试
 ├── requirements.txt                 # 锁定依赖版本
 └── README.md
 ```
@@ -93,8 +97,8 @@ pip install -r requirements.txt
 ### 运行演示（`experiments.run_single_demo`）
 ```bash
 # 1. [默认] 全随机扩展车间（随机货架/三层/三色/起终点/2~4静态障碍 + 动态行人）+ 3D 交互窗口
-#    窗口热键：R / Backspace 重新开始，Space / P 暂停/继续
-python -m experiments.run_single_demo --viewer
+#    窗口热键：R / Backspace 重新开始，Space / P 暂停/继续；终端开头会打印 seed，加 --seed 可重看
+python -m experiments.run_single_demo --viewer --output-dir experiments/results/view
 
 # 2. 固定基准位（R-01 中层蓝箱、零扰动、无随机障碍、无行人）+ 录屏
 python -m experiments.run_single_demo --fixed-baseline --record-video --output-dir experiments/results/freebase_demo
@@ -102,7 +106,8 @@ python -m experiments.run_single_demo --fixed-baseline --record-video --output-d
 # 3. 指定货架 / 层高 / 颜色 / 起终点 / 障碍数 / 关闭动态行人
 python -m experiments.run_single_demo \
   --seed 42 --rack-id R-02 --shelf-level low --box-color green \
-  --start-id S-01 --goal-id ST-02 --obstacles 3 --no-pedestrian --viewer
+  --start-id S-01 --goal-id ST-02 --obstacles 3 --no-pedestrian --viewer \
+  --output-dir experiments/results/view
 
 # 4. 指定极限箱体位姿偏移（与 --fixed-baseline 互斥）
 python -m experiments.run_single_demo --dx 0.015 --dy 0.11 --dyaw 20 --output-dir experiments/results/corner_demo
@@ -110,6 +115,8 @@ python -m experiments.run_single_demo --dx 0.015 --dy 0.11 --dyaw 20 --output-di
 # 5. 保留 planar 兼容基线演示
 python -m experiments.run_single_demo --fixed-baseline --physics-mode planar --record-video --output-dir experiments/results/fixed_demo
 ```
+
+> 不写 `--output-dir` 时，结果会存进 `experiments/results/single_demo` 并覆盖原有内容。
 
 主要 CLI 参数一览（完整列表见 `python -m experiments.run_single_demo --help`）：
 - `--physics-mode {freebase,planar}`：物理仿真模式（默认 `freebase`）。
@@ -120,6 +127,8 @@ python -m experiments.run_single_demo --fixed-baseline --physics-mode planar --r
 - `--viewer` / `--speed FLOAT` / `--hold-end FLOAT` / `--record-video` / `--output-dir PATH`：可视化、录屏与输出目录控制。
 
 ### 批量试验、边界压测与视觉评估
+批跑与边界压测目前默认使用 `planar` 兼容配置，不代表三层车间主线的表现。
+
 ```bash
 # 开发扰动集批跑与分析出图
 python -m experiments.run_batch_trials --seeds configs/dev_seeds.yaml --output experiments/results/dev_trials.csv --evidence-root experiments/results/dev_trials_evidence --overwrite
@@ -132,13 +141,16 @@ python -m experiments.run_boundary_stress --output-dir experiments/results/bound
 python -m experiments.eval_scene_vision --output-dir experiments/results/scene_vision_eval
 ```
 
-### 运行测试（共 91 项）
+### 运行测试（共 138 项）
 ```bash
 # 快速核心契约与模块单元测试
 python -m pytest -q tests/test_contracts.py tests/test_planning_m3.py tests/test_scene_m1.py tests/test_perception_m2.py tests/test_control_m4.py
 
-# 三层货架抓取、多面视觉与 500 Hz 下蹲专项测试（8 tests）
+# 三层货架抓取、起点扫视、抓前预演与 500 Hz 下蹲专项测试（26 tests）
 python -m pytest -q tests/test_three_tier_grasp.py
+
+# 离货架距离、障碍记忆与路线约定（15 + 14 tests）
+python -m pytest -q tests/test_rack_clearance.py tests/test_route_contract.py
 
 # 扩展车间多障碍、双向取放与动态行人专项测试（6 tests）
 python -m pytest -q tests/test_workshop_optimization.py
@@ -146,37 +158,28 @@ python -m pytest -q tests/test_workshop_optimization.py
 # 局部 MPPI 避障与自由浮动双足物理测试（24 + 18 tests）
 python -m pytest -q tests/test_local_avoidance.py tests/test_freebase_physics.py
 
-# 全量回归测试（含多个长耗时 E2E 仿真）
+# 全量回归测试（含多个长耗时 E2E 仿真；并行跑法见 CLAUDE.md 第 7 节）
 python -m pytest -v
 ```
 
 ---
 
-## 4. 当前开发进度与已知问题（交接状态）
+## 4. 当前开发进度与已知问题（2026-12-28）
 
-### 已完成进度（已验证可运行）
-- **运动控制与避障主线（Stage 1–4）**：500 Hz 障碍碰撞锁存、100 Hz 速度闭环与超速阻尼/刹车滞回、25 Hz 硬可行 MPPI + 100 Hz 安全监控 + `ArmSweepChecker` 挥臂防碰守卫、动作重叠与预凝视均已集成并通过回归测试。
-- **真实扩建车间场景**：4 联三层货架（`R-01`~`R-04`）双向取放、红/蓝/绿三色 2×3 六料格箱、双目标工位（`ST-01`/`ST-02`）、连续随机起终点、2~4 个静态障碍（堆叠箱/静止 AMR）、车间随机路径动态行人、头部倒装 Livox Mid-360 激光雷达跟踪 + 2D 栅格 A\* 实时重规划 + 19-arc 3D 路径可视化均已打通。
-- **三层货架抓取与零真值巡检（最新开发进度）**：已实现 `MultiTierRackSearcher` 跨货架×三层主动视觉巡检、`BoxDetector` 顶面+立面融合三色检测与 `MultiFrameBoxFilter`、`FreebaseSquatController` 500 Hz 真物理深蹲/起身与 AMP-RL 无扰切换，以及 `low/mid/high` 三层差异化抓姿与离架流程。固定基准下 `tests/test_three_tier_grasp.py`（含上/中/下三层纯视觉纯物理闭环 + `R-02` 跨货架绿箱巡检）及核心单元测试均通过。
+### 已完成
+- **运动控制与避障**：500 Hz 障碍碰撞锁存、100 Hz 速度闭环、25 Hz MPPI 避障与挥臂防碰；规划和避障共用同一份机器人外形，静止障碍用格子地图记录，找不到路时原地等待并重试。
+- **扩建车间场景**：4 联三层货架双侧取放、三色料箱、双工位、连续随机起终点、2~4 个静态障碍、动态行人。
+- **三层抓取**：起点扫视定位、直线靠架、抓前预演、抓取、离架三层共用一套流程。之前的上层掉箱问题（`seed=13239`）已修复并加入回归测试。
+- **验证情况**：138 项测试全部通过；提交前的版本在 13 个未用过的随机场景（上层 4、中层 4、下层 5）中全部完成。样本不大，还不能当作正式成功率。
 
-### 当前已知问题与待解决事项
-1. **[P0] 上层货架（`high`）在随机位姿扰动下 `CLEAR_RACK` 偶发掉箱**
-   - **已复现样本**：`seed=13239`（原始日志保留在 `experiments/results/single_demo/events.json` 与 `trajectory.csv`），工况为 `R-01` `high` 层（`1.20 m`）红箱，带偏移 `dy=-0.065 m, dyaw=+9.8°`，开启 3 个静态障碍与动态行人。
-   - **复现命令**：
-     ```bash
-     python -m experiments.run_single_demo --seed 13239 --viewer
-     ```
-   - **现象与排查线索**：`PERCEIVE_BOX`（`6.94 mm`）、`RECHECK`（`2.43 mm`）、`GRASP_CLOSE` 与 `LIFT_BOX`（抬升 `0.148 m`）均成功，但闭合至抬升期间机身航向持续漂移（`base_yaw` 从 `+0.08 rad` 偏至 `-0.22 rad`），导致 `CLEAR_RACK`（`pull_in` → `walk_back` → `lower_tuck`）阶段左臂 IK 跟踪误差发散（`63 mm → 212 mm → 493 mm`），最终在 `t=42.8 s` 双侧接触失联、箱体跌落（`FAIL_SAFE`，`tuck_completed=false`）。
-   - **相关代码**：`experiments/runner.py`（`fb_high_clear_phase` 段，约 L2601–L2646）、`configs/control_freebase_config.yaml`（`tier_grasp_profiles.high`，L45–L54）。
-   - **延伸待办**：目前三层抓取仅验证了固定基准与少量种子，**尚未完成 `low/mid/high` × 随机位姿偏移 × 多障碍/动态行人的大样本随机泛化压测与鲁棒性收口**。
-2. **[P1] 全随机多货架 + 动态行人场景下 `PERCEIVE_BOX` 搜箱耗时偏长**
-   - 在上述 `seed=13239` 运行中，`PERCEIVE_BOX` 阶段耗时 `26.91 s`（随机起点跨通道巡检叠加动态行人避让停车 `contact_stop_ticks=847`），需进一步优化巡检路径排序与空手巡检期的动态让行策略。
-3. **[P1] 批跑与边界压测入口仍默认指向旧 `planar` 基线**
-   - `experiments/run_batch_trials.py` 与 `experiments/run_boundary_stress.py` 默认加载 `configs/scene_config.yaml` / `configs/control_config.yaml`（`planar` 模式），尚未切换或扩展为 `freebase` 三层扩展车间的批量泛化压测入口。
-4. **[P2] 架构与场景遗留项**
-   - `experiments/runner.py` 中 `run_episode` 单函数已超 3,300 行（L276–L3669），`freebase` 三层分相逻辑与通用状态机高度耦合，建议后续按阶段拆分模块。
-   - `scene/factory_decor.xml` 中的厂房四面墙与输送线等均为纯视觉几何（`contype=0`），不提供物理围墙阻挡。
-   - `configs/eval_seeds.yaml` 默认 `locked: false`（直接用其运行 `run_batch_trials.py` 会触发锁定门禁，演练需加 `--allow-unlocked`）。
+### 已知问题
+1. **[P1] 走路不准**：实际前后速度与指令有偏差，横移很弱，到位时要慢慢挪。原因已查清（手臂自然摆动和固定时，走路模型的反应不同），实测数据与改法建议见 [CLAUDE.md](CLAUDE.md) 第 6 节。
+2. **[P1] 返程过窄处可能卡住**：箱子已放好，回程站住不动。复现：`--seed 510 --shelf-level high`。
+3. **[P1] 抱箱起步时手臂可能碰货架**：`--seed 406`、`--seed 511`（`--shelf-level high`）出现过，现版本未重测。
+4. **[P2] 中层极端摆放会放弃抓取**：箱子靠边又斜向立柱时手伸不进去，会主动停止。例：`--seed 509 --shelf-level mid`。
+5. **[P2] 让行偏保守**：行人走开后仍会多等约 3 s。
+6. **[P2] 缺少固定考题**：`run_batch_trials.py`、`run_boundary_stress.py` 默认仍用 `planar` 配置，还没有三层车间的批量成功率。
+7. **[P2] 结构遗留**：`experiments/runner.py` 的 `_execute_episode_once` 约 3,000 行，建议按阶段拆分；厂房围墙和输送线为纯视觉（`contype=0`）；`configs/eval_seeds.yaml` 默认 `locked: false`，演练需加 `--allow-unlocked`。
 
 ---
 
