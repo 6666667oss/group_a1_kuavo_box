@@ -44,7 +44,7 @@ MODES: dict[str, dict[str, Any]] = {
         "scene_config": "scene_freebase_config.yaml",
         "control_config": "control_freebase_config.yaml",
         "far": {"base": (0.0, 0.0, 0.0), "pitch": 0.08},
-        "near": {"base": (0.80, 0.0, 0.0), "pitch": 0.42},
+        "near": {"base": (0.50, 0.0, 0.0), "pitch": 0.36},
     },
 }
 

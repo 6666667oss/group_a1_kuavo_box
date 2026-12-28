@@ -87,140 +87,116 @@
   <geom name="decor_east_lane_s" type="box" pos="2.66 -2.85 0.0012" size="1.00 0.022 0.0006" rgba="0.84 0.70 0.24 1" contype="0" conaffinity="0"/>
   <geom name="decor_east_lane_n" type="box" pos="2.66 2.55 0.0012"  size="1.00 0.022 0.0006" rgba="0.84 0.70 0.24 1" contype="0" conaffinity="0"/>
 
-  <!-- ===================== 4. 4 联统一规格双面可接近货架排细节（R-01~R-04，东西两侧全开放） ===================== -->
-  <!-- R-01 (y=0.00): 下层中性工业料盒 / 两侧斜撑(前后不加背撑) / 4立柱护角 / 双面警示边条与 R-01 小标牌 -->
-  <geom name="decor_rack_bin_1" type="box" pos="1.20 -0.30 0.405" size="0.13 0.105 0.055" rgba="0.46 0.43 0.39 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_bin_2" type="box" pos="1.20 0.00 0.405"  size="0.13 0.105 0.055" rgba="0.54 0.56 0.58 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_bin_3" type="box" pos="1.20 0.30 0.405"  size="0.13 0.105 0.055" rgba="0.34 0.36 0.39 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_bin_label_1w" type="box" pos="1.069 -0.30 0.41" size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_bin_label_2w" type="box" pos="1.069 0.00 0.41"  size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_bin_label_3w" type="box" pos="1.069 0.30 0.41"  size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_bin_label_1e" type="box" pos="1.331 -0.30 0.41" size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_bin_label_2e" type="box" pos="1.331 0.00 0.41"  size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_bin_label_3e" type="box" pos="1.331 0.30 0.41"  size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_brace_left_a"  type="capsule" fromto="1.03 0.503 0.35 1.37 0.503 0.78"   size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_brace_left_b"  type="capsule" fromto="1.37 0.503 0.35 1.03 0.503 0.78"   size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_brace_right_a" type="capsule" fromto="1.03 -0.503 0.35 1.37 -0.503 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_brace_right_b" type="capsule" fromto="1.37 -0.503 0.35 1.03 -0.503 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <!-- ===================== 4. 4 联统一规格三层双面可接近货架排细节（R-01~R-04，下/中/上三层均开放无杂物） ===================== -->
+  <!-- R-01 (y=0.00): 两侧斜撑(前后不加背撑) / 4立柱护角 / 三层双面警示边条与 R-01 小标牌 -->
+  <geom name="decor_rack_brace_left_a"  type="capsule" fromto="1.03 0.503 0.44 1.37 0.503 0.80"   size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_rack_brace_left_b"  type="capsule" fromto="1.37 0.503 0.44 1.03 0.503 0.80"   size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_rack_brace_right_a" type="capsule" fromto="1.03 -0.503 0.44 1.37 -0.503 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_rack_brace_right_b" type="capsule" fromto="1.37 -0.503 0.44 1.03 -0.503 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
   <geom name="decor_rack_guard_fl"      type="box" pos="1.02 0.48 0.14"  size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_rack_guard_fr"      type="box" pos="1.02 -0.48 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_rack_guard_bl"      type="box" pos="1.38 0.48 0.14"  size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_rack_guard_br"      type="box" pos="1.38 -0.48 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_front_strip"   type="box" pos="0.9965 0 0.810"  size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_rack_back_strip"    type="box" pos="1.4035 0 0.810"  size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_sign_rack_back"     type="box" pos="0.996 0.34 0.782" size="0.002 0.088 0.027" rgba="0.18 0.21 0.24 1" contype="0" conaffinity="0"/>
-  <geom name="decor_sign_rack"          type="plane" pos="0.993 0.34 0.782" size="0.084 0.025 0.001" xyaxes="0 -1 0 0 0 1" material="sign_rack_mat" contype="0" conaffinity="0"/>
-  <geom name="decor_sign_rack_e"        type="plane" pos="1.407 -0.34 0.782" size="0.084 0.025 0.001" xyaxes="0 1 0 0 0 1" material="sign_rack_mat" contype="0" conaffinity="0"/>
+  <geom name="decor_rack_l1_strip_w"    type="box" pos="0.9965 0 0.432"  size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_rack_l1_strip_e"    type="box" pos="1.4035 0 0.432"  size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_rack_front_strip"   type="box" pos="0.9965 0 0.812"  size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_rack_back_strip"    type="box" pos="1.4035 0 0.812"  size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_rack_l3_strip_w"    type="box" pos="0.9965 0 1.192"  size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_rack_l3_strip_e"    type="box" pos="1.4035 0 1.192"  size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_sign_rack_back"     type="box" pos="0.996 0.34 1.662" size="0.002 0.088 0.027" rgba="0.18 0.21 0.24 1" contype="0" conaffinity="0"/>
+  <geom name="decor_sign_rack"          type="plane" pos="0.993 0.34 1.662" size="0.084 0.025 0.001" xyaxes="0 -1 0 0 0 1" material="sign_rack_mat" contype="0" conaffinity="0"/>
+  <geom name="decor_sign_rack_e"        type="plane" pos="1.407 -0.34 1.662" size="0.084 0.025 0.001" xyaxes="0 1 0 0 0 1" material="sign_rack_mat" contype="0" conaffinity="0"/>
 
-  <!-- R-02 (y=+1.20): 同规格双面取箱架细节 -->
-  <geom name="decor_r2_bin_1" type="box" pos="1.20 0.90 0.405" size="0.13 0.105 0.055" rgba="0.54 0.56 0.58 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_bin_2" type="box" pos="1.20 1.20 0.405" size="0.13 0.105 0.055" rgba="0.34 0.36 0.39 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_bin_3" type="box" pos="1.20 1.50 0.405" size="0.13 0.105 0.055" material="carton_mat" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_lbl_1w" type="box" pos="1.069 0.90 0.41" size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_lbl_2w" type="box" pos="1.069 1.20 0.41" size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_brace_la" type="capsule" fromto="1.03 1.703 0.35 1.37 1.703 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_brace_lb" type="capsule" fromto="1.37 1.703 0.35 1.03 1.703 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_brace_ra" type="capsule" fromto="1.03 0.697 0.35 1.37 0.697 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_brace_rb" type="capsule" fromto="1.37 0.697 0.35 1.03 0.697 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <!-- R-02 (y=+1.20): 同规格三层双面取箱架细节 -->
+  <geom name="decor_r2_brace_la" type="capsule" fromto="1.03 1.703 0.44 1.37 1.703 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_brace_lb" type="capsule" fromto="1.37 1.703 0.44 1.03 1.703 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_brace_ra" type="capsule" fromto="1.03 0.697 0.44 1.37 0.697 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_brace_rb" type="capsule" fromto="1.37 0.697 0.44 1.03 0.697 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
   <geom name="decor_r2_guard_fl" type="box" pos="1.02 1.68 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_r2_guard_fr" type="box" pos="1.02 0.72 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_r2_guard_bl" type="box" pos="1.38 1.68 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_r2_guard_br" type="box" pos="1.38 0.72 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_strip_w"  type="box" pos="0.9965 1.20 0.810" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_strip_e"  type="box" pos="1.4035 1.20 0.810" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_sign_r2_w"   type="plane" pos="0.993 1.54 0.782" size="0.084 0.025 0.001" xyaxes="0 -1 0 0 0 1" material="sign_rack_02_mat" contype="0" conaffinity="0"/>
-  <geom name="decor_sign_r2_e"   type="plane" pos="1.407 0.86 0.782" size="0.084 0.025 0.001" xyaxes="0 1 0 0 0 1" material="sign_rack_02_mat" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_l1_strip_w" type="box" pos="0.9965 1.20 0.432" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_l1_strip_e" type="box" pos="1.4035 1.20 0.432" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_strip_w"  type="box" pos="0.9965 1.20 0.812" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_strip_e"  type="box" pos="1.4035 1.20 0.812" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_l3_strip_w" type="box" pos="0.9965 1.20 1.192" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_l3_strip_e" type="box" pos="1.4035 1.20 1.192" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_sign_r2_w"   type="plane" pos="0.993 1.54 1.662" size="0.084 0.025 0.001" xyaxes="0 -1 0 0 0 1" material="sign_rack_02_mat" contype="0" conaffinity="0"/>
+  <geom name="decor_sign_r2_e"   type="plane" pos="1.407 0.86 1.662" size="0.084 0.025 0.001" xyaxes="0 1 0 0 0 1" material="sign_rack_02_mat" contype="0" conaffinity="0"/>
 
-  <!-- R-03 (y=+2.40): 同规格双面取箱架细节 -->
-  <geom name="decor_r3_bin_1" type="box" pos="1.20 2.10 0.405" size="0.13 0.105 0.055" material="carton_mat" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_bin_2" type="box" pos="1.20 2.40 0.405" size="0.13 0.105 0.055" rgba="0.46 0.43 0.39 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_bin_3" type="box" pos="1.20 2.70 0.405" size="0.13 0.105 0.055" rgba="0.54 0.56 0.58 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_lbl_2w" type="box" pos="1.069 2.40 0.41" size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_lbl_3w" type="box" pos="1.069 2.70 0.41" size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_brace_la" type="capsule" fromto="1.03 2.903 0.35 1.37 2.903 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_brace_lb" type="capsule" fromto="1.37 2.903 0.35 1.03 2.903 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_brace_ra" type="capsule" fromto="1.03 1.897 0.35 1.37 1.897 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_brace_rb" type="capsule" fromto="1.37 1.897 0.35 1.03 1.897 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <!-- R-03 (y=+2.40): 同规格三层双面取箱架细节 -->
+  <geom name="decor_r3_brace_la" type="capsule" fromto="1.03 2.903 0.44 1.37 2.903 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_brace_lb" type="capsule" fromto="1.37 2.903 0.44 1.03 2.903 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_brace_ra" type="capsule" fromto="1.03 1.897 0.44 1.37 1.897 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_brace_rb" type="capsule" fromto="1.37 1.897 0.44 1.03 1.897 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
   <geom name="decor_r3_guard_fl" type="box" pos="1.02 2.88 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_r3_guard_fr" type="box" pos="1.02 1.92 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_r3_guard_bl" type="box" pos="1.38 2.88 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_r3_guard_br" type="box" pos="1.38 1.92 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_strip_w"  type="box" pos="0.9965 2.40 0.810" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_strip_e"  type="box" pos="1.4035 2.40 0.810" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_sign_r3_w"   type="plane" pos="0.993 2.74 0.782" size="0.084 0.025 0.001" xyaxes="0 -1 0 0 0 1" material="sign_rack_03_mat" contype="0" conaffinity="0"/>
-  <geom name="decor_sign_r3_e"   type="plane" pos="1.407 2.06 0.782" size="0.084 0.025 0.001" xyaxes="0 1 0 0 0 1" material="sign_rack_03_mat" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_l1_strip_w" type="box" pos="0.9965 2.40 0.432" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_l1_strip_e" type="box" pos="1.4035 2.40 0.432" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_strip_w"  type="box" pos="0.9965 2.40 0.812" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_strip_e"  type="box" pos="1.4035 2.40 0.812" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_l3_strip_w" type="box" pos="0.9965 2.40 1.192" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_l3_strip_e" type="box" pos="1.4035 2.40 1.192" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_sign_r3_w"   type="plane" pos="0.993 2.74 1.662" size="0.084 0.025 0.001" xyaxes="0 -1 0 0 0 1" material="sign_rack_03_mat" contype="0" conaffinity="0"/>
+  <geom name="decor_sign_r3_e"   type="plane" pos="1.407 2.06 1.662" size="0.084 0.025 0.001" xyaxes="0 1 0 0 0 1" material="sign_rack_03_mat" contype="0" conaffinity="0"/>
 
-  <!-- R-04 (y=-1.20): 同规格双面取箱架细节 -->
-  <geom name="decor_r4_bin_1" type="box" pos="1.20 -1.50 0.405" size="0.13 0.105 0.055" rgba="0.34 0.36 0.39 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_bin_2" type="box" pos="1.20 -1.20 0.405" size="0.13 0.105 0.055" material="carton_mat" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_bin_3" type="box" pos="1.20 -0.90 0.405" size="0.13 0.105 0.055" rgba="0.54 0.56 0.58 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_lbl_1w" type="box" pos="1.069 -1.50 0.41" size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_lbl_3w" type="box" pos="1.069 -0.90 0.41" size="0.001 0.045 0.014" rgba="0.93 0.93 0.90 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_brace_la" type="capsule" fromto="1.03 -0.697 0.35 1.37 -0.697 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_brace_lb" type="capsule" fromto="1.37 -0.697 0.35 1.03 -0.697 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_brace_ra" type="capsule" fromto="1.03 -1.703 0.35 1.37 -1.703 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_brace_rb" type="capsule" fromto="1.37 -1.703 0.35 1.03 -1.703 0.78" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <!-- R-04 (y=-1.20): 同规格三层双面取箱架细节 -->
+  <geom name="decor_r4_brace_la" type="capsule" fromto="1.03 -0.697 0.44 1.37 -0.697 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_brace_lb" type="capsule" fromto="1.37 -0.697 0.44 1.03 -0.697 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_brace_ra" type="capsule" fromto="1.03 -1.703 0.44 1.37 -1.703 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_brace_rb" type="capsule" fromto="1.37 -1.703 0.44 1.03 -1.703 0.80" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
   <geom name="decor_r4_guard_fl" type="box" pos="1.02 -0.72 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_r4_guard_fr" type="box" pos="1.02 -1.68 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_r4_guard_bl" type="box" pos="1.38 -0.72 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
   <geom name="decor_r4_guard_br" type="box" pos="1.38 -1.68 0.14" size="0.023 0.023 0.14" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_strip_w"  type="box" pos="0.9965 -1.20 0.810" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_strip_e"  type="box" pos="1.4035 -1.20 0.810" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_sign_r4_w"   type="plane" pos="0.993 -0.86 0.782" size="0.084 0.025 0.001" xyaxes="0 -1 0 0 0 1" material="sign_rack_04_mat" contype="0" conaffinity="0"/>
-  <geom name="decor_sign_r4_e"   type="plane" pos="1.407 -1.54 0.782" size="0.084 0.025 0.001" xyaxes="0 1 0 0 0 1" material="sign_rack_04_mat" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_l1_strip_w" type="box" pos="0.9965 -1.20 0.432" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_l1_strip_e" type="box" pos="1.4035 -1.20 0.432" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_strip_w"  type="box" pos="0.9965 -1.20 0.812" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_strip_e"  type="box" pos="1.4035 -1.20 0.812" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_l3_strip_w" type="box" pos="0.9965 -1.20 1.192" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_l3_strip_e" type="box" pos="1.4035 -1.20 1.192" size="0.0035 0.50 0.004" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_sign_r4_w"   type="plane" pos="0.993 -0.86 1.662" size="0.084 0.025 0.001" xyaxes="0 -1 0 0 0 1" material="sign_rack_04_mat" contype="0" conaffinity="0"/>
+  <geom name="decor_sign_r4_e"   type="plane" pos="1.407 -1.54 1.662" size="0.084 0.025 0.001" xyaxes="0 1 0 0 0 1" material="sign_rack_04_mat" contype="0" conaffinity="0"/>
 
-  <!-- 4 联货架统一加高层架构（立柱延展至 z=1.90m + 第 3 层高位备货层 z=1.62m，与 z=0.82m 取箱层保留 0.78m 充裕净空，东西双面开放不遮挡抓取与相机） -->
-  <!-- R-01 (y=0.00) 上层立柱/橙色横梁/层板/备货箱 -->
-  <geom name="decor_r1_up_fl" type="box" pos="1.02 0.48 1.36"  size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r1_up_fr" type="box" pos="1.02 -0.48 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r1_up_bl" type="box" pos="1.38 0.48 1.36"  size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r1_up_br" type="box" pos="1.38 -0.48 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r1_top_shelf" type="box" pos="1.20 0.00 1.62" size="0.20 0.50 0.018" rgba="0.52 0.55 0.58 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r1_top_beam_w" type="box" pos="0.996 0.00 1.62" size="0.007 0.50 0.022" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r1_top_beam_e" type="box" pos="1.404 0.00 1.62" size="0.007 0.50 0.022" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r1_up_brace_l" type="capsule" fromto="1.03 0.503 0.84 1.37 0.503 1.58"   size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r1_up_brace_r" type="capsule" fromto="1.03 -0.503 0.84 1.37 -0.503 1.58" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r1_top_box1" type="box" pos="1.20 -0.22 1.76" size="0.16 0.19 0.12" material="carton_mat" contype="0" conaffinity="0"/>
-  <geom name="decor_r1_top_box2" type="box" pos="1.20 0.24 1.74"  size="0.15 0.16 0.10" rgba="0.48 0.52 0.55 1" contype="0" conaffinity="0"/>
+  <!-- 4 联货架顶棚装饰架构（顶棚 z=1.72m，与 L3 上层 z=1.20m 留 0.50m 充裕净空不遮挡抓取与相机） -->
+  <!-- R-01 (y=0.00) 顶棚横梁/备货箱 -->
+  <geom name="decor_r1_top_shelf" type="box" pos="1.20 0.00 1.72" size="0.20 0.50 0.016" rgba="0.52 0.55 0.58 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r1_top_beam_w" type="box" pos="0.996 0.00 1.72" size="0.007 0.50 0.020" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r1_top_beam_e" type="box" pos="1.404 0.00 1.72" size="0.007 0.50 0.020" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r1_up_brace_l" type="capsule" fromto="1.03 0.503 0.84 1.37 0.503 1.66"   size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r1_up_brace_r" type="capsule" fromto="1.03 -0.503 0.84 1.37 -0.503 1.66" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r1_top_box1" type="box" pos="1.20 -0.22 1.85" size="0.16 0.19 0.11" material="carton_mat" contype="0" conaffinity="0"/>
+  <geom name="decor_r1_top_box2" type="box" pos="1.20 0.24 1.83"  size="0.15 0.16 0.09" rgba="0.48 0.52 0.55 1" contype="0" conaffinity="0"/>
 
-  <!-- R-02 (y=+1.20) 上层立柱/橙色横梁/层板/备货箱 -->
-  <geom name="decor_r2_up_fl" type="box" pos="1.02 1.68 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_up_fr" type="box" pos="1.02 0.72 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_up_bl" type="box" pos="1.38 1.68 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_up_br" type="box" pos="1.38 0.72 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_top_shelf" type="box" pos="1.20 1.20 1.62" size="0.20 0.50 0.018" rgba="0.52 0.55 0.58 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_top_beam_w" type="box" pos="0.996 1.20 1.62" size="0.007 0.50 0.022" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_top_beam_e" type="box" pos="1.404 1.20 1.62" size="0.007 0.50 0.022" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_up_brace_l" type="capsule" fromto="1.03 1.703 0.84 1.37 1.703 1.58" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_up_brace_r" type="capsule" fromto="1.03 0.697 0.84 1.37 0.697 1.58" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_top_box1" type="box" pos="1.20 0.96 1.75" size="0.15 0.17 0.11" rgba="0.44 0.47 0.50 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r2_top_box2" type="box" pos="1.20 1.42 1.77" size="0.16 0.20 0.13" material="carton_mat" contype="0" conaffinity="0"/>
+  <!-- R-02 (y=+1.20) 顶棚横梁/备货箱 -->
+  <geom name="decor_r2_top_shelf" type="box" pos="1.20 1.20 1.72" size="0.20 0.50 0.016" rgba="0.52 0.55 0.58 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_top_beam_w" type="box" pos="0.996 1.20 1.72" size="0.007 0.50 0.020" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_top_beam_e" type="box" pos="1.404 1.20 1.72" size="0.007 0.50 0.020" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_up_brace_l" type="capsule" fromto="1.03 1.703 0.84 1.37 1.703 1.66" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_up_brace_r" type="capsule" fromto="1.03 0.697 0.84 1.37 0.697 1.66" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_top_box1" type="box" pos="1.20 0.96 1.84" size="0.15 0.17 0.10" rgba="0.44 0.47 0.50 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r2_top_box2" type="box" pos="1.20 1.42 1.86" size="0.16 0.20 0.12" material="carton_mat" contype="0" conaffinity="0"/>
 
-  <!-- R-03 (y=+2.40) 上层立柱/橙色横梁/层板/备货箱 -->
-  <geom name="decor_r3_up_fl" type="box" pos="1.02 2.88 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_up_fr" type="box" pos="1.02 1.92 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_up_bl" type="box" pos="1.38 2.88 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_up_br" type="box" pos="1.38 1.92 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_top_shelf" type="box" pos="1.20 2.40 1.62" size="0.20 0.50 0.018" rgba="0.52 0.55 0.58 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_top_beam_w" type="box" pos="0.996 2.40 1.62" size="0.007 0.50 0.022" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_top_beam_e" type="box" pos="1.404 2.40 1.62" size="0.007 0.50 0.022" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_up_brace_l" type="capsule" fromto="1.03 2.903 0.84 1.37 2.903 1.58" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_up_brace_r" type="capsule" fromto="1.03 1.897 0.84 1.37 1.897 1.58" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_top_box1" type="box" pos="1.20 2.22 1.76" size="0.16 0.21 0.12" material="carton_mat" contype="0" conaffinity="0"/>
-  <geom name="decor_r3_top_box2" type="box" pos="1.20 2.66 1.74" size="0.15 0.15 0.10" rgba="0.52 0.55 0.58 1" contype="0" conaffinity="0"/>
+  <!-- R-03 (y=+2.40) 顶棚横梁/备货箱 -->
+  <geom name="decor_r3_top_shelf" type="box" pos="1.20 2.40 1.72" size="0.20 0.50 0.016" rgba="0.52 0.55 0.58 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_top_beam_w" type="box" pos="0.996 2.40 1.72" size="0.007 0.50 0.020" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_top_beam_e" type="box" pos="1.404 2.40 1.72" size="0.007 0.50 0.020" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_up_brace_l" type="capsule" fromto="1.03 2.903 0.84 1.37 2.903 1.66" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_up_brace_r" type="capsule" fromto="1.03 1.897 0.84 1.37 1.897 1.66" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_top_box1" type="box" pos="1.20 2.22 1.85" size="0.16 0.21 0.11" material="carton_mat" contype="0" conaffinity="0"/>
+  <geom name="decor_r3_top_box2" type="box" pos="1.20 2.66 1.83" size="0.15 0.15 0.09" rgba="0.52 0.55 0.58 1" contype="0" conaffinity="0"/>
 
-  <!-- R-04 (y=-1.20) 上层立柱/橙色横梁/层板/备货箱 -->
-  <geom name="decor_r4_up_fl" type="box" pos="1.02 -0.72 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_up_fr" type="box" pos="1.02 -1.68 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_up_bl" type="box" pos="1.38 -0.72 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_up_br" type="box" pos="1.38 -1.68 1.36" size="0.02 0.02 0.54" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_top_shelf" type="box" pos="1.20 -1.20 1.62" size="0.20 0.50 0.018" rgba="0.52 0.55 0.58 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_top_beam_w" type="box" pos="0.996 -1.20 1.62" size="0.007 0.50 0.022" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_top_beam_e" type="box" pos="1.404 -1.20 1.62" size="0.007 0.50 0.022" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_up_brace_l" type="capsule" fromto="1.03 -0.697 0.84 1.37 -0.697 1.58" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_up_brace_r" type="capsule" fromto="1.03 -1.703 0.84 1.37 -1.703 1.58" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_top_box1" type="box" pos="1.20 -1.42 1.76" size="0.16 0.19 0.12" material="carton_mat" contype="0" conaffinity="0"/>
-  <geom name="decor_r4_top_box2" type="box" pos="1.20 -0.96 1.74" size="0.15 0.16 0.10" rgba="0.46 0.44 0.40 1" contype="0" conaffinity="0"/>
+  <!-- R-04 (y=-1.20) 顶棚横梁/备货箱 -->
+  <geom name="decor_r4_top_shelf" type="box" pos="1.20 -1.20 1.72" size="0.20 0.50 0.016" rgba="0.52 0.55 0.58 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_top_beam_w" type="box" pos="0.996 -1.20 1.72" size="0.007 0.50 0.020" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_top_beam_e" type="box" pos="1.404 -1.20 1.72" size="0.007 0.50 0.020" rgba="0.84 0.48 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_up_brace_l" type="capsule" fromto="1.03 -0.697 0.84 1.37 -0.697 1.66" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_up_brace_r" type="capsule" fromto="1.03 -1.703 0.84 1.37 -1.703 1.66" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_top_box1" type="box" pos="1.20 -1.42 1.85" size="0.16 0.19 0.11" material="carton_mat" contype="0" conaffinity="0"/>
+  <geom name="decor_r4_top_box2" type="box" pos="1.20 -0.96 1.83" size="0.15 0.16 0.09" rgba="0.46 0.44 0.40 1" contype="0" conaffinity="0"/>
 
   <!-- 东墙前重型托盘货架排（x=5.65，位于 ST-02 东侧后方，配木纹托盘与瓦楞纸箱） -->
   <geom name="decor_heavy_post_1" type="box" pos="5.20 -2.20 1.15" size="0.04 0.04 1.15" rgba="0.25 0.29 0.33 1" contype="0" conaffinity="0"/>

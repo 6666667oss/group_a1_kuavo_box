@@ -413,9 +413,9 @@ class ArmSweepChecker:
             lat_obs = (nearest.x - base_pose.x) * lx + (nearest.y - base_pose.y) * ly
             pref_sign = -1.0 if lat_obs >= 0.0 else 1.0
 
-        lat_offsets = [0.0, 0.10, 0.16, 0.22, 0.28, 0.34, 0.40]
-        # 禁止沿朝向正向 (+df) 逼近工作台/料架，仅允许原地横向微移或轻度后退 (-df)
-        fwd_offsets = [0.0, -0.08, -0.14]
+        lat_offsets = [0.0, 0.10, 0.16, 0.22, 0.28, 0.34, 0.40, 0.52, 0.65]
+        # 禁止沿朝向正向 (+df) 逼近工作台/料架，仅允许原地横向微移或后退 (-df) 远离多障碍夹角
+        fwd_offsets = [0.0, -0.08, -0.14, -0.24, -0.36, -0.50]
         candidates: List[Tuple[float, StandPose]] = []
         base_obs_dists = [math.hypot(o.x - base_pose.x, o.y - base_pose.y) for o in obstacles]
         for sign in (pref_sign, -pref_sign):
@@ -444,9 +444,9 @@ class ArmSweepChecker:
                             d_a = math.hypot(px_a - obs.x, py_a - obs.y)
                             gap_a = d_a - obs.radius - 0.31
                             gap_0 = d0 - obs.radius - 0.31
-                            # 微移路径不得比当前更靠近障碍物超过 2 cm；若起点已偏近允许单调远离退出，终点须 >= 0.05 m
+                            # 若某障碍已偏近 (<0.08 m) 则要求单调远离退出；对远距次级障碍仅约束不侵入 >=0.08 m 安全裕度
                             min_req_a = 0.05 if alpha >= 0.99 else min(0.05, gap_0 - 0.01)
-                            if d_a < d0 - 0.02 or gap_a < min_req_a:
+                            if gap_a < min_req_a or (gap_a < 0.08 and d_a < d0 - 0.02):
                                 path_ok = False
                                 break
                         if not path_ok:
@@ -494,6 +494,7 @@ class LocalMPPIAvoidance:
         self._committed_side: int = 0  # +1 左侧绕行, -1 右侧绕行, 0 未锁定
         self._detour_waypoints: List[StandPose] = []
         self._detour_target_key: Optional[Tuple[float, float]] = None
+        self._detour_obs_name: Optional[str] = None
         self._contact_stop_active: bool = False
         self._contact_stop_hold_until_s: float = -1.0
         self._contact_clear_since_s: Optional[float] = None
@@ -518,6 +519,7 @@ class LocalMPPIAvoidance:
         self._committed_side = 0
         self._detour_waypoints = []
         self._detour_target_key = None
+        self._detour_obs_name = None
         self._contact_stop_active = False
         self._contact_stop_hold_until_s = -1.0
         self._contact_clear_since_s = None
@@ -607,10 +609,10 @@ class LocalMPPIAvoidance:
     ) -> np.ndarray:
         """内部姿态相关安全包络净空（持箱用真实前伸 0.295 m 朝向 OBB + 手掌/躯干；空手计入前臂肩宽 0.345 m）。"""
         if not carrying:
-            if obs_z_max >= 0.85:
+            if obs_z_max >= 0.48:
                 r_body = 0.29 if arm_raised else self.cfg.empty_arm_radius_m
             else:
-                r_body = self.cfg.torso_radius_m
+                r_body = max(self.cfg.torso_radius_m, 0.27)
             return np.hypot(px - ox, py - oy) - (r_obs + r_body)
 
         # 持箱：躯干圆 (0.26 m) 与前伸 0.295 m 朝向蓝箱 OBB（含双掌横向余量）取最小值
@@ -715,6 +717,7 @@ class LocalMPPIAvoidance:
         if self._detour_target_key != target_key:
             self._detour_target_key = target_key
             self._detour_waypoints = []
+            self._detour_obs_name = None
             self._committed_side = 0
             self._guide_mode = "DIRECT"
 
@@ -723,13 +726,14 @@ class LocalMPPIAvoidance:
         seg_len = math.hypot(dx, dy)
         if seg_len < 0.20:
             self._detour_waypoints = []
+            self._detour_obs_name = None
             self._guide_mode = "DIRECT"
             return target, False
 
         ux, uy = dx / seg_len, dy / seg_len
         lnx, lny = -uy, ux
 
-        eff_r = 0.44 if carrying else (self.cfg.empty_arm_radius_m + self.cfg.static_hard_margin_m + 0.06)
+        eff_r = 0.36 if carrying else (self.cfg.empty_arm_radius_m + self.cfg.static_hard_margin_m + 0.01)
 
         def find_blocking() -> Optional[CircleObstacle]:
             blk: Optional[CircleObstacle] = None
@@ -746,7 +750,11 @@ class LocalMPPIAvoidance:
                 cy = pose.y + t_seg * dy
                 seg_dist = math.hypot(obs.x - cx, obs.y - cy)
                 obs_to_target = math.hypot(obs.x - target.x, obs.y - target.y)
-                eff_thresh = min(obs.radius + eff_r, max(obs.radius + 0.26, obs_to_target - 0.04))
+                if carrying:
+                    obs_eff_r = 0.36
+                else:
+                    obs_eff_r = 0.40 if obs.z_max >= 0.85 else (0.36 if obs.z_max >= 0.48 else 0.33)
+                eff_thresh = min(obs.radius + obs_eff_r, max(obs.radius + 0.26, obs_to_target - 0.04))
                 if seg_dist < eff_thresh and proj < best_p:
                     best_p = proj
                     blk = obs
@@ -786,40 +794,50 @@ class LocalMPPIAvoidance:
         if self._detour_waypoints:
             if blocking is None:
                 self._detour_waypoints = []
+                self._detour_obs_name = None
                 self._guide_mode = "DIRECT"
                 return target, False
-            d_turn = (
-                self.cfg.safety_box_forward_m
-                + self.cfg.box_radius_m
-                + blocking.radius
-                + self.cfg.static_hard_margin_m
-            )
-            while self._detour_waypoints:
-                wp0 = self._detour_waypoints[0]
-                d_wp0 = math.hypot(pose.x - wp0.x, pose.y - wp0.y)
-                # 首点达到 0.22 m（或持箱已退清安全转弯半径且越过首点）即顺滑切入下一点
-                pop_early = (
-                    len(self._detour_waypoints) >= 2
-                    and carrying
-                    and math.hypot(blocking.x - pose.x, blocking.y - pose.y) >= d_turn + 0.03
-                    and (pose.x - wp0.x) * (self._detour_waypoints[1].x - wp0.x)
-                    + (pose.y - wp0.y) * (self._detour_waypoints[1].y - wp0.y)
-                    > -0.05
+            # 多障碍车间中若前方切换为新的阻挡障碍物，则基于新障碍物重新生成双切角绕行路点
+            if self._detour_obs_name is not None and blocking.name != self._detour_obs_name:
+                self._detour_waypoints = []
+                self._detour_obs_name = None
+                self._committed_side = 0
+            else:
+                d_turn = (
+                    self.cfg.safety_box_forward_m
+                    + self.cfg.box_radius_m
+                    + blocking.radius
+                    + self.cfg.static_hard_margin_m
                 )
-                if d_wp0 < 0.22 or pop_early:
-                    self._detour_waypoints.pop(0)
-                else:
-                    break
-            if self._detour_waypoints:
-                _update_guide_mode(self._detour_waypoints[0], blocking)
-                return self._detour_waypoints[0], True
+                while self._detour_waypoints:
+                    wp0 = self._detour_waypoints[0]
+                    d_wp0 = math.hypot(pose.x - wp0.x, pose.y - wp0.y)
+                    # 首点达到 0.22 m（或持箱已退清安全转弯半径且越过首点）即顺滑切入下一点
+                    pop_early = (
+                        len(self._detour_waypoints) >= 2
+                        and carrying
+                        and math.hypot(blocking.x - pose.x, blocking.y - pose.y) >= d_turn + 0.03
+                        and (pose.x - wp0.x) * (self._detour_waypoints[1].x - wp0.x)
+                        + (pose.y - wp0.y) * (self._detour_waypoints[1].y - wp0.y)
+                        > -0.05
+                    )
+                    if d_wp0 < 0.22 or pop_early:
+                        self._detour_waypoints.pop(0)
+                    else:
+                        break
+                if self._detour_waypoints:
+                    _update_guide_mode(self._detour_waypoints[0], blocking)
+                    return self._detour_waypoints[0], True
 
         if blocking is None:
             self._guide_mode = "DIRECT"
             return target, False
 
         # 计算左右两侧“入弯切角 wp1 + 出弯切角 wp2”稳定绕行折线，优先远离料架/工作台且满足安全转弯距离的一侧
-        side_offset = blocking.radius + eff_r + (0.06 if carrying else 0.08)
+        eff_r_blk = eff_r
+        if not carrying:
+            eff_r_blk = max(eff_r, self.cfg.empty_arm_radius_m if blocking.z_max >= 0.85 else 0.31)
+        side_offset = blocking.radius + eff_r_blk + (0.06 if carrying else 0.08)
         # 限制沿路径前后偏置，严禁 wp2 越过目标点冲入工作台/料架内部
         blk_proj = (blocking.x - pose.x) * ux + (blocking.y - pose.y) * uy
         along_back = min(0.45 * side_offset, max(0.18, blk_proj + 0.12))
@@ -831,7 +849,9 @@ class LocalMPPIAvoidance:
             w1x, w1y = cx - along_back * ux, cy - along_back * uy
             w2x, w2y = cx + along_fwd * ux, cy + along_fwd * uy
             sample_pts = [
+                (pose.x + 0.25 * (w1x - pose.x), pose.y + 0.25 * (w1y - pose.y)),
                 (0.5 * (pose.x + w1x), 0.5 * (pose.y + w1y)),
+                (pose.x + 0.75 * (w1x - pose.x), pose.y + 0.75 * (w1y - pose.y)),
                 (w1x, w1y),
                 (cx, cy),
                 (w2x, w2y),
@@ -848,25 +868,47 @@ class LocalMPPIAvoidance:
                 + 18.0 * max(0.0, 0.30 - min_rect_gap) ** 2
                 + 8.0 * max(0.0, 0.22 - min_rect_gap)
             )
+            # 多障碍车间协同惩罚：避免绕开障碍 A 时把切角路点落到其他静态障碍 B 或厂房墙体上
+            min_other_gap = float("inf")
+            for o_other in obstacles:
+                if o_other is blocking or o_other.is_dynamic:
+                    continue
+                for sx_p, sy_p in sample_pts:
+                    g_o = math.hypot(sx_p - o_other.x, sy_p - o_other.y) - (o_other.radius + eff_r)
+                    min_other_gap = min(min_other_gap, g_o)
+            other_pen = (
+                (22.0 if min_other_gap < 0.0 else 0.0)
+                + 16.0 * max(0.0, 0.25 - min_other_gap) ** 2
+                + 6.0 * max(0.0, 0.16 - min_other_gap)
+            )
+            wall_pen = 0.0
+            for sx_p, sy_p in sample_pts:
+                if sx_p < -4.60 or sx_p > 6.20 or sy_p < -5.60 or sy_p > 3.25:
+                    wall_pen += 25.0
             switch_pen = (0.1 * self.cfg.yield_switch_weight) if (self._committed_side != 0 and side != self._committed_side) else 0.0
             detour_len = (
                 math.hypot(w1x - pose.x, w1y - pose.y)
                 + math.hypot(w2x - w1x, w2y - w1y)
                 + math.hypot(target.x - w2x, target.y - w2y)
             )
-            # 朝向尽量与最终目标短角一致，杜绝诱导 270° 绕圈
-            wp1 = StandPose(x=w1x, y=w1y, yaw=target.yaw)
-            wp2 = StandPose(x=w2x, y=w2y, yaw=target.yaw)
+            # 长走廊（>1.6 m）沿切角方向顺畅前行避免侧蟹走；短走廊保持终态短角一致防止 270° 绕圈
+            if seg_len > 1.60:
+                wp1 = StandPose(x=w1x, y=w1y, yaw=math.atan2(w2y - w1y, w2x - w1x))
+                wp2 = StandPose(x=w2x, y=w2y, yaw=math.atan2(target.y - w2y, target.x - w2x))
+            else:
+                wp1 = StandPose(x=w1x, y=w1y, yaw=target.yaw)
+                wp2 = StandPose(x=w2x, y=w2y, yaw=target.yaw)
             wps = [wp1, wp2]
             if math.hypot(pose.x - w1x, pose.y - w1y) < 0.22:
                 wps = [wp2]
-            score = detour_len + rect_pen + switch_pen
+            score = detour_len + rect_pen + other_pen + wall_pen + switch_pen
             candidates.append((score, side, wps))
 
         candidates.sort(key=lambda item: item[0])
         _, chosen_side, chosen_wps = candidates[0]
         self._committed_side = chosen_side
         self._detour_waypoints = list(chosen_wps)
+        self._detour_obs_name = blocking.name
         _update_guide_mode(self._detour_waypoints[0], blocking)
         return self._detour_waypoints[0], True
 
@@ -1321,6 +1363,7 @@ class LocalMPPIAvoidance:
         body_vy: float = 0.0,
         body_wz: float = 0.0,
         arm_raised: bool = False,
+        is_final_waypoint: bool = True,
     ) -> AvoidanceDecision:
         """100 Hz 安全监控 + 40 ms 整数 tick MPPI 硬可行性规划 + 7.5 s 动态解析横穿停让。"""
         t_now = float(sim_time_s)
@@ -1377,7 +1420,9 @@ class LocalMPPIAvoidance:
         cur_cross_gap = float(cur_cross_arr[0])
         cur_cross_t = float(cur_cross_t_arr[0])
 
-        nearest_obs_center = min(math.hypot(o.x - pose.x, o.y - pose.y) for o in obstacles)
+        # 按障碍物表面距离激活（对 r=0.14 m 柱体与原 activate_dist_m 完全等价；对 0.42~0.48 m 大型车间障碍提前 30 cm 触发平滑绕行）
+        nearest_obs_surface = min(math.hypot(o.x - pose.x, o.y - pose.y) - o.radius for o in obstacles)
+        activate_surface_m = max(0.50, self.cfg.activate_dist_m - 0.14)
         near_safety_threat = (
             cur_safety_gap < 0.16
             or cur_cross_gap < 0.24
@@ -1385,7 +1430,8 @@ class LocalMPPIAvoidance:
         )
 
         # 仅在确实远离障碍（或进入最终泊入且无任何安全威胁）时才允许 PASSTHROUGH
-        if (nearest_obs_center > self.cfg.activate_dist_m or dist_goal <= self.cfg.near_dock_release_m) and (
+        dock_release = is_final_waypoint and (dist_goal <= self.cfg.near_dock_release_m)
+        if (nearest_obs_surface > activate_surface_m or dock_release) and (
             not near_safety_threat
         ):
             self._committed_side = 0
@@ -1454,21 +1500,27 @@ class LocalMPPIAvoidance:
         # 若静态障碍挡在 pose->target 路径上，生成开阔侧绕行引导子目标并更新 BACK_CLEAR / SHORT_ARC
         guide_target, detour_guided = self._compute_detour_subgoal(pose, target, obstacles, carrying)
 
-        # 若已绕过静态障碍且距离最终工位 <= 0.65 m（或所有静态障碍均在身后且净空充足）、周围无动态近障与安全威胁，则平滑交还精准泊入导航
+        # 若已绕过静态障碍且距离最终工位 <= 0.55 m（或附近静态障碍均在身后且净空充足）、周围无动态近障与安全威胁，则平滑交还精准泊入导航
         has_near_dyn = any(
-            obs_eff_dyn.get(o.name, False) and math.hypot(o.x - pose.x, o.y - pose.y) < 1.15 for o in obstacles
+            obs_eff_dyn.get(o.name, False) and (math.hypot(o.x - pose.x, o.y - pose.y) - o.radius) < 1.05 for o in obstacles
         )
+        near_static_obs = [
+            o for o in obstacles
+            if (not obs_eff_dyn.get(o.name, False)) and (math.hypot(o.x - pose.x, o.y - pose.y) - o.radius) <= activate_surface_m
+        ]
         all_static_behind = all(
-            (not obs_eff_dyn.get(o.name, False))
-            and ((o.x - pose.x) * (target.x - pose.x) + (o.y - pose.y) * (target.y - pose.y) <= 0.05)
-            for o in obstacles
+            (o.x - pose.x) * (target.x - pose.x) + (o.y - pose.y) * (target.y - pose.y) <= 0.05
+            for o in near_static_obs
         )
         if (
             (not detour_guided)
             and (not has_near_dyn)
             and (not near_safety_threat)
             and cur_safety_gap > 0.11
-            and (dist_goal <= 0.55 or (all_static_behind and dist_goal <= 0.85))
+            and (
+                (is_final_waypoint and (dist_goal <= 0.55 or (all_static_behind and dist_goal <= 0.85)))
+                or ((not is_final_waypoint) and all_static_behind and cur_safety_gap > 0.25)
+            )
         ):
             self._last_decision = None
             self._warm_u = None
@@ -1478,18 +1530,24 @@ class LocalMPPIAvoidance:
                 safety_clearance_m=cur_safety_gap, feasible_count=0, replan_executed=True,
             )
 
-        # 载荷相关速度上限（允许 BACK_CLEAR / smart_return 受控倒退，不再卡死在 -0.05 m/s）
-        v_max = 0.20 if carrying else 0.28
-        v_min = -0.10 if carrying else -0.16
-        vy_max = 0.13 if carrying else 0.17
-        wz_max = 0.45 if carrying else 0.55
+        # 载荷相关速度上限（与 2x 全阶段提速配置对齐，允许 BACK_CLEAR / smart_return 受控倒退）
+        v_max = 0.40 if carrying else 0.56
+        v_min = -0.18 if carrying else -0.28
+        vy_max = 0.22 if carrying else 0.28
+        wz_max = 0.78 if carrying else 0.92
 
         # 识别空手返程 smart_return 条件（目标位于机身身后且存在较大终态偏航角）
         c_p, s_p = math.cos(pose.yaw), math.sin(pose.yaw)
         ex_final = c_p * (target.x - pose.x) + s_p * (target.y - pose.y)
         ey_final = -s_p * (target.x - pose.x) + c_p * (target.y - pose.y)
         e_yaw_final = abs(_wrap_angle(target.yaw - pose.yaw))
-        smart_return_mode = (not carrying) and (ex_final < -0.15) and (abs(ey_final) < 0.75) and (e_yaw_final > 0.75)
+        smart_return_mode = (
+            (not carrying)
+            and (dist_goal < 1.80)
+            and (ex_final < -0.15)
+            and (abs(ey_final) < 0.75)
+            and (e_yaw_final > 0.75)
+        )
         back_clear_mode = (self._guide_mode == "BACK_CLEAR") and detour_guided
 
         prims = self._build_primitives(
@@ -1513,8 +1571,8 @@ class LocalMPPIAvoidance:
             rev_candidates = [p for p in prims if p[0, 0] < -0.05]
             if rev_candidates:
                 nom_prim = rev_candidates[0]
-        elif self._guide_mode == "SHORT_ARC":
-            # SHORT_ARC 时优先以最短圆周角转向终态朝向的基元作为采样中心，避免从 0° 迟疑倒车
+        elif self._guide_mode == "SHORT_ARC" and dist_goal <= 1.35:
+            # 短走廊 SHORT_ARC 时优先以最短圆周角转向终态朝向基元居中；长走廊直接顺向推进
             nom_prim = prims[-2]
         base_nom = (0.50 * nom_prim + 0.50 * warm_shifted) if warm_shifted is not None else nom_prim
 
@@ -1564,13 +1622,17 @@ class LocalMPPIAvoidance:
         dist_traj = np.hypot(px - guide_target.x, py - guide_target.y)
         cost = 26.0 * dist_traj[:, -1] + 6.0 * np.mean(dist_traj, axis=1)
 
-        # 倒退清障或 smart_return 时关闭“朝向引导点”代价，彻底根治 270° 掉头
+        # 倒退清障或 smart_return 时关闭“朝向引导点”代价，彻底根治 270° 掉头；
+        # 长走廊 (>1.15 m) 平滑提升沿路径前向权重、降低远距终态偏航刚性约束，消除长距离蟹走与大累计转角
+        alpha_long = float(np.clip((dist_goal - 1.15) / 0.75, 0.0, 1.0)) if is_final_waypoint else 1.0
+        w_guide_heading = 1.0 + 4.0 * alpha_long
+        w_final_yaw = 6.0 * (1.0 - 0.85 * alpha_long)
         if (not back_clear_mode) and (not smart_return_mode):
             heading_to_guide = np.arctan2(guide_target.y - py[:, -1], guide_target.x - px[:, -1])
-            cost += 1.0 * (1.0 - np.cos(heading_to_guide - yaw_traj[:, -1]))
+            cost += w_guide_heading * (1.0 - np.cos(heading_to_guide - yaw_traj[:, -1]))
 
-        # 最终目标航向一致性（6.0）+ 累计绝对转角约束（2.0 / rad）
-        cost += 6.0 * (1.0 - np.cos(target.yaw - yaw_traj[:, -1]))
+        # 最终目标航向一致性 + 累计绝对转角约束（2.0 / rad）
+        cost += w_final_yaw * (1.0 - np.cos(target.yaw - yaw_traj[:, -1]))
         wz_u = U[:, :, 2]
         vy_u = U[:, :, 1]
         cost += 2.0 * np.sum(np.abs(wz_u) * dt, axis=1)

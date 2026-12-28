@@ -32,7 +32,7 @@ class LidarTrackerConfig:
     workcell_x_bounds: Tuple[float, float] = (-3.25, 4.95)
     workcell_y_bounds: Tuple[float, float] = (-3.38, 3.10)
     static_rect_pad_m: float = 0.09         # 已知料架/工作台外扩掩膜裕量
-    cluster_eps_m: float = 0.34             # 欧氏聚类邻域阈值（覆盖 0.72×0.64 m 托盘纸箱堆与轮式 AMR）
+    cluster_eps_m: float = 0.28             # 欧氏聚类邻域阈值（覆盖单体纸箱堆/AMR 并避免与路过行人点云粘连）
     min_cluster_pts: int = 3                # 有效障碍最少命中点数
     min_radius_m: float = 0.15              # 最小障碍半径下限（含 1 cm 雷达单侧估距安全裕量）
     max_radius_m: float = 0.58              # 支持大尺寸堆叠纸箱与轮式搬运机器人外包半径
@@ -58,6 +58,7 @@ class _LidarTrack:
     x: float
     y: float
     radius: float
+    z_max: float = 0.96
     vx: float = 0.0
     vy: float = 0.0
     is_dynamic: bool = False
@@ -183,8 +184,8 @@ class LidarObstacleTracker:
         self,
         pts_world: np.ndarray,
         lidar_origin_world: np.ndarray,
-    ) -> List[Tuple[float, float, float]]:
-        """2D 欧氏连通聚类并按单侧迎光圆弧几何补偿反推障碍圆心与半径。"""
+    ) -> List[Tuple[float, float, float, float]]:
+        """2D 欧氏连通聚类并按单侧迎光圆弧几何补偿反推障碍圆心、半径与纯点云 3D 顶部高度 z_max。"""
         n = len(pts_world)
         if n < self.cfg.min_cluster_pts:
             return []
@@ -192,7 +193,7 @@ class LidarObstacleTracker:
         xy = pts_world[:, :2]
         eps2 = float(self.cfg.cluster_eps_m) ** 2
         visited = np.zeros(n, dtype=bool)
-        detections: List[Tuple[float, float, float]] = []
+        detections: List[Tuple[float, float, float, float]] = []
 
         ox, oy = float(lidar_origin_world[0]), float(lidar_origin_world[1])
 
@@ -232,8 +233,9 @@ class LidarObstacleTracker:
             ray_proj = (c_xy - mean_xy) @ u_ray
             chord_w = float(np.max(lat_proj) - np.min(lat_proj))
             depth_w = float(np.max(ray_proj) - np.min(ray_proj))
-            # 宽体障碍（如 0.72×0.64 m 托盘或轮式 AMR）以对角外接半径估计，避免漏估底盘边角导致擦碰
-            geom_r = 0.5 * math.hypot(chord_w, max(depth_w, 0.55 * chord_w if chord_w > 0.34 else 0.0)) + 0.02
+            # 宽体障碍（如 0.72×0.64 m 托盘或轮式 AMR）以对角外接半径估计，额外 +4 cm 覆盖托盘底座外沿避免脚尖擦角
+            extra_pad = 0.04 if chord_w > 0.34 else 0.02
+            geom_r = 0.5 * math.hypot(chord_w, max(depth_w, 0.55 * chord_w if chord_w > 0.34 else 0.0)) + extra_pad
             est_r = float(
                 np.clip(
                     max(geom_r, self.cfg.default_radius_m),
@@ -247,7 +249,9 @@ class LidarObstacleTracker:
             else:
                 comp_shift = max(0.0, self.cfg.arc_center_comp_ratio * est_r - 0.42 * max(0.0, depth_w - 0.12))
             center_xy = mean_xy + comp_shift * u_ray
-            detections.append((float(center_xy[0]), float(center_xy[1]), est_r))
+            # 纯点云估计障碍顶部高度（+4 cm 保守裕度补偿激光线束垂直间隔）
+            est_z_max = float(np.clip(float(np.max(pts_world[cluster_idx, 2])) + 0.04, 0.35, 1.80))
+            detections.append((float(center_xy[0]), float(center_xy[1]), est_r, est_z_max))
 
         return detections
 
@@ -274,7 +278,7 @@ class LidarObstacleTracker:
             dt_t = max(0.0, t_now - tr.last_seen_s)
             px = tr.x + tr.vx * dt_t
             py = tr.y + tr.vy * dt_t
-            for di, (dx, dy, _) in enumerate(detections):
+            for di, (dx, dy, _, _) in enumerate(detections):
                 dist = math.hypot(dx - px, dy - py)
                 if dist <= self.cfg.assoc_gate_m:
                     pairs.append((dist, ti, di))
@@ -286,7 +290,7 @@ class LidarObstacleTracker:
             matched_tracks.add(ti)
             matched_dets.add(di)
             tr = self._tracks[ti]
-            mx, my, mr = detections[di]
+            mx, my, mr, mz = detections[di]
             dt = t_now - tr.last_seen_s
             if dt >= 0.04:
                 inst_vx = (mx - tr.x) / dt
@@ -333,16 +337,25 @@ class LidarObstacleTracker:
             ap = self.cfg.pos_alpha
             tr.x = (1.0 - ap) * tr.x + ap * mx
             tr.y = (1.0 - ap) * tr.y + ap * my
-            # 视角靠近时允许半径快速放大以覆盖完整底盘，短暂半遮挡时缓慢衰减防止半径骤缩
+            # 视角靠近时允许半径与高度快速放大以覆盖完整底盘/顶面；
+            # 已确认静态刚体不会变小，擦肩侧向半遮挡时严禁快速缩水导致手指擦碰
             if mr >= tr.radius:
                 tr.radius = 0.45 * tr.radius + 0.55 * mr
-            else:
+            elif tr.is_dynamic:
                 tr.radius = 0.90 * tr.radius + 0.10 * mr
+            else:
+                tr.radius = 0.985 * tr.radius + 0.015 * mr
+            if mz >= tr.z_max:
+                tr.z_max = 0.40 * tr.z_max + 0.60 * mz
+            elif tr.is_dynamic:
+                tr.z_max = 0.92 * tr.z_max + 0.08 * mz
+            else:
+                tr.z_max = 0.985 * tr.z_max + 0.015 * mz
             tr.last_seen_s = t_now
             tr.hits += 1
 
         # 新建未匹配聚类的航迹
-        for di, (mx, my, mr) in enumerate(detections):
+        for di, (mx, my, mr, mz) in enumerate(detections):
             if di in matched_dets:
                 continue
             self._tracks.append(
@@ -351,6 +364,7 @@ class LidarObstacleTracker:
                     x=mx,
                     y=my,
                     radius=mr,
+                    z_max=mz,
                     last_seen_s=t_now,
                     history=[(t_now, mx, my)],
                 )
@@ -397,6 +411,8 @@ class LidarObstacleTracker:
                     vy=float(vy),
                     is_dynamic=bool(tr.is_dynamic),
                     name=f"lidar_obs_{tr.track_id}",
+                    z_min=0.0,
+                    z_max=float(tr.z_max),
                 )
             )
         return out

@@ -92,5 +92,37 @@
       <geom name="obs_amr2_hub_rl" type="cylinder" pos="-0.17 0.252 0.070" size="0.032 0.006" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.62 0.65 0.68 1"/>
       <geom name="obs_amr2_hub_rr" type="cylinder" pos="-0.17 -0.252 0.070" size="0.032 0.006" quat="0.7071 0.7071 0 0" contype="0" conaffinity="0" rgba="0.62 0.65 0.68 1"/>
     </body>
+
+    <!-- 动态巡检行人（默认停放于地下 z=-10 m，开启时沿随机走廊路线巡游，严格由机器人头部激光雷达纯感知避障） -->
+    <body name="dyn_pedestrian" mocap="true" pos="10.0 10.0 -10.0">
+      <!-- 紧凑人形主碰撞包络（r=0.18 m，高 1.62 m，便于激光雷达稳定聚类为紧凑动态目标且参与真实 500 Hz 碰撞） -->
+      <geom name="dyn_pedestrian_col" type="cylinder" pos="0 0 0.81" size="0.18 0.81"
+            contype="4" conaffinity="15" friction="0.8 0.02 0.01" rgba="0.24 0.27 0.32 0.0"/>
+      <!-- 视觉人形外观（深灰工装裤 + 高可见度橙黄反光背心 + 白色安全帽，避开红/蓝/绿料箱分割色域） -->
+      <geom name="dyn_ped_leg_l" type="capsule" fromto="0 0.09 0.08 0 0.09 0.74" size="0.068"
+            contype="0" conaffinity="0" rgba="0.22 0.24 0.28 1"/>
+      <geom name="dyn_ped_leg_r" type="capsule" fromto="0 -0.09 0.08 0 -0.09 0.74" size="0.068"
+            contype="0" conaffinity="0" rgba="0.22 0.24 0.28 1"/>
+      <geom name="dyn_ped_shoe_l" type="box" pos="0.03 0.09 0.04" size="0.095 0.052 0.04"
+            contype="0" conaffinity="0" rgba="0.14 0.15 0.17 1"/>
+      <geom name="dyn_ped_shoe_r" type="box" pos="0.03 -0.09 0.04" size="0.095 0.052 0.04"
+            contype="0" conaffinity="0" rgba="0.14 0.15 0.17 1"/>
+      <geom name="dyn_ped_torso" type="box" pos="0 0 1.06" size="0.115 0.175 0.28"
+            contype="0" conaffinity="0" rgba="0.92 0.56 0.10 1"/>
+      <geom name="dyn_ped_stripe_1" type="box" pos="0 0 0.96" size="0.120 0.180 0.022"
+            contype="0" conaffinity="0" rgba="0.94 0.94 0.86 1"/>
+      <geom name="dyn_ped_stripe_2" type="box" pos="0 0 1.12" size="0.120 0.180 0.022"
+            contype="0" conaffinity="0" rgba="0.94 0.94 0.86 1"/>
+      <geom name="dyn_ped_arm_l" type="capsule" fromto="0 0.22 1.27 0.03 0.22 0.82" size="0.048"
+            contype="0" conaffinity="0" rgba="0.34 0.37 0.42 1"/>
+      <geom name="dyn_ped_arm_r" type="capsule" fromto="0 -0.22 1.27 0.03 -0.22 0.82" size="0.048"
+            contype="0" conaffinity="0" rgba="0.34 0.37 0.42 1"/>
+      <geom name="dyn_ped_head" type="sphere" pos="0 0 1.49" size="0.105"
+            contype="0" conaffinity="0" rgba="0.86 0.72 0.60 1"/>
+      <geom name="dyn_ped_helmet" type="sphere" pos="0 0 1.54" size="0.116"
+            contype="0" conaffinity="0" rgba="0.95 0.95 0.93 1"/>
+      <geom name="dyn_ped_brim" type="box" pos="0.085 0 1.53" size="0.055 0.085 0.012"
+            contype="0" conaffinity="0" rgba="0.92 0.92 0.90 1"/>
+    </body>
   </worldbody>
 </mujoco>

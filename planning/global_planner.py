@@ -25,15 +25,15 @@ from interfaces import StandPose
 class GlobalPlannerConfig:
     """2D 栅格 A* 地图与膨胀参数。"""
 
-    x_min: float = -3.25
-    x_max: float = 4.90
+    x_min: float = -4.20
+    x_max: float = 5.75
     y_min: float = -4.60
     y_max: float = 3.20
     resolution_m: float = 0.15
     carrying_inflate_m: float = 0.36
-    empty_inflate_m: float = 0.28
+    empty_inflate_m: float = 0.30
     workbench_inflate_m: float = 0.24
-    lidar_obs_extra_margin_m: float = 0.08
+    lidar_obs_extra_margin_m: float = 0.04
     replan_hysteresis_m: float = 0.10
     proximity_weight: float = 1.6
 

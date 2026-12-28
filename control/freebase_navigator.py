@@ -409,12 +409,12 @@ class FreebaseNavigator:
         if self.carrying:
             if self._back_only and is_backing:
                 self._overspeed_fast_since_s = None
-                if self._vx_fast_lp > 0.16:
+                if self._vx_fast_lp > 0.20:
                     self._trigger_emergency_brake(t_now, 0.35)
             else:
                 slow_lim = self.fwd_overspeed_slow_mps if self.arm_obs_isolation else 0.28
                 fast_lim = self.fwd_overspeed_fast_mps if self.arm_obs_isolation else 0.32
-                near_lim = 0.32 if self.arm_obs_isolation else 0.15
+                near_lim = max(0.32, 1.45 * self.carrying_cruise_mps) if self.arm_obs_isolation else 0.15
 
                 if self._vx_fast_lp > fast_lim:
                     if self._overspeed_fast_since_s is None:
@@ -469,7 +469,9 @@ class FreebaseNavigator:
             self._reset_cmd_filter()
             return 0.0, 0.0, 0.0, 1.0
 
-        if self._check_overspeed_guard(sim_time_s=sim_time_s, is_backing=is_backing, dist_to_goal=dist_to_goal):
+        # 无论是否 force_near，只要上层主动指令后退 (v_des < -0.02)，均按受控倒退防线检查，防止精调微退误触发后溜急刹
+        effective_backing = bool(is_backing or (v_des < -0.02))
+        if self._check_overspeed_guard(sim_time_s=sim_time_s, is_backing=effective_backing, dist_to_goal=dist_to_goal):
             self._reset_cmd_filter()
             return 0.0, 0.0, 0.0, 1.0
 
@@ -508,6 +510,8 @@ class FreebaseNavigator:
             else:
                 kv = 0.38
             vx_max_eff = self._vx_max
+            if near_mode and not self.carrying:
+                vx_max_eff = min(vx_max_eff, 0.20)
             vx_fb = self._vx_lp
             if self.carrying and (not is_backing) and (not is_pure_turn) and v_des >= 0.0:
                 v_peak = max(self._vx_lp, self._vx_fast_lp)
@@ -695,13 +699,13 @@ class FreebaseNavigator:
                     self._backing_latched = False
             is_backing = back_only_active or smart_back or self._backing_latched
 
-        # 温和优雅的转向角速度上限
+        # 温和优雅的转向角速度上限（跟随 YAML 配置，解除旧版 0.52 硬顶）
         if self.carrying:
             max_wz = self.carrying_max_wz_rps
         elif self._is_return_mode:
             max_wz = self.nominal_max_wz_rps
         else:
-            max_wz = min(0.52, self.nominal_max_wz_rps)
+            max_wz = self.nominal_max_wz_rps
 
         # 延迟补偿平方根制动上限
         v_brake = self.compute_delayed_braking_speed(dist, carrying=self.carrying)
@@ -802,6 +806,10 @@ class FreebaseNavigator:
         dist_to_goal: Optional[float] = None
         if self.target_pose is not None:
             dist_to_goal = math.hypot(self.target_pose.x - current_pose.x, self.target_pose.y - current_pose.y)
+            if not self.stopped and self.settle_hold_s <= 0.05:
+                yaw_err = abs(_wrap_angle_rad(self.target_pose.yaw - current_pose.yaw))
+                if dist_to_goal <= self.pos_tol_m and yaw_err <= self.yaw_tol_rad:
+                    self._reached_stable = True
 
         is_pure_turn = abs(v_des) < 0.03 and abs(wz_raw) > 0.10
         is_backing = v_des < -0.02

@@ -49,7 +49,8 @@ def test_box_detector_multi_pose_accuracy_on_kuavo_scene() -> None:
 
         for view_name, bx_robot, head_pitch in (
             ("far_home", 0.0, 0.05),
-            ("near_rack", 0.74, 0.40),
+            # 三层货架上层隔板 (z=1.20m) 存在物理遮挡，近距复测取无遮挡预停靠视点 x=0.50m
+            ("near_rack", 0.50, 0.36),
         ):
             for dx, dy, dyaw_deg in cases:
                 env.reset(seed=0, run_set="dev", fixed_baseline=True)

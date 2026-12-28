@@ -28,12 +28,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dy", type=float, default=None, help="确定性自定义箱体 Y 偏移 (m)")
     parser.add_argument("--dyaw", type=float, default=None, help="确定性自定义箱体偏航角偏移 (deg)")
     parser.add_argument("--rack-id", type=str, default=None, help="指定料箱所在货架（R-01~R-04；默认随机）")
+    parser.add_argument(
+        "--shelf-level",
+        choices=("low", "mid", "high"),
+        default=None,
+        help="指定料箱所在货架层（low=下层L1 / mid=中层L2 / high=上层L3；默认在随机模式全三层随机）",
+    )
     parser.add_argument("--box-color", choices=("red", "blue", "green"), default=None, help="指定料箱颜色（默认随机）")
     parser.add_argument("--start-id", type=str, default=None, help="指定机器人初始待机位（S-01~S-04；默认通道连续随机）")
     parser.add_argument("--goal-id", type=str, default=None, help="指定目标放箱工位（ST-01 / ST-02；默认随机）")
     parser.add_argument("--random-start", action="store_true", help="兼容参数（默认已开启连续随机起点）")
     parser.add_argument("--random-goal", action="store_true", help="兼容参数（默认已开启随机终点）")
-    parser.add_argument("--obstacles", type=int, default=None, help="随机静态障碍物数量（0~4，默认自动随机 2~4 个，不含动态行人）")
+    parser.add_argument("--obstacles", type=int, default=None, help="随机静态障碍物数量（0~4，默认自动随机 2~4 个）")
+    parser.add_argument("--no-pedestrian", action="store_true", help="关闭车间随机路径动态行人（默认在随机车间模式开启）")
+    parser.add_argument(
+        "--pedestrian-speed",
+        type=float,
+        default=0.35,
+        help="车间随机路径动态行人行走速度 m/s（默认 0.35，建议 0.25~0.60）",
+    )
     parser.add_argument("--debug-gt", action="store_true", help="开发模式：允许使用仿真真值（禁止用于正式验收）")
     parser.add_argument(
         "--assistance",
@@ -100,10 +113,13 @@ def main() -> None:
     seed_val = int(args.seed) if args.seed is not None else (0 if use_fixed else random.randint(1, 99999))
     rand_start = (not use_fixed) and (args.start_id is None)
     rand_goal = (not use_fixed) and (args.goal_id is None)
+    use_pedestrian = (not use_fixed) and (not bool(args.no_pedestrian)) and (str(args.avoidance) == "none")
     hold_end_s = float(args.hold_end) if args.hold_end is not None else (-1.0 if args.viewer else 0.0)
     print(
         f"[run_single_demo] seed={seed_val} | fixed_baseline={use_fixed} | "
-        f"random_start={rand_start} | random_goal={rand_goal} | avoidance={args.avoidance}",
+        f"shelf_level={args.shelf_level or ('mid' if use_fixed else 'random')} | "
+        f"random_start={rand_start} | random_goal={rand_goal} | "
+        f"pedestrian={use_pedestrian} ({float(args.pedestrian_speed):.2f} m/s) | avoidance={args.avoidance}",
         flush=True,
     )
 
@@ -123,12 +139,15 @@ def main() -> None:
         hold_at_end_s=hold_end_s,
         avoidance_mode=str(args.avoidance),
         rack_id=args.rack_id,
+        shelf_level=args.shelf_level,
         box_color=args.box_color,
         start_id=args.start_id,
         goal_id=args.goal_id,
         randomize_start=rand_start,
         randomize_goal=rand_goal,
         num_obstacles=args.obstacles,
+        dynamic_pedestrian=use_pedestrian,
+        dynamic_pedestrian_speed_mps=float(args.pedestrian_speed),
     )
     outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg)
     rec = outcome.record

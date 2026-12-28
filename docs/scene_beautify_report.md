@@ -104,5 +104,4 @@ MUJOCO_GL=glfw ../.venv/bin/python -m experiments.eval_scene_vision \
 - 本次场景装饰件全部非碰撞；若后续想让墙/围栏真实阻挡机器人，需要单独增加碰撞并重新测试，不在本次范围。
 - 料格箱为 12 个 box geom 组合的注塑箱造型（非扫描网格）；外廓、质量、惯量与抓取接触基线保持不变。
 - `experiments/results/` 与 `*.mp4` 仍被 `.gitignore` 排除：录屏和原始轨迹只保存在本机工作区；可复核的精选截图、summary、CSV 与 events 已复制到 `docs/`。
-- 仓库旧文档 [docs/project_report.md](project_report.md) 的正文仍以旧 `planar` 基线为主，尚未全面改写；本报告记录的是最新场景改动与实测。`README.md` 已更新目录、测试数（35）与场景说明。
-- 之前已发现但本次未改的遗留：`run_batch_trials.py` / `run_boundary_stress.py` 默认仍用 planar 配置；正式 10 种子与 Yhand 实物实验仍待线下完成。
+- 之前已发现但本次未改的遗留：`run_batch_trials.py` / `run_boundary_stress.py` 默认仍用 planar 配置。

@@ -102,16 +102,25 @@ class StandPlanner:
         self.stand_dist_range = [float(v) for v in plan_cfg.get("stand_dist_range_m", [0.42, 0.52])]
         self._grasp_gen = GraspPointGenerator(scene_config=self.scene_config, control_config=self.control_config)
 
+    def update_active_rack(self, rack_pos: Sequence[float], facing_yaw_rad: float) -> None:
+        """在纯视觉发现目标箱所在货架与接近方向后，动态更新当前目标货架参考。"""
+        self.rack_pos = [float(rack_pos[0]), float(rack_pos[1]), float(rack_pos[2]) if len(rack_pos) >= 3 else 0.0]
+        self.rack_facing_yaw = float(facing_yaw_rad)
+        rack_half_depth = 0.20
+        self.rack_front_edge_x = self.rack_pos[0] - rack_half_depth * math.cos(self.rack_facing_yaw)
+
     def _check_stand_feasibility(self, pose: StandPose, detection: BoxDetection) -> Tuple[bool, str]:
         """校验候选站位的躯干防碰、立柱净空、双臂可达性与退出空间。"""
-        # 1. 沿料架正面对向方向的躯干前后净空（兼容西向 +X 与东向 -X 双向接近）
+        # 1. 沿料架正面对向方向的躯干前后净空（兼容西向 +X 与东向 -X 双向接近；下层深蹲额外留足膝盖净空）
+        tier = self._grasp_gen.classify_box_tier(float(detection.center_world[2]))
         fwd_x = math.cos(self.rack_facing_yaw)
         fwd_y = math.sin(self.rack_facing_yaw)
         rack_half_depth = abs(self.rack_pos[0] - self.rack_front_edge_x) if abs(fwd_x) > 0.5 else 0.20
         front_edge_proj = (self.rack_pos[0] * fwd_x + self.rack_pos[1] * fwd_y) - rack_half_depth
         pose_proj = pose.x * fwd_x + pose.y * fwd_y
-        if front_edge_proj - pose_proj < self.min_torso_rack_clearance:
-            return False, f"躯干距料架前缘净空不足 ({front_edge_proj - pose_proj:.3f} m)"
+        min_clr = max(self.min_torso_rack_clearance, 0.220) if tier == "low" else self.min_torso_rack_clearance
+        if front_edge_proj - pose_proj < min_clr:
+            return False, f"躯干/膝部距料架前缘净空不足 ({front_edge_proj - pose_proj:.3f} m < {min_clr:.3f} m)"
 
         # 2. 料架左右立柱与肘部横向净空检查
         lat_x, lat_y = -fwd_y, fwd_x
@@ -148,11 +157,17 @@ class StandPlanner:
         return True, "ok"
 
     def plan_rack_stand_candidates(self, detection: BoxDetection) -> List[StandPose]:
-        """生成并排序料架前候选站位（0.42–0.52 m 范围，剔除超限与撞架候选）。"""
+        """生成并排序料架前候选站位（按上/中/下三层自适应距离范围，剔除超限与撞架候选）。"""
         self.last_rejected_reasons = []
-        d_min, d_max = self.stand_dist_range[0], self.stand_dist_range[1]
+        tier = self._grasp_gen.classify_box_tier(float(detection.center_world[2]))
+        tier_prof = self._grasp_gen.tier_profiles.get(tier, {})
+        tier_range = tier_prof.get("stand_dist_range_m")
+        if isinstance(tier_range, (list, tuple)) and len(tier_range) >= 2:
+            d_min, d_max = float(tier_range[0]), float(tier_range[1])
+        else:
+            d_min, d_max = self.stand_dist_range[0], self.stand_dist_range[1]
         d_mid = 0.5 * (d_min + d_max)
-        distances = [d_mid, d_mid - 0.025, d_mid + 0.025, d_min, d_max]
+        distances = [d_mid, d_mid - 0.020, d_mid + 0.020, d_min, d_max]
 
         # 候选朝向：优先对准箱体偏航（限幅在料架正前方 ±22° 内），其次严格正对料架
         yaw_diff = wrap_angle_rad(float(detection.yaw_world) - self.rack_facing_yaw)

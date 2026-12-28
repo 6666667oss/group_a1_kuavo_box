@@ -512,14 +512,15 @@ def test_external_command_overspeed_guard() -> None:
     nav.set_target(StandPose(0.0, -1.0, -0.5 * math.pi), carrying=True, arm_raised=True)
 
     braked = False
+    over_vx = nav.fwd_overspeed_fast_mps + 0.12
     for k in range(25):
         vx, vy, wz, st = nav.filter_external_velocity_cmd(
-            v_des=0.20,
+            v_des=nav.carrying_cruise_mps,
             vy_des=0.0,
             wz_raw=0.0,
             current_pose=cur,
             sim_time_s=(k + 1) * 0.01,
-            body_vx_mps=0.55,
+            body_vx_mps=over_vx,
             body_vy_mps=0.0,
         )
         if st == 1.0 and (vx, vy, wz) == (0.0, 0.0, 0.0):
@@ -537,16 +538,18 @@ def test_brake_release_requires_velocity_recovery() -> None:
     nav.set_target(StandPose(1.5, 0.0, 0.0), carrying=True, arm_raised=True)
 
     t = 0.0
+    over_vx = nav.fwd_overspeed_fast_mps + 0.12
+    still_fast_vx = nav.brake_release_slow_mps + 0.14
     for _ in range(15):
         t += 0.01
-        _, _, _, st = nav.compute_velocity_cmd(cur, t, body_vx_mps=0.55, body_vy_mps=0.0)
+        _, _, _, st = nav.compute_velocity_cmd(cur, t, body_vx_mps=over_vx, body_vy_mps=0.0)
         if st == 1.0:
             break
     assert nav._brake_active is True
 
     for _ in range(35):
         t += 0.01
-        _, _, _, st = nav.compute_velocity_cmd(cur, t, body_vx_mps=0.34, body_vy_mps=0.0)
+        _, _, _, st = nav.compute_velocity_cmd(cur, t, body_vx_mps=still_fast_vx, body_vy_mps=0.0)
         assert st == 1.0
 
     released = False
@@ -606,8 +609,8 @@ def test_loaded_turn_to_forward_speed_peak(tmp_path_factory: pytest.TempPathFact
     assert outcome.final_state == TaskState.DONE
     checks = outcome.offline_checks
     assert checks["brake_trigger_count"] == 0, f"正常无障碍持箱不应触发急刹: {checks}"
-    assert checks["transport_max_speed_100hz_mps"] <= 0.56, f"100Hz 持箱峰速过高: {checks}"
-    assert checks["transport_max_speed_200ms_mps"] <= 0.49, f"200ms 均速过高: {checks}"
+    assert checks["transport_max_speed_100hz_mps"] <= 0.72, f"100Hz 持箱峰速过高: {checks}"
+    assert checks["transport_max_speed_200ms_mps"] <= 0.62, f"200ms 均速过高: {checks}"
     assert checks["transport_max_base_tilt_deg"] <= 3.6, f"持箱行走机身倾角超限: {checks}"
     assert checks["max_base_tilt_deg"] <= 5.5, f"全回合机身倾角超限: {checks}"
     assert checks["transport_max_tilt_deg"] <= 3.6, f"持箱倾角超限: {checks}"

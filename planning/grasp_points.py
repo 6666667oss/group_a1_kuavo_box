@@ -89,6 +89,42 @@ class GraspPointGenerator:
         self.safe_posture_base_xyz = [float(safe_xyz[0]), float(safe_xyz[1]), float(safe_xyz[2])]
         self.close_duration_s: float = float(ctrl_cfg.get("interp_close_duration_s", 1.2))
         self.lift_duration_s: float = float(ctrl_cfg.get("interp_lift_duration_s", 1.0))
+        self._custom_rot_override: bool = (R_ee_left_offset is not None) or (R_ee_right_offset is not None)
+
+        # 三层自适应抓姿参数（中层保持原基线不变，下层微下俯配合下蹲，上层微上仰适配肩高）
+        default_tier_profiles = {
+            "low": {
+                "grasp_pitch_deg": 20.0,
+                "grasp_x_offset_m": -0.024,
+                "grasp_z_offset_m": 0.055,
+                "lift_height_m": 0.120,
+            },
+            "mid": {
+                "grasp_pitch_deg": self.grasp_pitch_deg,
+                "grasp_x_offset_m": self.grasp_x_offset_m,
+                "grasp_z_offset_m": self.grasp_z_offset_m,
+                "lift_height_m": self.lift_height_m,
+            },
+            "high": {
+                "grasp_pitch_deg": -28.0,
+                "grasp_x_offset_m": -0.024,
+                "grasp_z_offset_m": 0.030,
+                "lift_height_m": 0.130,
+            },
+        }
+        cfg_tiers = plan_cfg.get("tier_grasp_profiles", {})
+        self.tier_profiles: Dict[str, Dict[str, Any]] = {}
+        for k, v in default_tier_profiles.items():
+            merged: Dict[str, Any] = dict(v)
+            if isinstance(cfg_tiers.get(k), dict):
+                for pk, pv in cfg_tiers[k].items():
+                    if isinstance(pv, (int, float)):
+                        merged[pk] = float(pv)
+                    else:
+                        merged[pk] = pv
+            self.tier_profiles[k] = merged
+        self._last_pick_lift_m: float = self.lift_height_m
+        self._last_place_x_comp_m: float = 0.0
 
         # 若未显式传入末端偏置矩阵，则根据可选的指尖内收与手腕俯仰配置构造（两角为0时严格退化为单位阵）
         R_l_default = rot_z(-math.radians(self.grasp_toe_in_deg)) @ rot_y(math.radians(self.grasp_pitch_deg))
@@ -104,6 +140,26 @@ class GraspPointGenerator:
             else np.asarray(R_ee_right_offset, dtype=np.float64).reshape(3, 3)
         )
 
+    def classify_box_tier(self, box_center_z_m: float) -> str:
+        """按箱体中心高度分类上/中/下三层（low < 0.72m / mid ∈ [0.72, 1.10]m / high > 1.10m）。"""
+        z = float(box_center_z_m)
+        if z < 0.72:
+            return "low"
+        if z > 1.10:
+            return "high"
+        return "mid"
+
+    def _profile_for_box_z(self, box_center_z_m: float) -> Dict[str, float]:
+        tier = self.classify_box_tier(box_center_z_m)
+        return self.tier_profiles[tier]
+
+    def _ee_rot_offsets_for_pitch(self, pitch_deg: float) -> Tuple[np.ndarray, np.ndarray]:
+        if self._custom_rot_override:
+            return self.R_ee_left_offset, self.R_ee_right_offset
+        R_l = rot_z(-math.radians(self.grasp_toe_in_deg)) @ rot_y(math.radians(float(pitch_deg)))
+        R_r = rot_z(math.radians(self.grasp_toe_in_deg)) @ rot_y(math.radians(float(pitch_deg)))
+        return R_l, R_r
+
     def _span_half_width(self, box_size: Sequence[float]) -> float:
         """返回沿抓握夹持方向的箱体半宽（m）。box_size 为 [L, W, H]。"""
         length_l = float(box_size[0])
@@ -118,6 +174,8 @@ class GraspPointGenerator:
         box_size: Sequence[float],
         lateral_offset_m: float,
         z_offset_m: Optional[float] = None,
+        x_offset_m: Optional[float] = None,
+        pitch_deg: Optional[float] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """在指定箱体位姿两侧生成世界系左右手末端目标位姿矩阵。"""
         T_world_box = pose_to_transform(
@@ -127,20 +185,31 @@ class GraspPointGenerator:
             float(yaw_world),
         )
         half_span = self._span_half_width(box_size)
+        x_off = self.grasp_x_offset_m if x_offset_m is None else float(x_offset_m)
         z_off = self.grasp_z_offset_m if z_offset_m is None else float(z_offset_m)
         y_dist = half_span + lateral_offset_m
 
-        T_box_left = make_transform(self.R_ee_left_offset, [self.grasp_x_offset_m, y_dist, z_off])
-        T_box_right = make_transform(self.R_ee_right_offset, [self.grasp_x_offset_m, -y_dist, z_off])
+        if pitch_deg is None:
+            R_l, R_r = self.R_ee_left_offset, self.R_ee_right_offset
+        else:
+            R_l, R_r = self._ee_rot_offsets_for_pitch(pitch_deg)
+
+        T_box_left = make_transform(R_l, [x_off, y_dist, z_off])
+        T_box_right = make_transform(R_r, [x_off, -y_dist, z_off])
         return T_world_box @ T_box_left, T_world_box @ T_box_right
 
     def make_pre_grasp_targets(self, detection: BoxDetection) -> DualArmTargets:
-        """根据箱体位姿生成双侧外偏约 8 cm 的预抱目标（掌心相向）。"""
+        """根据箱体位姿与所在层高生成双侧外偏的预抱目标（掌心相向）。"""
+        prof = self._profile_for_box_z(float(detection.center_world[2]))
+        pre_off = float(prof.get("pre_grasp_offset_m", self.pre_grasp_offset_m))
         T_left, T_right = self._box_pair_world(
             center_world=detection.center_world,
             yaw_world=detection.yaw_world,
             box_size=detection.box_size,
-            lateral_offset_m=self.pre_grasp_offset_m,
+            lateral_offset_m=pre_off,
+            z_offset_m=prof["grasp_z_offset_m"],
+            x_offset_m=prof["grasp_x_offset_m"],
+            pitch_deg=prof["grasp_pitch_deg"],
         )
         return DualArmTargets(
             phase="PRE_GRASP",
@@ -151,13 +220,20 @@ class GraspPointGenerator:
         )
 
     def make_close_targets(self, detection: BoxDetection) -> DualArmTargets:
-        """生成同步合拢至箱体左右接触面的目标（含微压紧量以建立稳定法向力）。"""
-        lateral = self.palm_contact_offset_m - self.grasp_squeeze_m
+        """生成同步合拢至箱体左右接触面的目标（按层高自适应俯仰与压紧量）。"""
+        prof = self._profile_for_box_z(float(detection.center_world[2]))
+        self._last_pick_lift_m = float(prof["lift_height_m"])
+        self._last_place_x_comp_m = float(prof.get("place_x_comp_m", 0.0))
+        squeeze_m = float(prof.get("grasp_squeeze_m", self.grasp_squeeze_m))
+        lateral = self.palm_contact_offset_m - squeeze_m
         T_left, T_right = self._box_pair_world(
             center_world=detection.center_world,
             yaw_world=detection.yaw_world,
             box_size=detection.box_size,
             lateral_offset_m=lateral,
+            z_offset_m=prof["grasp_z_offset_m"],
+            x_offset_m=prof["grasp_x_offset_m"],
+            pitch_deg=prof["grasp_pitch_deg"],
         )
         return DualArmTargets(
             phase="GRASP_CLOSE",
@@ -172,8 +248,8 @@ class GraspPointGenerator:
         close_targets: DualArmTargets,
         lift_m: Optional[float] = None,
     ) -> DualArmTargets:
-        """生成沿世界系 +Z 竖直抬升 10–15 cm 的双手目标（保持合拢压紧）。"""
-        dz = self.lift_height_m if lift_m is None else float(lift_m)
+        """生成沿世界系 +Z 竖直抬升 10–14 cm 的双手目标（保持合拢压紧，兼顾上层隔板净空）。"""
+        dz = self._last_pick_lift_m if lift_m is None else float(lift_m)
         T_left = np.array(close_targets.T_frame_left, dtype=np.float64, copy=True)
         T_right = np.array(close_targets.T_frame_right, dtype=np.float64, copy=True)
         T_left[2, 3] += dz
@@ -207,6 +283,7 @@ class GraspPointGenerator:
             yaw_world=target_yaw_world,
             box_size=box_size,
             lateral_offset_m=lateral,
+            x_offset_m=self.grasp_x_offset_m + self._last_place_x_comp_m,
         )
         return DualArmTargets(
             phase="ALIGN_PLACE",
@@ -236,6 +313,7 @@ class GraspPointGenerator:
             yaw_world=target_yaw_world,
             box_size=box_size,
             lateral_offset_m=lateral,
+            x_offset_m=self.grasp_x_offset_m + self._last_place_x_comp_m,
         )
         return DualArmTargets(
             phase="LOWER_BOX",

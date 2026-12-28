@@ -98,24 +98,28 @@ robot_model:
     - "rack_post_br"
     - "rack_lower_shelf"
     - "rack_pick_shelf"
+    - "rack_upper_shelf"
     - "rack_2_post_fl"
     - "rack_2_post_fr"
     - "rack_2_post_bl"
     - "rack_2_post_br"
     - "rack_2_lower_shelf"
     - "rack_2_pick_shelf"
+    - "rack_2_upper_shelf"
     - "rack_3_post_fl"
     - "rack_3_post_fr"
     - "rack_3_post_bl"
     - "rack_3_post_br"
     - "rack_3_lower_shelf"
     - "rack_3_pick_shelf"
+    - "rack_3_upper_shelf"
     - "rack_4_post_fl"
     - "rack_4_post_fr"
     - "rack_4_post_bl"
     - "rack_4_post_br"
     - "rack_4_lower_shelf"
     - "rack_4_pick_shelf"
+    - "rack_4_upper_shelf"
     - "workbench_top_geom"
     - "workbench_east_top_geom"
     - "obs_box_stack_1_pal"
@@ -130,6 +134,7 @@ robot_model:
     - "obs_amr1_cargo"
     - "obs_amr2_chassis"
     - "obs_amr2_mast"
+    - "dyn_pedestrian_col"
   arm_init_q_left: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
   arm_init_q_right: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
@@ -141,7 +146,24 @@ rack:
   pillar_margin_m: 0.08
   clear_rack_dist_m: 0.42
   pick_shelf_height_m: 0.82
-  num_levels: 2
+  num_levels: 3
+  default_shelf_level: "mid"
+  shelf_levels:
+    - id: "low"
+      label: "L1"
+      height_m: 0.44
+      requires_squat: true
+      squat_depth_m: 0.16
+    - id: "mid"
+      label: "L2"
+      height_m: 0.82
+      requires_squat: false
+      squat_depth_m: 0.0
+    - id: "high"
+      label: "L3"
+      height_m: 1.20
+      requires_squat: false
+      squat_depth_m: 0.0
   bidirectional_access: true
 
 pick_racks:
@@ -227,9 +249,9 @@ robot_workspace:
   home_pose: [0.0, 0.0, 0.0]
   min_torso_rack_clearance_m: 0.18
   shoulder_half_width_m: 0.29
-  reach_x_range_m: [0.22, 0.58]
+  reach_x_range_m: [0.22, 0.62]
   reach_y_abs_max_m: 0.48
-  reach_z_range_m: [0.55, 1.30]
+  reach_z_range_m: [0.45, 1.48]
 
 cameras:
   head_cam:

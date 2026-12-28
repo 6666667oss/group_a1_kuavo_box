@@ -14,8 +14,18 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import mujoco
 import numpy as np
 
-from control.amp_rl_controller import AMP_DEFAULT_JOINT_POS, KuavoAmpRLController
+from control.amp_rl_controller import (
+    AMP_DEFAULT_JOINT_POS,
+    AMP_TORQUE_LIMITS,
+    EXTERNAL_ARM_KD,
+    EXTERNAL_ARM_KP,
+    HEAD_KD,
+    HEAD_KP,
+    HEAD_TORQUE_LIMITS,
+    KuavoAmpRLController,
+)
 from control.gait_controller import BipedalGaitController
+from control.squat_controller import FreebaseSquatController
 from interfaces import StandPose
 from scene.path_visualizer import PathVisData, draw_paths_to_mjv_scene
 
@@ -112,6 +122,8 @@ class FactoryEnv:
         self.policy_path_str: str = str(rm_cfg.get("policy_path", "robots/kuavo/policy_v45_amp.onnx"))
         self.is_freebase: bool = False
         self.amp_ctrl: Optional[KuavoAmpRLController] = None
+        self.squat_ctrl: FreebaseSquatController = FreebaseSquatController()
+        self._was_squat_active: bool = False
         self._base_free_qpos_adr: int = -1
         self._base_free_dof_adr: int = -1
         self._floor_geom_id: int = -1
@@ -187,7 +199,11 @@ class FactoryEnv:
         self._obstacle_geom_ids: set[int] = set()
         self._corridor_obs_mocap_id: int = -1
         self._corridor_obs_geom_id: int = -1
+        self._pedestrian_mocap_id: int = -1
+        self._pedestrian_geom_id: int = -1
         self._random_obs_geom_ids: set[int] = set()
+        self._workshop_obs_geom_ids: set[int] = set()
+        self._workshop_obs_z_max: Dict[str, float] = {}
         self._corridor_collision_tracking_enabled: bool = False
         self._corridor_collision_substeps: int = 0
         self._corridor_collision_events: int = 0
@@ -196,9 +212,18 @@ class FactoryEnv:
         self._corridor_max_penetration_mm: float = 0.0
         self._corridor_contact_geom_pairs: set[Tuple[str, str]] = set()
         self._corridor_collision_this_step: bool = False
+        self._workshop_collision_substeps: int = 0
+        self._workshop_collision_events: int = 0
+        self._workshop_in_collision_prev_substep: bool = False
+        self._workshop_first_contact_time_s: Optional[float] = None
+        self._workshop_max_penetration_mm: float = 0.0
+        self._workshop_contact_geom_pairs: set[Tuple[str, str]] = set()
+        self._workshop_collision_this_step: bool = False
         self._init_box_z_m: float = 0.0
         self.active_box_color: str = "blue"
         self.active_rack_id: str = "R-01"
+        self.active_shelf_level: str = "mid"
+        self.active_shelf_height_m: float = 0.82
         self.active_start_id: str = "S-01"
         self.active_goal_id: str = "ST-01"
         self.active_obstacles: list[Dict[str, Any]] = []
@@ -267,13 +292,37 @@ class FactoryEnv:
         obs_bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "corridor_obstacle")
         self._corridor_obs_mocap_id = int(self.model.body_mocapid[obs_bid]) if obs_bid >= 0 else -1
         self._corridor_obs_geom_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "corridor_obstacle_geom")
+        ped_bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "dyn_pedestrian")
+        self._pedestrian_mocap_id = int(self.model.body_mocapid[ped_bid]) if ped_bid >= 0 else -1
+        self._pedestrian_geom_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "dyn_pedestrian_col")
         self._random_obs_geom_ids = set()
+        self._workshop_obs_geom_ids = set()
+        if self._pedestrian_geom_id >= 0:
+            self._random_obs_geom_ids.add(int(self._pedestrian_geom_id))
+            self._workshop_obs_geom_ids.add(int(self._pedestrian_geom_id))
+        self._workshop_obs_z_max = {}
         for spec in self.scene_config.get("obstacles", {}).get("pool", []):
-            rbid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, str(spec.get("body", "")))
+            bname = str(spec.get("body", ""))
+            rbid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, bname)
             if rbid >= 0:
+                z_top = 0.0
                 for gid in range(int(self.model.ngeom)):
                     if int(self.model.geom_bodyid[gid]) == rbid and int(self.model.geom_contype[gid]) > 0:
                         self._random_obs_geom_ids.add(gid)
+                        self._workshop_obs_geom_ids.add(gid)
+                        g_pos_z = float(self.model.geom_pos[gid][2])
+                        g_sz = self.model.geom_size[gid]
+                        g_type = int(self.model.geom_type[gid])
+                        if g_type == int(mujoco.mjtGeom.mjGEOM_BOX):
+                            z_top = max(z_top, g_pos_z + float(g_sz[2]))
+                        elif g_type in (int(mujoco.mjtGeom.mjGEOM_CYLINDER), int(mujoco.mjtGeom.mjGEOM_CAPSULE)):
+                            z_top = max(
+                                z_top,
+                                g_pos_z + float(g_sz[1]) + (float(g_sz[0]) if g_type == int(mujoco.mjtGeom.mjGEOM_CAPSULE) else 0.0),
+                            )
+                        else:
+                            z_top = max(z_top, g_pos_z + float(g_sz[0]))
+                self._workshop_obs_z_max[bname] = z_top if z_top > 0.0 else 0.96
 
         self._left_qpos_adrs = [self._resolve_joint_adr(n) for n in self.left_arm_joint_names]
         self._right_qpos_adrs = [self._resolve_joint_adr(n) for n in self.right_arm_joint_names]
@@ -398,6 +447,8 @@ class FactoryEnv:
             data.ctrl[:] = 0.0
             if self.amp_ctrl is not None:
                 self.amp_ctrl.reset()
+            self.squat_ctrl.reset()
+            self._was_squat_active = False
         else:
             for adr, aid, val in zip(self._base_qpos_adrs, self._base_act_ids, home):
                 data.qpos[adr] = val
@@ -551,6 +602,7 @@ class FactoryEnv:
                         "pos": [round(ox, 4), round(oy, 4), 0.0],
                         "yaw_rad": round(oyaw, 4),
                         "radius_m": rad,
+                        "z_max": round(float(self._workshop_obs_z_max.get(bname, 0.96)), 4),
                     }
                 )
 
@@ -586,6 +638,26 @@ class FactoryEnv:
             return False
         return True
 
+    def _get_shelf_levels(self) -> list[Dict[str, Any]]:
+        rack_cfg = self.scene_config.get("rack", {})
+        levels = list(rack_cfg.get("shelf_levels", []))
+        if levels:
+            return [dict(item) for item in levels]
+        default_h = float(rack_cfg.get("pick_shelf_height_m", 0.82))
+        return [{"id": "mid", "label": "L2", "height_m": default_h, "requires_squat": False, "squat_depth_m": 0.0}]
+
+    @staticmethod
+    def _match_shelf_level(levels: Sequence[Dict[str, Any]], spec: str) -> Optional[Dict[str, Any]]:
+        key = str(spec).strip().lower()
+        alias_map = {"1": "low", "l1": "low", "lower": "low", "bottom": "low",
+                     "2": "mid", "l2": "mid", "middle": "mid", "center": "mid",
+                     "3": "high", "l3": "high", "upper": "high", "top": "high"}
+        canon = alias_map.get(key, key)
+        for item in levels:
+            if str(item.get("id", "")).lower() == canon or str(item.get("label", "")).lower() == key:
+                return dict(item)
+        return None
+
     def reset(
         self,
         seed: int,
@@ -594,16 +666,18 @@ class FactoryEnv:
         custom_offset: Optional[Tuple[float, float, float]] = None,
         allow_unsafe_custom: bool = False,
         rack_id: Optional[str] = None,
+        shelf_level: Optional[str] = None,
         box_color: Optional[str] = None,
         start_id: Optional[str] = None,
         goal_id: Optional[str] = None,
         randomize_rack: Optional[bool] = None,
+        randomize_level: Optional[bool] = None,
         randomize_color: Optional[bool] = None,
         randomize_start: bool = False,
         randomize_goal: bool = False,
         num_obstacles: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """按随机种子或指定参数复位场景：支持多货架随机料箱、红/蓝/绿随机颜色、自由空间随机起点、多终点与随机避障障碍物。"""
+        """按随机种子或指定参数复位场景：支持 4 联货架 × 上中下三层随机料箱、红/蓝/绿随机颜色、自由空间随机起点、多终点与随机避障障碍物。"""
         model, data = self._require_loaded()
         self._corridor_collision_tracking_enabled = False
         mujoco.mj_resetData(model, data)
@@ -686,6 +760,22 @@ class FactoryEnv:
         self.active_rack_id = str(sel_rack["id"])
         rx, ry = [float(v) for v in sel_rack["position_world"][:2]]
 
+        # 3b. 选择料箱所在货架层（low=L1 / mid=L2 / high=L3）；使用独立子流避免扰动原有障碍物/行人随机种子序列
+        shelf_levels = self._get_shelf_levels()
+        default_level_id = str(rack_cfg.get("default_shelf_level", "mid")).lower()
+        do_rand_level = (not fixed_baseline and custom_offset is None) if randomize_level is None else bool(randomize_level)
+        if shelf_level is not None:
+            sel_level = self._match_shelf_level(shelf_levels, shelf_level)
+            if sel_level is None:
+                raise ValueError(f"未找到指定货架层: {shelf_level}，可选 {[lv.get('id') for lv in shelf_levels]}")
+        elif do_rand_level and len(shelf_levels) > 1:
+            rng_level = np.random.default_rng(int(seed) + 10007)
+            sel_level = dict(shelf_levels[int(rng_level.integers(0, len(shelf_levels)))])
+        else:
+            sel_level = self._match_shelf_level(shelf_levels, default_level_id) or dict(shelf_levels[0])
+        self.active_shelf_level = str(sel_level.get("id", "mid")).lower()
+        self.active_shelf_height_m = float(sel_level.get("height_m", rack_cfg.get("pick_shelf_height_m", 0.82)))
+
         # 4. 选择料箱颜色
         do_rand_color = (not fixed_baseline and custom_offset is None) if randomize_color is None else bool(randomize_color)
         if box_color is not None:
@@ -714,7 +804,7 @@ class FactoryEnv:
             active_rack_xy=(rx, ry),
         )
 
-        shelf_h = float(rack_cfg.get("pick_shelf_height_m", 0.82))
+        shelf_h = float(self.active_shelf_height_m)
         box_size = box_cfg.get("size_m", [0.34, 0.24, 0.18])
         box_h = float(box_size[2])
         nom_z = shelf_h + 0.5 * box_h
@@ -723,6 +813,16 @@ class FactoryEnv:
         dx_bounds = [float(v) for v in pert_cfg.get("dx_m", [-0.06, 0.06])]
         dy_bounds = [float(v) for v in pert_cfg.get("dy_m", [-0.12, 0.12])]
         dyaw_bounds_deg = [float(v) for v in pert_cfg.get("dyaw_deg", [-20.0, 20.0])]
+        if self.active_shelf_level == "low":
+            # 下层受中层隔板高度与深蹲臂展约束，将随机扰动限定在双臂深蹲稳定可达包络内
+            dx_bounds = [max(dx_bounds[0], -0.020), min(dx_bounds[1], 0.008)]
+            dy_bounds = [max(dy_bounds[0], -0.045), min(dy_bounds[1], 0.045)]
+            dyaw_bounds_deg = [max(dyaw_bounds_deg[0], -6.0), min(dyaw_bounds_deg[1], 6.0)]
+        elif self.active_shelf_level == "high":
+            # 上层受肩高上举可达包络与立柱净空约束，适度收紧偏航与横偏边界
+            dx_bounds = [max(dx_bounds[0], -0.025), min(dx_bounds[1], 0.025)]
+            dy_bounds = [max(dy_bounds[0], -0.075), min(dy_bounds[1], 0.075)]
+            dyaw_bounds_deg = [max(dyaw_bounds_deg[0], -12.0), min(dyaw_bounds_deg[1], 12.0)]
 
         self._lidar_rng = np.random.default_rng(int(seed) + 7919)
         resample_count = 0
@@ -763,6 +863,7 @@ class FactoryEnv:
             math.sin(0.5 * dyaw_rad),
         ]
         data.qvel[:] = 0.0
+        self.hide_pedestrian()
         mujoco.mj_forward(model, data)
 
         # 前向步进直至箱体和机器人静置稳定
@@ -805,6 +906,8 @@ class FactoryEnv:
             "home_pose": self.get_robot_state()["base_pose"],
             "active_rack_id": self.active_rack_id,
             "active_rack_pos": [rx, ry, 0.0],
+            "active_shelf_level": self.active_shelf_level,
+            "active_shelf_height_m": self.active_shelf_height_m,
             "active_box_color": self.active_box_color,
             "active_start_id": self.active_start_id,
             "active_goal_id": self.active_goal_id,
@@ -855,6 +958,9 @@ class FactoryEnv:
         cmd_stance: float,
         head_target: Sequence[float],
         external_arm_q_14: Optional[np.ndarray],
+        squat_depth_m: Optional[float] = None,
+        extra_load_mass_kg: float = 0.0,
+        com_fwd_bias_m: float = 0.0,
     ) -> None:
         model, data = self._require_loaded()
         assert self.amp_ctrl is not None
@@ -870,21 +976,58 @@ class FactoryEnv:
         if external_arm_q_14 is not None:
             arm_dof_idx = self._left_arm_dof_adrs + self._right_arm_dof_adrs
             arm_gcomp_14 = np.array([data.qfrc_bias[a] for a in arm_dof_idx], dtype=np.float64)
-        tau = self.amp_ctrl.step_500hz_torques(
-            body_ang_vel=ang_vel,
-            R_world_base=R_wb,
-            cmd_vx=cmd_vx,
-            cmd_vy=cmd_vy,
-            cmd_wz=cmd_wz,
-            cmd_stance=cmd_stance,
-            q_26=q_26,
-            qd_26=qd_26,
-            q_head_2=qh,
-            qd_head_2=dqh,
-            head_target_2=np.asarray(head_target, dtype=np.float64),
-            external_arm_q_14=external_arm_q_14,
-            arm_gravity_comp_14=arm_gcomp_14,
-        )
+
+        if squat_depth_m is not None:
+            tau_leg = self.squat_ctrl.compute_leg_torques_500hz(
+                model=model,
+                data=data,
+                squat_depth_m=float(squat_depth_m),
+                base_body_id=self._base_body_id,
+                base_free_dof_adr=self._base_free_dof_adr,
+                left_foot_site_id=self._left_foot_site_id,
+                right_foot_site_id=self._right_foot_site_id,
+                left_leg_qpos_adrs=self._left_leg_qpos_adrs,
+                right_leg_qpos_adrs=self._right_leg_qpos_adrs,
+                left_leg_dof_adrs=self._left_leg_dof_adrs,
+                right_leg_dof_adrs=self._right_leg_dof_adrs,
+                extra_load_mass_kg=float(extra_load_mass_kg),
+                com_fwd_bias_m=float(com_fwd_bias_m),
+            )
+            if external_arm_q_14 is not None:
+                q_arm_ref = np.asarray(external_arm_q_14, dtype=np.float64).reshape(14)
+                tau_arm = EXTERNAL_ARM_KP * (q_arm_ref - q_26[12:26]) - EXTERNAL_ARM_KD * qd_26[12:26]
+                if arm_gcomp_14 is not None:
+                    tau_arm = tau_arm + arm_gcomp_14
+            else:
+                tau_arm = np.zeros(14, dtype=np.float64)
+            tau_26 = np.clip(np.concatenate([tau_leg, tau_arm]), -AMP_TORQUE_LIMITS, AMP_TORQUE_LIMITS)
+            tau_head = np.clip(
+                HEAD_KP * (np.asarray(head_target, dtype=np.float64).reshape(2) - qh) - HEAD_KD * dqh,
+                -HEAD_TORQUE_LIMITS,
+                HEAD_TORQUE_LIMITS,
+            )
+            tau = np.concatenate([tau_26, tau_head])
+            self._was_squat_active = True
+        else:
+            if self._was_squat_active:
+                self.squat_ctrl.reset()
+                self.amp_ctrl.reset()
+                self._was_squat_active = False
+            tau = self.amp_ctrl.step_500hz_torques(
+                body_ang_vel=ang_vel,
+                R_world_base=R_wb,
+                cmd_vx=cmd_vx,
+                cmd_vy=cmd_vy,
+                cmd_wz=cmd_wz,
+                cmd_stance=cmd_stance,
+                q_26=q_26,
+                qd_26=qd_26,
+                q_head_2=qh,
+                qd_head_2=dqh,
+                head_target_2=np.asarray(head_target, dtype=np.float64),
+                external_arm_q_14=external_arm_q_14,
+                arm_gravity_comp_14=arm_gcomp_14,
+            )
         act_ids = (
             self._left_leg_act_ids
             + self._right_leg_act_ids
@@ -906,14 +1049,28 @@ class FactoryEnv:
         head_target: Sequence[float] = (0.0, 0.0),
         external_arm_q_14: Optional[np.ndarray] = None,
         n_substeps: Optional[int] = None,
+        squat_depth_m: Optional[float] = None,
+        extra_load_mass_kg: float = 0.0,
+        com_fwd_bias_m: float = 0.0,
     ) -> float:
-        """在 freebase_amp_rl 模式下以 500 Hz 物理步推进并同步运行 50 Hz ONNX 步态推理。"""
+        """在 freebase_amp_rl 模式下以 500 Hz 物理步推进并同步运行 50 Hz ONNX 步态推理（支持下蹲平衡接管）。"""
         if not self.is_freebase or self.amp_ctrl is None:
             raise RuntimeError("当前加载的场景不是 freebase 自由浮动物理模式")
         self._corridor_collision_this_step = False
+        self._workshop_collision_this_step = False
         steps = self.n_substeps if n_substeps is None else int(n_substeps)
         for _ in range(steps):
-            self._apply_freebase_500hz_step(cmd_vx, cmd_vy, cmd_wz, cmd_stance, head_target, external_arm_q_14)
+            self._apply_freebase_500hz_step(
+                cmd_vx,
+                cmd_vy,
+                cmd_wz,
+                cmd_stance,
+                head_target,
+                external_arm_q_14,
+                squat_depth_m=squat_depth_m,
+                extra_load_mass_kg=extra_load_mass_kg,
+                com_fwd_bias_m=com_fwd_bias_m,
+            )
         _, data = self._require_loaded()
         self.sim_time_s = float(data.time) - self._time_offset_s
         return self.sim_time_s
@@ -944,8 +1101,22 @@ class FactoryEnv:
             self.data.mocap_pos[self._corridor_obs_mocap_id] = [10.0, 10.0, -5.0]
             self.data.mocap_quat[self._corridor_obs_mocap_id] = [1.0, 0.0, 0.0, 0.0]
 
+    def set_pedestrian_pose(self, x: float, y: float, yaw_rad: float = 0.0, z: float = 0.0) -> None:
+        """移动车间随机巡游动态行人（mocap body）到指定世界坐标与朝向。"""
+        _, data = self._require_loaded()
+        if self._pedestrian_mocap_id >= 0:
+            data.mocap_pos[self._pedestrian_mocap_id] = [float(x), float(y), float(z)]
+            half = 0.5 * float(yaw_rad)
+            data.mocap_quat[self._pedestrian_mocap_id] = [math.cos(half), 0.0, 0.0, math.sin(half)]
+
+    def hide_pedestrian(self) -> None:
+        """将动态行人移至地下远端（关闭时不参与任何碰撞或激光扫描）。"""
+        if self.model is not None and self.data is not None and getattr(self, "_pedestrian_mocap_id", -1) >= 0:
+            self.data.mocap_pos[self._pedestrian_mocap_id] = [10.0, 10.0, -10.0]
+            self.data.mocap_quat[self._pedestrian_mocap_id] = [1.0, 0.0, 0.0, 0.0]
+
     def reset_corridor_collision_stats(self) -> None:
-        """清零 500 Hz 走廊/随机障碍碰撞锁存统计。"""
+        """清零 500 Hz 走廊障碍与车间随机障碍碰撞锁存统计。"""
         self._corridor_collision_substeps = 0
         self._corridor_collision_events = 0
         self._corridor_in_collision_prev_substep = False
@@ -953,6 +1124,13 @@ class FactoryEnv:
         self._corridor_max_penetration_mm = 0.0
         self._corridor_contact_geom_pairs = set()
         self._corridor_collision_this_step = False
+        self._workshop_collision_substeps = 0
+        self._workshop_collision_events = 0
+        self._workshop_in_collision_prev_substep = False
+        self._workshop_first_contact_time_s = None
+        self._workshop_max_penetration_mm = 0.0
+        self._workshop_contact_geom_pairs = set()
+        self._workshop_collision_this_step = False
 
     def _tracked_obstacle_geom_ids(self) -> set[int]:
         obs_gids = set(getattr(self, "_random_obs_geom_ids", set()))
@@ -962,33 +1140,44 @@ class FactoryEnv:
         return obs_gids
 
     def _record_corridor_substep_contacts(self) -> None:
-        """在每个 500 Hz 物理子步结束后检查并锁存走廊演示柱与随机障碍体的真实刚体接触。"""
+        """在每个 500 Hz 物理子步结束后检查并锁存走廊演示柱与车间随机障碍体的真实刚体接触。"""
         if not self._corridor_collision_tracking_enabled:
             return
         if self.model is None or self.data is None:
             return
-        obs_gids = self._tracked_obstacle_geom_ids()
-        if not obs_gids:
+        gid = getattr(self, "_corridor_obs_geom_id", -1)
+        ws_gids = self._workshop_obs_geom_ids
+        if gid < 0 and not ws_gids:
             return
         hit = False
+        ws_hit = False
         model, data = self.model, self.data
+        corridor_obs_name = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or f"geom_{gid}") if gid >= 0 else ""
         for i in range(int(data.ncon)):
             c = data.contact[i]
             g1, g2 = int(c.geom1), int(c.geom2)
-            obs_gid = -1
-            other_gid = -1
-            if g1 in obs_gids and g2 != self._floor_geom_id and g2 not in obs_gids:
-                obs_gid, other_gid = g1, g2
-            elif g2 in obs_gids and g1 != self._floor_geom_id and g1 not in obs_gids:
-                obs_gid, other_gid = g2, g1
-            if obs_gid >= 0:
+            if gid >= 0 and ((g1 == gid and g2 != self._floor_geom_id) or (g2 == gid and g1 != self._floor_geom_id)):
                 hit = True
-                obs_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, obs_gid) or f"geom_{obs_gid}"
+                other_gid = g2 if g1 == gid else g1
                 other_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, other_gid) or f"geom_{other_gid}"
-                self._corridor_contact_geom_pairs.add((other_name, obs_name))
+                self._corridor_contact_geom_pairs.add((other_name, corridor_obs_name))
                 pen_mm = max(0.0, -float(c.dist) * 1000.0)
                 if pen_mm > self._corridor_max_penetration_mm:
                     self._corridor_max_penetration_mm = pen_mm
+            if ws_gids:
+                g1_ws = g1 in ws_gids
+                g2_ws = g2 in ws_gids
+                if (g1_ws or g2_ws) and not (g1_ws and g2_ws):
+                    other_gid = g2 if g1_ws else g1
+                    obs_gid = g1 if g1_ws else g2
+                    if other_gid != self._floor_geom_id:
+                        ws_hit = True
+                        other_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, other_gid) or f"geom_{other_gid}"
+                        ws_obs_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, obs_gid) or f"geom_{obs_gid}"
+                        self._workshop_contact_geom_pairs.add((other_name, ws_obs_name))
+                        pen_mm = max(0.0, -float(c.dist) * 1000.0)
+                        if pen_mm > self._workshop_max_penetration_mm:
+                            self._workshop_max_penetration_mm = pen_mm
         if hit:
             self._corridor_collision_substeps += 1
             self._corridor_collision_this_step = True
@@ -1000,8 +1189,19 @@ class FactoryEnv:
         else:
             self._corridor_in_collision_prev_substep = False
 
+        if ws_hit:
+            self._workshop_collision_substeps += 1
+            self._workshop_collision_this_step = True
+            if not self._workshop_in_collision_prev_substep:
+                self._workshop_collision_events += 1
+            if self._workshop_first_contact_time_s is None:
+                self._workshop_first_contact_time_s = max(0.0, float(data.time) - self._time_offset_s)
+            self._workshop_in_collision_prev_substep = True
+        else:
+            self._workshop_in_collision_prev_substep = False
+
     def get_corridor_collision_stats(self) -> Dict[str, Any]:
-        """返回自上次 reset 以来的完整 500 Hz 物理子步走廊与随机障碍接触统计。"""
+        """返回自上次 reset 以来的完整 500 Hz 物理子步走廊障碍接触统计。"""
         pairs_sorted = sorted(f"{a} <-> {b}" for a, b in self._corridor_contact_geom_pairs)
         return {
             "collision_substeps": int(self._corridor_collision_substeps),
@@ -1013,6 +1213,38 @@ class FactoryEnv:
             "contact_geom_pairs": pairs_sorted,
             "collided_last_step": bool(self._corridor_collision_this_step),
         }
+
+    def get_workshop_collision_stats(self) -> Dict[str, Any]:
+        """返回自上次 reset 以来的完整 500 Hz 物理子步车间随机障碍物接触统计。"""
+        pairs_sorted = sorted(f"{a} <-> {b}" for a, b in self._workshop_contact_geom_pairs)
+        return {
+            "workshop_collision_substeps": int(self._workshop_collision_substeps),
+            "workshop_collision_events": int(self._workshop_collision_events),
+            "workshop_first_contact_time_s": (
+                None if self._workshop_first_contact_time_s is None else round(float(self._workshop_first_contact_time_s), 4)
+            ),
+            "workshop_max_penetration_mm": round(float(self._workshop_max_penetration_mm), 4),
+            "workshop_contact_geom_pairs": pairs_sorted,
+            "workshop_collided_last_step": bool(self._workshop_collision_this_step),
+        }
+
+    def has_workshop_obstacle_collision(self, latched: bool = False) -> bool:
+        """检查当前物理步（或 latched=True 时上一控制周期全部 500 Hz 子步）是否与车间随机障碍发生真实接触。"""
+        _, data = self._require_loaded()
+        if latched and self._workshop_collision_this_step:
+            return True
+        ws_gids = self._workshop_obs_geom_ids
+        if not ws_gids:
+            return False
+        for i in range(int(data.ncon)):
+            c = data.contact[i]
+            g1, g2 = int(c.geom1), int(c.geom2)
+            g1_ws, g2_ws = (g1 in ws_gids), (g2 in ws_gids)
+            if (g1_ws or g2_ws) and not (g1_ws and g2_ws):
+                other_gid = g2 if g1_ws else g1
+                if other_gid != self._floor_geom_id:
+                    return True
+        return False
 
     def has_corridor_obstacle_collision(self, latched: bool = False) -> bool:
         """检查当前物理步（或若 latched=True 则含上一控制周期全部 500 Hz 子步）是否与走廊障碍体发生真实刚体接触。"""
@@ -1031,20 +1263,9 @@ class FactoryEnv:
 
     def has_any_obstacle_collision(self, latched: bool = False) -> bool:
         """检查当前物理步（或若 latched=True 则含上一控制周期全部 500 Hz 子步）是否与任意走廊/随机障碍体发生真实刚体接触。"""
-        _, data = self._require_loaded()
-        if latched and self._corridor_collision_this_step:
+        if latched and (self._corridor_collision_this_step or self._workshop_collision_this_step):
             return True
-        obs_gids = self._tracked_obstacle_geom_ids()
-        if not obs_gids:
-            return False
-        for i in range(int(data.ncon)):
-            c = data.contact[i]
-            g1, g2 = int(c.geom1), int(c.geom2)
-            if g1 in obs_gids and g2 != self._floor_geom_id and g2 not in obs_gids:
-                return True
-            if g2 in obs_gids and g1 != self._floor_geom_id and g1 not in obs_gids:
-                return True
-        return False
+        return self.has_corridor_obstacle_collision(latched=latched) or self.has_workshop_obstacle_collision(latched=latched)
 
     def step(self, ctrl: Optional[np.ndarray] = None, n_substeps: Optional[int] = None) -> float:
         """写入控制量（若提供）并推进一个上层控制周期，返回重置后相对仿真时间（s）。"""
@@ -1056,6 +1277,7 @@ class FactoryEnv:
             data.ctrl[:] = ctrl_arr
 
         self._corridor_collision_this_step = False
+        self._workshop_collision_this_step = False
         steps = self.n_substeps if n_substeps is None else int(n_substeps)
         for _ in range(steps):
             mujoco.mj_step(model, data)
