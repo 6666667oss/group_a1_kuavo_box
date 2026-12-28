@@ -1,5 +1,8 @@
 """M2/M3：无真值泄漏的多货架 × 三层主动视觉搜索与货架/层高纯视觉推断。
 
+搜索分两步：先站在起点转头把所有货架扫视一遍，看到箱子就直接去那个货架正前方；
+扫视没看到（太远、太斜或被挡住）时，再由近到远逐个货架走过去看。
+
 严格数据隔离：
 - 仅读取静态地图中的货架坐标列表（pick_racks）与三层标称高度（shelf_levels）；
 - 绝不读取目标箱所在货架 ID、所在层高或箱体真值坐标；
@@ -13,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from interfaces import BoxDetection, StandPose
-from perception.box_detector import compute_head_gaze_for_world_point
+from perception.box_detector import _wrap_angle_rad, compute_head_gaze_for_world_point
 
 
 @dataclass(frozen=True)
@@ -112,6 +115,12 @@ def infer_rack_and_tier_from_detection(
     )
 
 
+SCAN_VIEW_ID = "scan"          # 起点扫视这个观察点的名字，不对应任何货架
+_SCAN_WIDTH_RAD = math.radians(60.0)   # 一眼按 60 度宽计（相机实际约 73 度，两边留余量）
+_BOX_SPAN_HALF_M = 0.30        # 箱子可能出现的范围：货架中心左右各 0.30 m
+_HEAD_TURN_RAD = 1.0           # 头左右转到这个角度以内就能看到；不够时先转身
+
+
 class MultiTierRackSearcher:
     """未知货架与未知层高时的多货架 × 三层主动巡检与头部扫描规划器。"""
 
@@ -142,6 +151,7 @@ class MultiTierRackSearcher:
         self.box_h = float(scene_config.get("blue_box", {}).get("size_m", [0.34, 0.24, 0.18])[2])
 
         self.viewpoints: List[SearchViewpoint] = self._build_patrol_plan()
+        self.viewpoints.insert(0, self._scan_viewpoint(self.home_pose))
         self.vp_idx: int = 0
         self._deferred_rack_ids: set[str] = set()
         self._revisited_rack_ids: set[str] = set()
@@ -174,6 +184,70 @@ class MultiTierRackSearcher:
             seq.append((hy, hp))
         return seq
 
+    def front_view(self, rack_id: str, facing_yaw: float, box_z: Optional[float] = None) -> SearchViewpoint:
+        """某个货架某一侧正前方的观察点。已经知道箱子高度时，先看那一层。"""
+        rack = next(r for r in self.pick_racks if str(r.get("id", "R-01")) == rack_id)
+        pos = [float(v) for v in rack["position_world"]]
+        rack_pos = (pos[0], pos[1], pos[2] if len(pos) >= 3 else 0.0)
+        stand = StandPose(
+            x=pos[0] - self.obs_dist_m * math.cos(facing_yaw), y=pos[1] - self.obs_dist_m * math.sin(facing_yaw), yaw=facing_yaw
+        )
+        gaze = self._gaze_sequence_for_rack(stand, rack_pos)
+        if box_z is not None:
+            first = compute_head_gaze_for_world_point(stand.x, stand.y, stand.yaw, self.base_z_nom, (pos[0], pos[1], box_z))
+            gaze.insert(0, first)
+        side = "east" if math.cos(facing_yaw) < 0.0 else "west"
+        return SearchViewpoint(rack_id, rack_pos, side, facing_yaw, stand, gaze)
+
+    def _scan_viewpoint(self, pose: StandPose) -> SearchViewpoint:
+        """站在原地把所有货架看一遍：相邻货架能同框就合成一眼；货架在侧后方、头转不过去时先转身。"""
+        cam_z = self.base_z_nom + 0.75
+        z_lo, z_hi = min(self.tier_heights_m), max(self.tier_heights_m) + self.box_h
+        row = self.pick_racks
+        centre = math.atan2(
+            sum(float(r["position_world"][1]) for r in row) / len(row) - pose.y,
+            sum(float(r["position_world"][0]) for r in row) / len(row) - pose.x,
+        )
+        spans = []  # 每个货架占的左右范围（相对整排中心方向）、上下范围
+        for r in row:
+            dx, dy = float(r["position_world"][0]) - pose.x, float(r["position_world"][1]) - pose.y
+            yaws = [_wrap_angle_rad(math.atan2(dy + k * _BOX_SPAN_HALF_M, dx) - centre) for k in (-1.0, 0.0, 1.0)]
+            dist = max(0.3, math.hypot(dx, dy) - 0.11)
+            spans.append((min(yaws), max(yaws), math.atan2(cam_z - z_hi, dist), math.atan2(cam_z - z_lo, dist)))
+        spans.sort()
+        views: List[Tuple[float, float]] = []  # (朝向, 向下看的角度)，世界系
+        while spans:
+            group = [sp for sp in spans if sp[1] <= spans[0][0] + _SCAN_WIDTH_RAD] or spans[:1]
+            spans = [sp for sp in spans if sp not in group]
+            yaw = centre + 0.5 * (min(g[0] for g in group) + max(g[1] for g in group))
+            views.append((yaw, 0.5 * (min(g[2] for g in group) + max(g[3] for g in group))))
+        # 身体只转到每一眼都看得到为止；本来就看得到则不转
+        rel = [_wrap_angle_rad(v[0] - pose.yaw) for v in views]
+        if max(abs(a) for a in rel) > _HEAD_TURN_RAD:
+            off = [_wrap_angle_rad(v[0] - centre) for v in views]
+            lo, hi = max(off) - _HEAD_TURN_RAD, min(off) + _HEAD_TURN_RAD
+            now = _wrap_angle_rad(pose.yaw - centre)
+            pose = StandPose(pose.x, pose.y, _wrap_angle_rad(centre + (min(max(now, lo), hi) if lo <= hi else 0.5 * (lo + hi))))
+        gazes = []
+        for yaw, down in sorted(views, key=lambda v: abs(_wrap_angle_rad(v[0] - pose.yaw))):
+            x, y = pose.x + 0.11 * math.cos(pose.yaw), pose.y + 0.11 * math.sin(pose.yaw)
+            target = (x + math.cos(yaw), y + math.sin(yaw), cam_z - math.tan(down))
+            gazes.append(compute_head_gaze_for_world_point(pose.x, pose.y, pose.yaw, self.base_z_nom, target))
+        near = next(vp for vp in self.viewpoints if vp.rack_id != SCAN_VIEW_ID)
+        return SearchViewpoint(SCAN_VIEW_ID, near.rack_pos, near.approach_side, near.rack_facing_yaw, pose, gazes)
+
+    def is_scanning(self) -> bool:
+        vp = self.current_viewpoint()
+        return vp is not None and vp.rack_id == SCAN_VIEW_ID
+
+    def go_to_rack(self, rack_id: str, facing_yaw: float, box_z: float) -> None:
+        """扫视时看到了箱子：下一站直接去那个货架正前方，其余货架留作没看准时的后备。"""
+        self._box_rack_id = rack_id
+        rest = [vp for vp in self.viewpoints[self.vp_idx + 1 :] if vp.rack_id != rack_id]
+        self.viewpoints = [self.front_view(rack_id, facing_yaw, box_z), *rest]
+        self.vp_idx = 0
+        self.gaze_idx = 0
+
     def _build_patrol_plan(self) -> List[SearchViewpoint]:
         """按距离起点最近优先的贪心巡检顺序生成 4 联货架的观察点队列。"""
         # 确定机器人所在通道侧（西通道面向 +X，东通道面向 -X）
@@ -200,24 +274,7 @@ class MultiTierRackSearcher:
 
         vps: List[SearchViewpoint] = []
         for r in ordered:
-            rx = float(r["position_world"][0])
-            ry = float(r["position_world"][1])
-            rz = float(r["position_world"][2]) if len(r["position_world"]) >= 3 else 0.0
-            sp = StandPose(
-                x=rx - self.obs_dist_m * fwd_x,
-                y=ry - self.obs_dist_m * fwd_y,
-                yaw=facing_yaw,
-            )
-            vps.append(
-                SearchViewpoint(
-                    rack_id=str(r.get("id", "R-01")),
-                    rack_pos=(rx, ry, rz),
-                    approach_side=side,
-                    rack_facing_yaw=facing_yaw,
-                    stand_pose=sp,
-                    gaze_sequence=self._gaze_sequence_for_rack(sp, (rx, ry, rz)),
-                )
-            )
+            vps.append(self.front_view(str(r.get("id", "R-01")), facing_yaw))
         return vps
 
     def current_viewpoint(self) -> Optional[SearchViewpoint]:
@@ -237,6 +294,9 @@ class MultiTierRackSearcher:
         vp = self.current_viewpoint()
         if vp is None:
             return
+        if vp.rack_id == SCAN_VIEW_ID:
+            self.viewpoints[self.vp_idx] = self._scan_viewpoint(new_pose)
+            return
         vp.stand_pose = new_pose
         vp.gaze_sequence = self._gaze_sequence_for_rack(new_pose, vp.rack_pos)
 
@@ -252,6 +312,13 @@ class MultiTierRackSearcher:
         self.gaze_idx = 0
         return True
 
+    def give_way(self, current_yaw: float) -> bool:
+        """当前观察点走不过去：已知箱子在这个货架上就换到它的另一侧，否则先去看别的货架。"""
+        vp = self.current_viewpoint()
+        if vp is not None and vp.rack_id == self._box_rack_id:
+            return self.view_from_other_side(vp.rack_id, current_yaw)
+        return self.defer_current_viewpoint()
+
     def view_from_other_side(self, rack_id: str, current_yaw: float, box_seen: bool = False) -> bool:
         """这一侧站不下或走不到时，改到同一货架的另一侧去看、去抓；每个货架最多一次。"""
         rack = next((r for r in self.pick_racks if str(r.get("id", "R-01")) == rack_id), None)
@@ -260,18 +327,7 @@ class MultiTierRackSearcher:
         self._other_side_rack_ids.add(rack_id)
         if box_seen:
             self._box_rack_id = rack_id  # 已知箱子在这个货架上，不再去别的货架
-        yaw = 0.0 if abs(math.cos(current_yaw) + 1.0) < 0.5 else math.pi
-        pos = [float(v) for v in rack["position_world"]]
-        rack_pos = (pos[0], pos[1], pos[2] if len(pos) >= 3 else 0.0)
-        stand = StandPose(x=pos[0] - self.obs_dist_m * math.cos(yaw), y=pos[1], yaw=yaw)
-        other = SearchViewpoint(
-            rack_id=rack_id,
-            rack_pos=rack_pos,
-            approach_side="east" if yaw > 1.0 else "west",
-            rack_facing_yaw=yaw,
-            stand_pose=stand,
-            gaze_sequence=self._gaze_sequence_for_rack(stand, rack_pos),
-        )
+        other = self.front_view(rack_id, 0.0 if abs(math.cos(current_yaw) + 1.0) < 0.5 else math.pi)
         vp = self.current_viewpoint()
         if vp is not None and vp.rack_id == rack_id:
             self.viewpoints[self.vp_idx] = other
@@ -305,6 +361,14 @@ class MultiTierRackSearcher:
         if self.gaze_idx + 1 < len(vp.gaze_sequence):
             self.gaze_idx += 1
             return False, False
+        if vp.rack_id == SCAN_VIEW_ID:
+            # 扫视时没看到：漏看的多半是看得最斜的货架，先去那里
+            here = vp.stand_pose
+            self.viewpoints[self.vp_idx + 1 :] = sorted(
+                self.viewpoints[self.vp_idx + 1 :],
+                key=lambda v: abs(v.rack_pos[1] - here.y) / max(abs(v.rack_pos[0] - here.x), 0.1),
+                reverse=True,
+            )
         self.vp_idx += 1
         self.gaze_idx = 0
         if self.vp_idx >= len(self.viewpoints):

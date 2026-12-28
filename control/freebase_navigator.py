@@ -35,6 +35,18 @@ def _slew_limit(prev: float, target: float, max_delta: float) -> float:
 class FreebaseNavigator:
     """将目标世界系站位或外部局部避障速度转化为平滑无冲击的 Kuavo AMP-RL 速度与站立指令 (vx, vy, wz, stance)。"""
 
+    # 发出站立指令后还会滑行“当时速度 x 该时长”（自由浮动双足 668 次随机停步实测拟合）
+    COAST_FWD_S = 0.37
+    COAST_LAT_S = 0.13
+    # 直着进（靠架）、直着退（离台）共用：靠小幅转向修正左右偏差，横移命令反应慢约 1 s 且会突然窜动，只给很小的量
+    STRAIGHT_STEER_PER_M = 2.5
+    STRAIGHT_STEER_MAX_RAD = 0.16
+    STRAIGHT_LAT_GAIN = 0.60
+    STRAIGHT_LAT_MAX_MPS = 0.06
+    # 走够距离就停，不等左右和角度也合格：在架前突然改成后退，骨盆会先往前甩约 10 cm
+    STRAIGHT_STOP_SHORT_M = 0.02
+    STRAIGHT_RESTART_SHORT_M = 0.06
+
     def __init__(self, control_config: Optional[Dict[str, Any]] = None) -> None:
         self.config = control_config or {}
         motion_cfg = self.config.get("base_motion", {})
@@ -99,12 +111,12 @@ class FreebaseNavigator:
         self._is_return_mode: bool = False
         self._force_near: bool = False
         self._dynamic_settle: bool = False
+        self._straight_dir: int = 0
         self._max_settle_speed_mps: float = 0.08
         self._max_settle_wz_rps: float = 0.12
         self._max_settle_tilt_deg: float = 3.5
         self._speed_cap_mps: Optional[float] = None
         self._wz_cap_rps: Optional[float] = None
-        self._max_short_ex_m: Optional[float] = None
 
         # 三档物理标定参数：cmd_vx_ff = _arm_bias + _vx_ff_gain * v_des
         self._arm_bias: float = 0.0
@@ -159,12 +171,12 @@ class FreebaseNavigator:
         self._is_return_mode = False
         self._force_near = False
         self._dynamic_settle = False
+        self._straight_dir = 0
         self._max_settle_speed_mps = 0.08
         self._max_settle_wz_rps = 0.12
         self._max_settle_tilt_deg = 3.5
         self._speed_cap_mps = None
         self._wz_cap_rps = None
-        self._max_short_ex_m = None
         self._arm_bias = 0.0
         self._turn_bias = 0.0
         self._vx_ff_gain = 0.50
@@ -210,7 +222,7 @@ class FreebaseNavigator:
         max_settle_speed_mps: float = 0.08,
         max_settle_wz_rps: float = 0.12,
         max_settle_tilt_deg: float = 3.5,
-        max_short_ex_m: Optional[float] = None,
+        straight_dir: int = 0,
     ) -> None:
         """设置新目标站位；保留真实速度滤波器、输出斜率状态与急刹保护生命周期，仅重置目标相关状态。"""
         self.target_pose = StandPose(x=float(target_pose.x), y=float(target_pose.y), yaw=float(target_pose.yaw))
@@ -224,12 +236,12 @@ class FreebaseNavigator:
         self._is_return_mode = bool(smart_return)
         self._force_near = bool(force_near)
         self._dynamic_settle = bool(dynamic_settle)
+        self._straight_dir = int(straight_dir)  # +1 直着进，-1 直着退，0 普通到点
         self._max_settle_speed_mps = float(max_settle_speed_mps)
         self._max_settle_wz_rps = float(max_settle_wz_rps)
         self._max_settle_tilt_deg = float(max_settle_tilt_deg)
         self._speed_cap_mps = None
         self._wz_cap_rps = None
-        self._max_short_ex_m = None if max_short_ex_m is None else float(max_short_ex_m)
         self.pos_tol_m = self.default_pos_tol_m if pos_tol_m is None else float(pos_tol_m)
         self.yaw_tol_rad = self.default_yaw_tol_rad if yaw_tol_rad is None else float(yaw_tol_rad)
 
@@ -278,25 +290,6 @@ class FreebaseNavigator:
         self._reached_stable = False
         self._near_mode = bool(force_near)
         self._backing_latched = bool(back_only)
-
-    def set_arm_raise_blend(self, s_raise: float) -> None:
-        """按五次抬臂进度 s in [0, 1] 连续插值空手前馈偏置与增益，实现低速行进间无阶跃端臂。"""
-        if self.carrying:
-            return
-        s = float(np.clip(s_raise, 0.0, 1.0))
-        self.arm_raised = s >= 0.5
-        if self.arm_obs_isolation:
-            self._arm_bias = 0.062 * s
-            self._turn_bias = 0.040 * s
-            self._vx_ff_gain = 0.50 + (0.42 - 0.50) * s
-            self._vx_max = self.cfg_nominal_fwd_cmd + (0.165 - self.cfg_nominal_fwd_cmd) * s
-            self._vx_min = -0.22 + (-0.16 - (-0.22)) * s
-        else:
-            self._arm_bias = -0.02 * s
-            self._turn_bias = -0.02 * s
-            self._vx_ff_gain = 0.52 + (0.55 - 0.52) * s
-            self._vx_max = 0.26 + (0.20 - 0.26) * s
-            self._vx_min = -0.28 + (-0.32 - (-0.28)) * s
 
     def set_speed_caps(
         self,
@@ -623,10 +616,21 @@ class FreebaseNavigator:
             in_inner = (-self.pos_tol_m <= ex_b <= 0.28) and (abs(ey_b) <= lat_in) and (abs(e_yaw) <= 0.22)
             in_outer = (-self.pos_tol_m * 1.30 <= ex_b <= 0.35) and (abs(ey_b) <= lat_out) and (abs(e_yaw) <= 0.28)
         else:
-            not_too_short = (self._max_short_ex_m is None) or (ex_b <= self._max_short_ex_m)
-            in_inner = (dist <= self.pos_tol_m) and (abs(e_yaw) <= self.yaw_tol_rad) and not_too_short
-            outer_k = 1.25 if self._is_return_mode else (1.40 if self._dynamic_settle else 1.30)
-            in_outer = (dist <= self.pos_tol_m * outer_k) and (abs(e_yaw) <= self.yaw_tol_rad * 1.30)
+            # 停令发出后还会滑行一段：精确停靠时按“现在停会停在哪”判断，而不是现在在哪
+            ex_s, ey_s = ex_b, ey_b
+            if self._dynamic_settle:
+                ex_s -= self.COAST_FWD_S * self._vx_fast_lp
+                ey_s -= self.COAST_LAT_S * self._vy_fast_lp
+            if self._straight_dir:
+                short_m = math.cos(self.target_pose.yaw) * dx_w + math.sin(self.target_pose.yaw) * dy_w
+                short_m = self._straight_dir * (short_m - self.COAST_FWD_S * self._vx_fast_lp)
+                in_inner = short_m <= self.STRAIGHT_STOP_SHORT_M
+                in_outer = short_m <= self.STRAIGHT_RESTART_SHORT_M
+            else:
+                dist_s = math.hypot(ex_s, ey_s)
+                in_inner = (dist_s <= self.pos_tol_m) and (abs(e_yaw) <= self.yaw_tol_rad)
+                outer_k = 1.25 if self._is_return_mode else (1.40 if self._dynamic_settle else 1.30)
+                in_outer = (dist_s <= self.pos_tol_m * outer_k) and (abs(e_yaw) <= self.yaw_tol_rad * 1.30)
 
         # 持箱倒退离架到位后须先立定刹稳(|vx| < 0.12 m/s)；启用 dynamic_settle 时须满足低频合速/偏航角速度/机身倾角收敛
         if self._back_only and self.carrying:
@@ -765,6 +769,12 @@ class FreebaseNavigator:
                 v_lim, vy_lim, kp_vx, kp_vy = min(0.22, max(0.06, v_brake)), 0.22, 0.95, 1.20
             v_des = float(np.clip(kp_vx * ex_b, -v_lim, v_lim)) * yaw_scale
             vy_des = float(np.clip(kp_vy * ey_b, -vy_lim, vy_lim))
+            if self._straight_dir:
+                vy_des = float(np.clip(self.STRAIGHT_LAT_GAIN * ey_b, -self.STRAIGHT_LAT_MAX_MPS, self.STRAIGHT_LAT_MAX_MPS))
+                # 左右偏差按目标朝向计；越接近终点转向越小，保证停下时正对货架
+                side = -math.sin(self.target_pose.yaw) * dx_w + math.cos(self.target_pose.yaw) * dy_w
+                steer = float(np.clip(self.STRAIGHT_STEER_PER_M * side, -self.STRAIGHT_STEER_MAX_RAD, self.STRAIGHT_STEER_MAX_RAD))
+                e_yaw += steer * float(np.clip(ex_b / 0.20, -1.0, 1.0))
             wz_raw = float(np.clip(1.02 * e_yaw, -max_wz, max_wz))
 
         if self._speed_cap_mps is not None:

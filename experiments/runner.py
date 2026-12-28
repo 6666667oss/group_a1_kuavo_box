@@ -8,9 +8,9 @@ import math
 import subprocess
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -116,8 +116,8 @@ _FREEBASE_Q_READY_HIGH_14 = np.array(
 )
 
 
-def _high_reach_com_bias(detection: BoxDetection, base: StandPose, tier_profile: Dict[str, Any]) -> float:
-    """按视觉箱位与机身的实际前向距离计算上层伸臂站姿的重心前移量（米，负值为后移），用于补偿步行到位误差。"""
+def _stance_com_bias(detection: BoxDetection, base: StandPose, tier_profile: Dict[str, Any]) -> float:
+    """按视觉箱位与机身的实际前向距离计算伸臂时的重心前移量（米，负值为后移），用于补偿步行到位误差。"""
     box_fwd_m = (float(detection.center_world[0]) - base.x) * math.cos(base.yaw) + (
         float(detection.center_world[1]) - base.y
     ) * math.sin(base.yaw)
@@ -436,7 +436,8 @@ def run_episode(
         )
         avoid_cfg = LocalMPPIConfig.from_control_config(ctrl_cfg)
         avoid_static_rects: List[StaticRectObstacle] = []
-        clear_rack_choice: Optional[Tuple[StandPose, StandPose, bool]] = None
+        clear_rack_goal: Optional[StandPose] = None
+        clear_rack_shift: Optional[StandPose] = None
         arm_sweep_checker: Optional[ArmSweepChecker] = None
         local_avoid: Optional[LocalMPPIAvoidance] = None
         lidar_tracker: Optional[LidarObstacleTracker] = None
@@ -477,7 +478,6 @@ def run_episode(
         recheck_filter = MultiFrameBoxFilter(max_frames=2)
         pre_dock_recheck_det: Optional[BoxDetection] = None
         pre_dock_recheck_done: bool = False
-        pre_dock_recheck_start_s: float = 0.0
         pre_dock_recheck_last_cap_s: float = -1.0
 
         if episode_cfg.debug_gt:
@@ -551,76 +551,60 @@ def run_episode(
                 d <= 0.36 and global_planner.is_rack_clear((base.x, base.y), (wps[idx + 1].x, wps[idx + 1].y), carrying)
             )
 
-        def _raise_stage(stand: StandPose, tier: str) -> StandPose:
-            """抬臂时的站位：上层要在货架前缘外 0.66 m 处先把手臂抬好再靠近，其余层就在抓取站位。"""
-            if tier != "high":
-                return stand
-            fx, fy = math.cos(_rack_yaw_init), math.sin(_rack_yaw_init)
-            gap = (float(_rack_xy_init[0]) - stand.x) * fx + (float(_rack_xy_init[1]) - stand.y) * fy - 0.20
+        def _raise_stage(stand: StandPose, rack_xy: Sequence[float], yaw: float) -> StandPose:
+            """抬臂点：与抓取站位左右对齐、在货架前缘外 0.66 m 处，手臂在这里抬起碰不到货架。"""
+            fx, fy = math.cos(yaw), math.sin(yaw)
+            gap = (float(rack_xy[0]) - stand.x) * fx + (float(rack_xy[1]) - stand.y) * fy - 0.20
             back = max(0.0, 0.66 - gap)
             return StandPose(x=stand.x - back * fx, y=stand.y - back * fy, yaw=stand.yaw)
 
-        def _can_stand_here(found: BoxDetection, tier: str, base: StandPose) -> bool:
-            """在当前这一侧抓取是否站得下、走得到（按已知静止障碍和机器人真实外形判断）。"""
-            static_obs = [o for o in active_corridor_obstacles if not o.is_dynamic]
-            stands = fsm.stand_planner.plan_rack_stand_candidates(found)
-            if not static_obs or not stands:
-                return True
-            stage = _raise_stage(stands[0], tier)
-            return (
-                robot_outline.nearest_gap(stage, static_obs, robot_outline.RAISED) >= robot_outline.HARD_CLEARANCE_M
-                and route.find(base, stage, carrying=False, obstacles=static_obs) is not None
-            )
+        def _way_to_side(found: BoxDetection, rack_xy: Sequence[float], yaw: float, base: StandPose) -> float:
+            """从货架某一侧去抓要走多远；那一侧站不下、手臂抬不开或走不到时为无穷大。"""
+            still = [o for o in active_corridor_obstacles if not o.is_dynamic]
+            fsm.stand_planner.update_active_rack(rack_xy, yaw)
+            stands = fsm.stand_planner.plan_rack_stand_candidates(replace(found, yaw_world=yaw))
+            fsm.stand_planner.update_active_rack(_rack_xy_init, _rack_yaw_init)
+            spot = _front_spot(rack_xy, yaw, still)
+            if not stands or spot is None:
+                return math.inf
+            stage = _raise_stage(stands[0], rack_xy, yaw)
+            if robot_outline.nearest_gap(stage, still, robot_outline.RAISED) < robot_outline.HARD_CLEARANCE_M:
+                return math.inf
+            legs = route.find(base, stage, carrying=False, obstacles=still)
+            pts = [base, *(legs or [])]
+            return math.inf if legs is None else sum(math.hypot(q.x - p.x, q.y - p.y) for p, q in zip(pts[:-1], pts[1:]))
 
-        def _clear_rack_target(tgt: StandPose) -> StandPose:
-            """抱箱退离货架的落点；若离静止障碍太近，沿货架方向挪到有空隙处。"""
-            nonlocal clear_rack_choice
-            static_obs = [o for o in active_corridor_obstacles if not o.is_dynamic]
-            if clear_rack_choice is not None and clear_rack_choice[0] == tgt:
-                kept = clear_rack_choice[1]  # 选定后不来回变，除非又被挡住
-                if robot_outline.nearest_gap(kept, static_obs, robot_outline.CARRYING) >= 0.0 or clear_rack_choice[2]:
-                    return kept
-            along_rack = (-math.sin(_rack_yaw_init), math.cos(_rack_yaw_init))
-            choice = tgt
-            if robot_outline.nearest_gap(tgt, static_obs, robot_outline.CARRYING) < robot_outline.HARD_CLEARANCE_M:
-                choice = robot_outline.slide_until_clear(
-                    tgt, static_obs, robot_outline.CARRYING, along_rack, robot_outline.PLAN_CLEARANCE_M
-                )
-            retried = clear_rack_choice is not None and clear_rack_choice[0] == tgt
-            clear_rack_choice = (tgt, choice, retried)
-            return choice
+        def _leave_rack_target(tgt: StandPose) -> StandPose:
+            """抱箱离架的落点：先只直着后退，原定终点被占就退到来时抬臂的地方（来时已确认站得下）。
 
-        def _pick_clear_rack_obs_pose(obs_list: List[CircleObstacle]) -> Optional[StandPose]:
-            """若标准 1.18 m 观察位被激光雷达感知到的通道障碍占据，自适应切换至架前 0.86~0.95 m 无障碍观察位（再近时到位晃动会让手碰到层板）；都站不下时返回 None。"""
-            rx0, ry0 = float(_rack_xy_init[0]), float(_rack_xy_init[1])
-            fwd_x, fwd_y = math.cos(_rack_yaw_init), math.sin(_rack_yaw_init)
-            lat_x, lat_y = -fwd_y, fwd_x
-            cands = [
-                (1.18, 0.0),
-                (0.92, 0.0),
-                (0.86, 0.0),
-                (0.88, 0.28),
-                (0.88, -0.28),
-                (0.86, 0.36),
-                (0.86, -0.36),
-            ]
-            best_pose = rack_obs_pose
-            best_clr = -1e9
-            for d_f, d_l in cands:
-                cx = rx0 - d_f * fwd_x + d_l * lat_x
-                cy = ry0 - d_f * fwd_y + d_l * lat_y
-                cyaw = math.atan2(ry0 - cy, rx0 - cx)
-                min_clr = float("inf")
-                for ob in obs_list:
-                    clr = float(robot_outline.gap_to_obstacle(cx, cy, cyaw, ob, robot_outline.EMPTY))
-                    if clr < min_clr:
-                        min_clr = clr
-                if min_clr >= 0.10:
-                    return StandPose(x=cx, y=cy, yaw=cyaw)
-                if min_clr > best_clr:
-                    best_clr = min_clr
-                    best_pose = StandPose(x=cx, y=cy, yaw=cyaw)
-            return best_pose if best_clr >= robot_outline.HARD_CLEARANCE_M else None
+            箱体收到胸前以后才允许横移：端着箱体在货架边横移又慢又容易蹭立柱。
+            """
+            nonlocal clear_rack_goal
+            if clear_rack_shift is not None:
+                return clear_rack_shift
+            if clear_rack_goal is None:
+                clear_rack_goal = tgt
+            if clear_rack_goal == tgt and fsm.active_rack_stand is not None:
+                still = [o for o in active_corridor_obstacles if not o.is_dynamic]
+                if robot_outline.nearest_gap(tgt, still, robot_outline.CARRYING) < robot_outline.HARD_CLEARANCE_M:
+                    clear_rack_goal = _raise_stage(fsm.active_rack_stand, _rack_xy_init, _rack_yaw_init)
+            return clear_rack_goal
+
+        def _front_spot(rack_xy: Sequence[float], yaw: float, still: Sequence[CircleObstacle]) -> Optional[StandPose]:
+            """货架某一侧正前方能站得下的观察位：优先 1.18 m，被障碍占了就站近一点或偏一点；都不行返回 None。"""
+            fx, fy = math.cos(yaw), math.sin(yaw)
+            best: Optional[StandPose] = None
+            best_gap = robot_outline.HARD_CLEARANCE_M
+            for back, left in ((1.18, 0.0), (0.92, 0.0), (0.86, 0.0), (0.88, 0.28), (0.88, -0.28), (0.86, 0.36), (0.86, -0.36)):
+                x = float(rack_xy[0]) - back * fx - left * fy
+                y = float(rack_xy[1]) - back * fy + left * fx
+                spot = StandPose(x=x, y=y, yaw=math.atan2(float(rack_xy[1]) - y, float(rack_xy[0]) - x))
+                gap = robot_outline.nearest_gap(spot, still, robot_outline.EMPTY)
+                if gap >= 0.10:
+                    return spot
+                if gap >= best_gap:
+                    best, best_gap = spot, gap
+            return best
 
         if lidar_avoidance_enabled:
             wb_pos_cfg = scene_cfg.get("workbench", {}).get("position_world", [-1.60, -3.80, 0.0])
@@ -676,7 +660,6 @@ def run_episode(
         head_pos_tol_rad = float(gaze_cfg.get("settle_pos_tol_rad", 0.025))
         head_vel_tol_rps = float(gaze_cfg.get("settle_vel_tol_rps", 0.10))
         head_settle_hold_s = float(gaze_cfg.get("settle_hold_s", 0.08))
-        release_retreat_lat_tol = float(ctrl_cfg.get("avoidance", {}).get("release_retreat_lateral_tol_m", 0.10))
 
         rack_fwd = np.array(
             [
@@ -725,27 +708,12 @@ def run_episode(
         last_ik_q_left: Optional[np.ndarray] = None
         last_ik_q_right: Optional[np.ndarray] = None
         fb_approach_phase: str = "idle"
-        fb_approach_near_since_s: Optional[float] = None
-        fb_approach_relaxed: bool = False
-        fb_approach_raise_walk_ticks: int = 0
         fb_raise_start_s: float = 0.0
         fb_raise_q_start: Optional[np.ndarray] = None
-        fb_tuck_active: bool = False
-        fb_tuck_start_s: float = 0.0
-        fb_tuck_duration_s: float = 1.00
-        fb_tuck_progress: float = 0.0
-        fb_tuck_contact_ok_since_s: Optional[float] = None
-        fb_tuck_overlap_ticks: int = 0
-        fb_tuck_bl0: Optional[np.ndarray] = None
-        fb_tuck_br0: Optional[np.ndarray] = None
-        fb_tuck_dx: float = 0.0
-        fb_tuck_dy: float = 0.0
-        fb_tuck_dz: float = 0.0
         fb_retreat_raise_active: bool = False
         fb_retreat_raise_start_s: float = 0.0
         fb_retreat_overlap_ticks: int = 0
         fb_retreat_q_start: Optional[np.ndarray] = None
-        fb_retreat_target_override: Optional[StandPose] = None
         fb_release_clear_since_s: Optional[float] = None
         fb_release_lifted: bool = False
         fb_arm_fade_active: bool = False
@@ -758,34 +726,21 @@ def run_episode(
         fb_squat_depth_cmd: Optional[float] = None
         fb_squat_extra_load_kg: float = 0.0
         fb_squat_com_bias_m: float = 0.0
-        fb_upright_balance: bool = False
-        fb_high_reach_bias_m: float = 0.0
-        fb_high_raise_ready: bool = False
-        fb_high_final_realign: bool = False
-        fb_raise_misaligned: bool = True
-        fb_high_arms_ready: bool = False
+        fb_reach_bias_m: float = 0.0
         fb_used_squat: bool = False
         fb_max_squat_depth_m: float = 0.0
-        fb_low_pre_phase: str = "idle"
-        fb_low_pre_start_s: float = 0.0
-        fb_low_way_tl: Optional[np.ndarray] = None
-        fb_low_way_tr: Optional[np.ndarray] = None
-        fb_low_clear_phase: str = "idle"
-        fb_low_clear_start_s: float = 0.0
-        fb_low_pull_tl0: Optional[np.ndarray] = None
-        fb_low_pull_tr0: Optional[np.ndarray] = None
-        fb_low_pull_tl1: Optional[np.ndarray] = None
-        fb_low_pull_tr1: Optional[np.ndarray] = None
-        fb_low_stand_tl1: Optional[np.ndarray] = None
-        fb_low_stand_tr1: Optional[np.ndarray] = None
-        fb_low_raise_bl0: Optional[np.ndarray] = None
-        fb_low_raise_br0: Optional[np.ndarray] = None
-        fb_high_clear_phase: str = "idle"
-        fb_high_clear_start_s: float = 0.0
-        fb_high_walk_back_start_s: float = 0.0
-        fb_high_waypoint_active: bool = False
-        fb_high_tuck_bl0: Optional[np.ndarray] = None
-        fb_high_tuck_br0: Optional[np.ndarray] = None
+        # 抓取：settle（站稳）-> squat_down（该层要蹲才有）-> reach（先在箱前张开，再伸到箱体两侧）
+        fb_grasp_phase: str = "idle"
+        fb_grasp_start_s: float = 0.0
+        fb_waypoint_active: bool = False
+        # 离架：pull_in（收到身前）-> stand_up（蹲着才有）-> walk_back（后退）-> tuck（放到搬运位）-> done
+        fb_clear_phase: str = "idle"
+        fb_clear_start_s: float = 0.0
+        fb_clear_dur_s: float = 1.0
+        fb_clear_l0: Optional[np.ndarray] = None
+        fb_clear_r0: Optional[np.ndarray] = None
+        fb_clear_l1: Optional[np.ndarray] = None
+        fb_clear_r1: Optional[np.ndarray] = None
 
         max_ticks = int(episode_cfg.max_sim_time_s / dt_s)
         assert env.model is not None and env.data is not None
@@ -793,21 +748,27 @@ def run_episode(
         step_wall_dt = dt_s / max(0.1, float(episode_cfg.realtime_scale))
         next_wall_s = time.perf_counter()
 
-        high_check_cfg = fsm.grasp_generator.tier_profiles.get("high", {}).get("pre_grasp_check")
-        if env.is_freebase and high_check_cfg:
-            arm_rack_checker = PreGraspChecker(env.model, ik, env._base_free_qpos_adr, **high_check_cfg)
+        if env.is_freebase:
+            pre_grasp_check_cfg = control_config["planning"]["pre_grasp_check"]
+            leg_qpos_adrs = env._left_leg_qpos_adrs + env._right_leg_qpos_adrs
+            rack_checker = PreGraspChecker(env.model, ik, env._base_free_qpos_adr, leg_qpos_adrs, **pre_grasp_check_cfg)
 
             def _check_pre_grasp(targets: List[DualArmTargets]) -> PreGraspCheckResult:
-                """上层抓取前预演手臂与货架间隙；中/下层沿用原流程。"""
-                if active_pick_tier != "high":
-                    return PreGraspCheckResult(True, math.inf, 0.0)
+                """伸手前预演整个抓取过程，检查全身与货架的间隙。"""
                 assert fsm.latest_detection is not None
-                bias_m = _high_reach_com_bias(fsm.latest_detection, cur_base, fsm.grasp_generator.tier_profiles["high"])
-                res = arm_rack_checker.evaluate(env.data, targets, last_ik_q_left, last_ik_q_right, com_shift_fwd_m=bias_m)
+                prof = fsm.grasp_generator.tier_profiles[active_pick_tier]
+                res = rack_checker.evaluate(
+                    env.data,
+                    targets,
+                    last_ik_q_left,
+                    last_ik_q_right,
+                    com_shift_fwd_m=_stance_com_bias(fsm.latest_detection, cur_base, prof),
+                    squat_depth_m=float(prof["squat_depth_m"]),
+                )
                 pre_grasp_checks.append(
                     {
                         "ok": res.ok,
-                        "arm_clearance_mm": round(1000.0 * res.arm_clearance_m, 1),
+                        "clearance_mm": round(1000.0 * res.clearance_m, 1),
                         "ik_error_mm": round(1000.0 * res.ik_error_m, 1),
                         "reason": res.reason,
                     }
@@ -1006,18 +967,21 @@ def run_episode(
                     if (
                         lidar_avoidance_enabled
                         and active_corridor_obstacles
+                        and not rack_searcher.is_scanning()
                         and robot_outline.nearest_gap(
                             rack_obs_pose, [o for o in active_corridor_obstacles if not o.is_dynamic], robot_outline.EMPTY
                         )
                         < robot_outline.HARD_CLEARANCE_M
                     ):
-                        new_obs_pose = _pick_clear_rack_obs_pose([o for o in active_corridor_obstacles if not o.is_dynamic])
+                        new_obs_pose = _front_spot(
+                            _rack_xy_init, _rack_yaw_init, [o for o in active_corridor_obstacles if not o.is_dynamic]
+                        )
                         vp_now = rack_searcher.current_viewpoint()
                         if new_obs_pose is None:
                             # 这一侧没有站得下的观察位：换到货架另一侧，另一侧也看过了就先去别的货架
                             if vp_now is not None and (
                                 rack_searcher.view_from_other_side(vp_now.rack_id, _rack_yaw_init)
-                                or rack_searcher.defer_current_viewpoint()
+                                or rack_searcher.give_way(_rack_yaw_init)
                             ):
                                 pp_stall_count = 0
                                 _go_to_current_viewpoint(cur_base, now_s)
@@ -1046,7 +1010,7 @@ def run_episode(
                         pp_stall_count += 1
                     # 没有路、或有路却连续两次走不动：先去看其他货架，稍后再回来
                     if (pp_stall_count >= 2 and pp_far) or route.should_give_up(now_s):
-                        if (not episode_cfg.debug_gt) and rack_searcher.defer_current_viewpoint():
+                        if (not episode_cfg.debug_gt) and rack_searcher.give_way(_rack_yaw_init):
                             pp_stall_count = 0
                             _go_to_current_viewpoint(cur_base, now_s)
                         elif route.should_give_up(now_s):
@@ -1187,6 +1151,7 @@ def run_episode(
                 else:
                     stage_global_path_xy = []
                     stage_global_goal_xy = None
+            wait_in_retreat = False
             hold_for_route = route.blocked and (
                 fsm.state in (TaskState.TRANSPORT, TaskState.RETURN_HOME)
                 or (fsm.state == TaskState.PERCEIVE_BOX and pre_perceive_active)
@@ -1318,334 +1283,169 @@ def run_episode(
                     freebase_nav.stop(current_pose=cur_base)
                     last_waypoint = None
                 elif fsm.state == TaskState.APPROACH_RACK:
-                    dist_app = math.hypot(cmd.base_target.x - cur_base.x, cmd.base_target.y - cur_base.y)
-                    rx_app, ry_app = float(_rack_xy_init[0]), float(_rack_xy_init[1])
+                    # 三层共用：走到架前抬臂点对正 -> 站住抬臂并精确测一次箱位 -> 直着走进抓取站位
+                    app_stage = _raise_stage(cmd.base_target, _rack_xy_init, _rack_yaw_init)
                     rfwd_x, rfwd_y = math.cos(_rack_yaw_init), math.sin(_rack_yaw_init)
-                    rlat_x, rlat_y = -rfwd_y, rfwd_x
-                    # 双向通用料架前缘净距（兼容西/东通道接近 R-01..R-04，半深 0.20 m）
-                    rack_gap_app = (rx_app - cur_base.x) * rfwd_x + (ry_app - cur_base.y) * rfwd_y - 0.20
-
-                    app_nav_target = cmd.base_target
-
-                    # 上层抬臂时前臂会向前扫过约 0.5 m：先走到货架前缘外 0.66 m、与抓取站位横向对齐且朝向货架处停稳，
-                    # 原地抬臂后再靠架，防止边走边抬或斜着抬时手指勾碰层板与端头立柱
-                    if active_pick_tier == "high" and fb_approach_phase in ("idle", "walk"):
-                        if fb_approach_phase == "idle":
-                            # 重新靠架时双臂已在端臂位：保持端臂直接微调站位，不再放下重抬
-                            q_ready_hi = _freebase_ready_q_for_tier("high", fsm.grasp_generator.tier_profiles)
-                            q_arm_now = np.concatenate([rstate["q_left_arm"], rstate["q_right_arm"]])
-                            fb_high_arms_ready = bool(np.max(np.abs(q_arm_now - q_ready_hi)) < 0.30)
-                        if not fb_high_arms_ready:
-                            fb_high_raise_stage = _raise_stage(app_nav_target, "high")
-                            stage_lat = abs(
-                                (cur_base.x - fb_high_raise_stage.x) * rlat_x + (cur_base.y - fb_high_raise_stage.y) * rlat_y
-                            )
-                            fb_high_raise_ready = (
-                                0.58 <= rack_gap_app <= 0.80
-                                and stage_lat <= 0.10
-                                and abs(wrap_angle_rad(cur_base.yaw - fb_high_raise_stage.yaw)) <= 0.16
-                                and math.hypot(body_vx_now, body_vy_now) <= 0.14
-                            )
-                            app_nav_target = fb_high_raise_stage
-
-                    # 上层举臂靠架途中若侧向漂开，先退回架前 0.66 m 对正再靠近，避免举着的手扫到立柱
-                    if active_pick_tier == "high" and fb_approach_phase == "final":
-                        lat_off = abs((cur_base.x - app_nav_target.x) * rlat_x + (cur_base.y - app_nav_target.y) * rlat_y)
-                        fb_high_final_realign = lat_off > (0.10 if fb_high_final_realign else 0.22)
-                        if fb_high_final_realign:
-                            tgt_gap = (rx_app - app_nav_target.x) * rfwd_x + (ry_app - app_nav_target.y) * rfwd_y - 0.20
-                            app_nav_target = StandPose(
-                                x=app_nav_target.x - max(0.0, 0.66 - tgt_gap) * rfwd_x,
-                                y=app_nav_target.y - max(0.0, 0.66 - tgt_gap) * rfwd_y,
-                                yaw=app_nav_target.yaw,
-                            )
-
-                    # 中/下层边走边抬臂：横向或朝向还没对齐时，先走到货架前缘外 0.62 m 处对正再靠近，防止斜着靠架时手扫到层板与立柱
-                    if active_pick_tier != "high" and fb_approach_phase == "walk":
-                        lat_off = abs((cur_base.x - app_nav_target.x) * rlat_x + (cur_base.y - app_nav_target.y) * rlat_y)
-                        yaw_off = abs(wrap_angle_rad(cur_base.yaw - app_nav_target.yaw))
-                        if lat_off > (0.25 if fb_raise_misaligned else 0.45) or yaw_off > (0.35 if fb_raise_misaligned else 0.60):
-                            tgt_gap = (rx_app - app_nav_target.x) * rfwd_x + (ry_app - app_nav_target.y) * rfwd_y - 0.20
-                            # 对正点取架前 0.62 m；若那里离障碍太近（窄通道），逐步往货架一侧收
-                            for align_gap in (0.62, 0.52, 0.42, 0.32):
-                                align_back_m = max(0.0, align_gap - tgt_gap)
-                                ax = app_nav_target.x - align_back_m * rfwd_x
-                                ay = app_nav_target.y - align_back_m * rfwd_y
-                                if robot_outline.nearest_gap(
-                                    StandPose(x=ax, y=ay, yaw=app_nav_target.yaw),
-                                    [o for o in active_corridor_obstacles if not o.is_dynamic],
-                                    robot_outline.EMPTY,
-                                ) >= robot_outline.HARD_CLEARANCE_M:
-                                    break
-                            app_nav_target = StandPose(
-                                x=app_nav_target.x - align_back_m * rfwd_x,
-                                y=app_nav_target.y - align_back_m * rfwd_y,
-                                yaw=app_nav_target.yaw,
-                            )
-                            fb_raise_misaligned = True
-                        else:
-                            fb_raise_misaligned = False
-
-                    # 走向架前这一段和搬运一样沿规划路线走；举臂后的最后靠架才直接对准站位
-                    app_leg, app_leg_is_final = app_nav_target, True
-                    static_obs_blocking_raise = False
-                    if fb_approach_phase == "walk" or (
-                        fb_approach_phase == "idle" and not (active_pick_tier == "high" and fb_high_arms_ready)
-                    ):
-                        static_obs_app = [o for o in active_corridor_obstacles if not o.is_dynamic]
-                        app_leg, app_leg_is_final = route.follow(
-                            cur_base, app_nav_target, now_s, carrying=False,
-                            obstacles=static_obs_app, stalled=_is_stalled(cur_base, now_s),
-                        )
-                        # 此处手臂伸不开、而前面站位更宽敞时，先走过去再抬臂
-                        gap_here = robot_outline.nearest_gap(cur_base, static_obs_app, robot_outline.RAISED)
-                        static_obs_blocking_raise = gap_here < robot_outline.HARD_CLEARANCE_M and (
-                            robot_outline.nearest_gap(app_nav_target, static_obs_app, robot_outline.RAISED) > gap_here + 0.02
-                        )
-                        if route.should_give_up(now_s):
-                            fsm.trigger_fail_safe("没有可通行的路线到达货架站位", now_s)
-
-                    if fb_approach_phase == "final" and dist_app <= 0.18:
-                        if fb_approach_near_since_s is None:
-                            fb_approach_near_since_s = now_s
-                        elif (not fb_approach_relaxed) and (now_s - fb_approach_near_since_s) >= 5.5:
-                            fb_approach_relaxed = True
-                            last_waypoint = None
-                    elif fb_approach_phase != "final" or dist_app > 0.28:
-                        fb_approach_near_since_s = None
-
-                    if fb_approach_relaxed:
-                        app_pos_tol = 0.058
-                        app_yaw_tol = 0.095
-                        app_max_short_ex = {"low": 0.018, "high": 0.035}.get(active_pick_tier)
-                        app_settle_spd = 0.145
-                        app_settle_wz = 0.21
-                    else:
-                        app_pos_tol = 0.042 if active_pick_tier in ("low", "high") else 0.055
-                        app_yaw_tol = 0.065 if active_pick_tier in ("low", "high") else 0.085
-                        app_max_short_ex = 0.020 if active_pick_tier == "high" else None
-                        app_settle_spd = 0.14
-                        app_settle_wz = 0.20
-                    if fb_approach_phase == "idle":
-                        arms_ready = active_pick_tier == "high" and fb_high_arms_ready
-                        fb_approach_phase = "final" if arms_ready else "walk"
-                        freebase_nav.set_target(
-                            app_leg,
-                            carrying=False,
-                            arm_raised=arms_ready,
-                            pos_tol_m=(app_pos_tol if app_leg_is_final else 0.16),
-                            yaw_tol_rad=(app_yaw_tol if app_leg_is_final else 1.50),
-                            settle_hold_s=0.18,
-                            dynamic_settle=True,
-                            max_settle_speed_mps=app_settle_spd,
-                            max_settle_wz_rps=app_settle_wz,
-                            max_short_ex_m=app_max_short_ex,
-                        )
-                        last_waypoint = app_leg
-                    elif last_waypoint is None or (
-                        math.hypot(last_waypoint.x - app_leg.x, last_waypoint.y - app_leg.y) > 1e-4
-                        or abs(wrap_angle_rad(last_waypoint.yaw - app_leg.yaw)) > 1e-4
-                    ):
-                        freebase_nav.set_target(
-                            app_leg,
-                            carrying=False,
-                            arm_raised=(fb_approach_phase == "final"),
-                            pos_tol_m=(app_pos_tol if app_leg_is_final else 0.16),
-                            yaw_tol_rad=(app_yaw_tol if app_leg_is_final else 1.50),
-                            settle_hold_s=0.18,
-                            dynamic_settle=True,
-                            max_settle_speed_mps=app_settle_spd,
-                            max_settle_wz_rps=app_settle_wz,
-                            max_short_ex_m=app_max_short_ex,
-                        )
-                        last_waypoint = app_leg
-
-                    if fb_approach_phase == "walk":
-                        # 对下层/中层箱体，在进入上层隔板视野遮挡区前（低层 ~0.86 m、中层 ~0.72 m）短暂驻停完成无遮挡高精度复测
-                        recheck_d_tier = get_recheck_dist_for_level(active_pick_tier)
-                        d_to_rack_center = rack_gap_app + 0.20
-                        min_pr_d = 0.60 if active_pick_tier == "low" else 0.52
-                        if (not episode_cfg.debug_gt) and (not pre_dock_recheck_done) and (active_pick_tier in ("low", "mid")) and (d_to_rack_center < min_pr_d) and (dist_app <= 0.45):
-                            # 斜向接近已越过无遮挡最小距离时直接跳过 pre_recheck，防止死锁抬臂与靠架
-                            pre_dock_recheck_done = True
-                        need_pre_recheck = (
-                            (not episode_cfg.debug_gt)
-                            and (not pre_dock_recheck_done)
-                            and (active_pick_tier in ("low", "mid"))
-                        )
-                        app_lat_vec = np.array([-rack_fwd[1], rack_fwd[0]], dtype=np.float64)
-                        app_lat_err = abs(
-                            float(
-                                (cur_base.x - app_nav_target.x) * app_lat_vec[0]
-                                + (cur_base.y - app_nav_target.y) * app_lat_vec[1]
-                            )
-                        )
-                        app_yaw_err_pr = abs(wrap_angle_rad(app_nav_target.yaw - cur_base.yaw))
-                        if (
-                            need_pre_recheck
-                            and (d_to_rack_center <= recheck_d_tier + 0.26)
-                            and (d_to_rack_center >= min_pr_d)
-                            and (app_lat_err <= 0.35)
-                            and (app_yaw_err_pr <= 0.55)
-                            and (not static_obs_blocking_raise)
-                        ):
-                            fb_approach_phase = "pre_recheck"
-                            pre_dock_recheck_start_s = now_s
-                            pre_dock_recheck_last_cap_s = -1.0
-                            recheck_filter.reset()
-                            perceive_settled_since = None
-                            freebase_nav.stop(current_pose=cur_base)
-                            fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
-                        else:
-                            raise_dist_thr = 0.62 if active_pick_tier == "high" else 0.50
-                            raise_gap_thr = 0.72 if active_pick_tier == "high" else 0.56
-                            want_raise = (not need_pre_recheck) and ((dist_app <= raise_dist_thr) or (rack_gap_app <= raise_gap_thr))
-                            if active_pick_tier == "high":
-                                want_raise = fb_high_raise_ready
-                            if static_obs_blocking_raise or (fb_raise_misaligned and active_pick_tier != "high"):
-                                want_raise = False
-                            if want_raise:
-                                fb_approach_phase = "raising"
-                                fb_raise_start_s = now_s
-                                fb_raise_q_start = np.concatenate(
-                                    [rstate["q_left_arm"], rstate["q_right_arm"]]
-                                ).astype(np.float64)
-                            else:
-                                used_mppi_app = False
-                                if route.blocked:
-                                    freebase_nav.stop(current_pose=cur_base)
-                                    last_waypoint = None
-                                elif (
-                                    local_avoid is not None
-                                    and active_corridor_obstacles
-                                    and (dist_app > 0.45 or not app_leg_is_final)
-                                ):
-                                    dec_app = local_avoid.compute_avoidance_cmd(
-                                        pose=cur_base,
-                                        target=app_leg,
-                                        obstacles=active_corridor_obstacles,
-                                        sim_time_s=now_s,
-                                        carrying=False,
-                                        tick_index=tick,
-                                        body_vx=body_vx_now,
-                                        body_vy=body_vy_now,
-                                        body_wz=freebase_nav._wz_lp,
-                                        arm_raised=False,
-                                        is_final_waypoint=app_leg_is_final,
-                                    )
-                                    min_obs_clearance_m = min(min_obs_clearance_m, float(dec_app.min_clearance_m))
-                                    min_safety_clearance_m = min(min_safety_clearance_m, float(dec_app.safety_clearance_m))
-                                    last_mppi_decision = dec_app
-                                    if dec_app.active:
-                                        used_mppi_app = True
-                                        avoidance_active_ticks += 1
-                                        if dec_app.mode == "CONTACT_STOP":
-                                            contact_stop_ticks += 1
-                                        fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.filter_external_velocity_cmd(
-                                            v_des=dec_app.v_des,
-                                            vy_des=dec_app.vy_des,
-                                            wz_raw=dec_app.wz_des,
-                                            current_pose=cur_base,
-                                            sim_time_s=now_s,
-                                            body_vx_mps=body_vx_now,
-                                            body_vy_mps=body_vy_now,
-                                            force_stop=dec_app.force_stop,
-                                            base_tilt_deg=base_tilt_deg,
-                                        )
-                                if not used_mppi_app:
-                                    fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
-                                        cur_base,
-                                        now_s,
-                                        body_vx_mps=body_vx_now,
-                                        body_vy_mps=body_vy_now,
-                                        base_tilt_deg=base_tilt_deg,
-                                    )
-
-                    if fb_approach_phase == "pre_recheck":
-                        freebase_nav.stop(current_pose=cur_base)
-                        fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
-                        hp_now_pr = float(rstate["head_q"][1])
-                        hy_now_pr = float(rstate["head_q"][0])
-                        hqd_pr = rstate.get("head_qd")
-                        hpv_pr = float(hqd_pr[1]) if hqd_pr is not None and len(hqd_pr) >= 2 else 0.0
-                        _, perceive_settled_since, pr_settled = update_head_settle_timer(
-                            head_pitch=hp_now_pr,
-                            head_pitch_vel=hpv_pr,
-                            target_pitch=target_pitch,
-                            now_s=now_s,
-                            settled_since_s=perceive_settled_since,
-                            pos_tol_rad=head_pos_tol_rad + 0.015,
-                            vel_tol_rps=head_vel_tol_rps + 0.05,
-                            hold_s=0.06,
-                        )
-                        yaw_ok_pr = abs(hy_now_pr - target_yaw) <= (head_pos_tol_rad + 0.03)
-                        base_still_pr = (
-                            (active_pick_tier != "low")
-                            or (math.hypot(body_vx_now, body_vy_now) < 0.12)
-                            or ((now_s - pre_dock_recheck_start_s) >= 0.40)
-                        )
-                        if pr_settled and yaw_ok_pr and base_still_pr and (now_s - pre_dock_recheck_last_cap_s) >= 0.14:
-                            pre_dock_recheck_last_cap_s = now_s
-                            rgb_pr, depth_pr, ext_pr = env.get_camera("head_cam")
-                            last_head_rgb = rgb_pr
-                            intr_pr = compute_intrinsics_from_fovy(ext_pr["width"], ext_pr["height"], ext_pr["fovy_deg"])
-                            det_pr = detector.detect(
-                                rgb=rgb_pr,
-                                depth_m=depth_pr,
-                                intrinsics=intr_pr,
-                                R_world_cam=ext_pr["R_world_cam"],
-                                t_world_cam=ext_pr["t_world_cam"],
-                                frame_time_s=now_s,
-                                camera_id="head_cam",
-                                rack_forward_world=rack_fwd,
-                            )
-                            if det_pr.valid:
-                                fused_pr = recheck_filter.add(det_pr)
-                                if fused_pr is not None and (len(recheck_filter) >= 2 or (now_s - pre_dock_recheck_start_s) >= 0.90):
-                                    pre_dock_recheck_det = fused_pr
-                                    pre_dock_recheck_done = True
-                                    inferred_loc = infer_rack_and_tier_from_detection(fused_pr, cur_base, scene_cfg)
-                                    active_pick_tier = inferred_loc.shelf_level
-                                    # 若近距高精度定位发现箱位相对远距微偏 > 1.5 cm，同步细调停靠站位
-                                    ref_cands = fsm.stand_planner.plan_rack_stand_candidates(fused_pr)
-                                    if ref_cands and fsm.active_rack_stand is not None:
-                                        if math.hypot(ref_cands[0].x - fsm.active_rack_stand.x, ref_cands[0].y - fsm.active_rack_stand.y) > 0.015:
-                                            fsm.active_rack_stand = ref_cands[0]
-                                            fsm.waypoints = [ref_cands[0]]
-                                            fsm.waypoint_idx = 0
-                                            last_waypoint = None
-                                    fb_approach_phase = "walk"
-                                    freebase_nav.stopped = False
-                        if (now_s - pre_dock_recheck_start_s) >= 1.80:
-                            if len(recheck_filter) >= 1:
-                                pre_dock_recheck_det = recheck_filter.fused()
-                            pre_dock_recheck_done = True
-                            fb_approach_phase = "walk"
-                            freebase_nav.stopped = False
-
+                    rack_gap_app = (_rack_xy_init[0] - cur_base.x) * rfwd_x + (_rack_xy_init[1] - cur_base.y) * rfwd_y - 0.20
+                    side_off = abs((cur_base.y - app_stage.y) * rfwd_x - (cur_base.x - app_stage.x) * rfwd_y)
                     q_ready_cur = _freebase_ready_q_for_tier(active_pick_tier, fsm.grasp_generator.tier_profiles)
+                    q_arm_now = np.concatenate([rstate["q_left_arm"], rstate["q_right_arm"]]).astype(np.float64)
+                    if fb_approach_phase == "idle":
+                        # 重新靠架时手臂已经抬好：退回抬臂点再直着走一次，不放下重抬，也不在架前小步挪
+                        arms_up = float(np.max(np.abs(q_arm_now - q_ready_cur))) < 0.30
+                        fb_approach_phase = "realign" if arms_up else "walk"
+                        last_waypoint = None
+                    at_stage = (
+                        0.58 <= rack_gap_app <= 0.80
+                        and side_off <= 0.10
+                        and abs(wrap_angle_rad(cur_base.yaw - app_stage.yaw)) <= 0.16
+                        and math.hypot(body_vx_now, body_vy_now) <= 0.14
+                    )
+                    if fb_approach_phase == "walk" and at_stage:
+                        fb_approach_phase = "raising"
+                        fb_raise_start_s = now_s
+                        fb_raise_q_start = q_arm_now
+                        pre_dock_recheck_done = bool(episode_cfg.debug_gt)
+                        pre_dock_recheck_last_cap_s = -1.0
+                        recheck_filter.reset()
+                        perceive_settled_since = None
+
                     if fb_approach_phase == "raising":
                         assert fb_raise_q_start is not None
-                        s_raise = quintic_interp(now_s - fb_raise_start_s, 0.80)
-                        if active_pick_tier == "high":
-                            # 上层两段式抬臂：先屈肘/外展将双臂贴近身体收紧，再抬高肩关节至 L3 上方，严防直臂前摆碰触上层隔板
-                            s_el = quintic_interp(now_s - fb_raise_start_s, 0.44)
-                            s_sh = quintic_interp(max(0.0, (now_s - fb_raise_start_s) - 0.24), 0.56)
-                            fb_approach_arm_cmd = fb_raise_q_start + s_el * (q_ready_cur - fb_raise_q_start)
-                            fb_approach_arm_cmd[0] = fb_raise_q_start[0] + s_sh * (q_ready_cur[0] - fb_raise_q_start[0])
-                            fb_approach_arm_cmd[7] = fb_raise_q_start[7] + s_sh * (q_ready_cur[7] - fb_raise_q_start[7])
+                        freebase_nav.stop(current_pose=cur_base)
+                        fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
+                        # 先屈肘把双臂收紧，再抬肩，防止直臂前摆
+                        s_el = quintic_interp(now_s - fb_raise_start_s, 0.44)
+                        s_sh = quintic_interp(max(0.0, (now_s - fb_raise_start_s) - 0.24), 0.56)
+                        fb_approach_arm_cmd = fb_raise_q_start + s_el * (q_ready_cur - fb_raise_q_start)
+                        for j_sh in (0, 7):
+                            fb_approach_arm_cmd[j_sh] = fb_raise_q_start[j_sh] + s_sh * (q_ready_cur[j_sh] - fb_raise_q_start[j_sh])
+                        if not pre_dock_recheck_done:
+                            # 这里看箱子没有遮挡：中/下层走近以后会被上面的层板挡住
+                            hqd_pr = rstate.get("head_qd")
+                            _, perceive_settled_since, pr_settled = update_head_settle_timer(
+                                head_pitch=float(rstate["head_q"][1]),
+                                head_pitch_vel=float(hqd_pr[1]) if hqd_pr is not None and len(hqd_pr) >= 2 else 0.0,
+                                target_pitch=target_pitch,
+                                now_s=now_s,
+                                settled_since_s=perceive_settled_since,
+                                pos_tol_rad=head_pos_tol_rad + 0.015,
+                                vel_tol_rps=head_vel_tol_rps + 0.05,
+                                hold_s=0.06,
+                            )
+                            if (
+                                pr_settled
+                                and abs(float(rstate["head_q"][0]) - target_yaw) <= (head_pos_tol_rad + 0.03)
+                                and (now_s - pre_dock_recheck_last_cap_s) >= 0.14
+                            ):
+                                pre_dock_recheck_last_cap_s = now_s
+                                rgb_pr, depth_pr, ext_pr = env.get_camera("head_cam")
+                                last_head_rgb = rgb_pr
+                                det_pr = detector.detect(
+                                    rgb=rgb_pr,
+                                    depth_m=depth_pr,
+                                    intrinsics=compute_intrinsics_from_fovy(ext_pr["width"], ext_pr["height"], ext_pr["fovy_deg"]),
+                                    R_world_cam=ext_pr["R_world_cam"],
+                                    t_world_cam=ext_pr["t_world_cam"],
+                                    frame_time_s=now_s,
+                                    camera_id="head_cam",
+                                    rack_forward_world=rack_fwd,
+                                )
+                                fused_pr = recheck_filter.add(det_pr) if det_pr.valid else None
+                                if fused_pr is not None and len(recheck_filter) >= 2:
+                                    pre_dock_recheck_done = True
+                                    pre_dock_recheck_det = fused_pr
+                                    active_pick_tier = infer_rack_and_tier_from_detection(fused_pr, cur_base, scene_cfg).shelf_level
+                                    ref_cands = fsm.stand_planner.plan_rack_stand_candidates(fused_pr)
+                                    if ref_cands:
+                                        fsm.active_rack_stand = ref_cands[0]
+                                        fsm.waypoints = [ref_cands[0]]
+                                        fsm.waypoint_idx = 0
+                        raise_s = now_s - fb_raise_start_s
+                        if raise_s >= 0.80 and (pre_dock_recheck_done or raise_s >= 1.80):
+                            fb_approach_phase = "final"
+                            last_waypoint = None
+                    else:
+                        app_leg, app_leg_is_final = app_stage, True
+                        if fb_approach_phase == "walk":
+                            app_leg, app_leg_is_final = route.follow(
+                                cur_base, app_stage, now_s, carrying=False,
+                                obstacles=[o for o in active_corridor_obstacles if not o.is_dynamic],
+                                stalled=_is_stalled(cur_base, now_s),
+                            )
+                            if route.should_give_up(now_s):
+                                fsm.trigger_fail_safe("没有可通行的路线到达货架站位", now_s)
                         else:
-                            fb_approach_arm_cmd = fb_raise_q_start + s_raise * (q_ready_cur - fb_raise_q_start)
-                        freebase_nav.set_arm_raise_blend(s_raise)
-                        # 安全回退：若在端臂达到 95% 前已逼近料架前缘，立即原地立定端臂防指尖碰层板
-                        raise_stop_gap = 0.39
-                        if active_pick_tier == "high" or (rack_gap_app < raise_stop_gap and s_raise < 0.95):
+                            # 偏得太多才退回抬臂点重新对正：每次起步身体都会左右甩 11~17 cm，这属于正常
+                            fb_approach_arm_cmd = q_ready_cur.copy()
+                            if fb_approach_phase == "final" and side_off > 0.20:
+                                fb_approach_phase = "realign"
+                            elif fb_approach_phase == "realign" and at_stage:
+                                fb_approach_phase = "final"
+                            if fb_approach_phase == "final":
+                                app_leg = cmd.base_target
+                        if last_waypoint is None or (
+                            math.hypot(last_waypoint.x - app_leg.x, last_waypoint.y - app_leg.y) > 1e-4
+                            or abs(wrap_angle_rad(last_waypoint.yaw - app_leg.yaw)) > 1e-4
+                        ):
+                            freebase_nav.set_target(
+                                app_leg,
+                                carrying=False,
+                                arm_raised=(fb_approach_phase != "walk"),
+                                pos_tol_m=(0.050 if app_leg_is_final else 0.16),
+                                yaw_tol_rad=(0.075 if app_leg_is_final else 1.50),
+                                settle_hold_s=0.18,
+                                dynamic_settle=True,
+                                max_settle_speed_mps=0.14,
+                                max_settle_wz_rps=0.20,
+                                straight_dir=(1 if fb_approach_phase == "final" else 0),
+                            )
+                            last_waypoint = app_leg
+                        freebase_nav.set_speed_caps(max_lin_vel_mps=(0.13 if fb_approach_phase == "final" else None), max_wz_rps=None)
+
+                        used_mppi_app = False
+                        if fb_approach_phase == "walk" and route.blocked:
                             freebase_nav.stop(current_pose=cur_base)
-                            fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
-                        else:
-                            if freebase_nav.stopped:
-                                freebase_nav.stopped = False
-                            freebase_nav.set_speed_caps(max_lin_vel_mps=0.13, max_wz_rps=0.20)
+                            last_waypoint = None
+                        elif (
+                            fb_approach_phase == "walk"
+                            and local_avoid is not None
+                            and active_corridor_obstacles
+                            and (not app_leg_is_final or math.hypot(app_stage.x - cur_base.x, app_stage.y - cur_base.y) > 0.30)
+                        ):
+                            dec_app = local_avoid.compute_avoidance_cmd(
+                                pose=cur_base,
+                                target=app_leg,
+                                obstacles=active_corridor_obstacles,
+                                sim_time_s=now_s,
+                                carrying=False,
+                                tick_index=tick,
+                                body_vx=body_vx_now,
+                                body_vy=body_vy_now,
+                                body_wz=freebase_nav._wz_lp,
+                                arm_raised=False,
+                                is_final_waypoint=app_leg_is_final,
+                            )
+                            min_obs_clearance_m = min(min_obs_clearance_m, float(dec_app.min_clearance_m))
+                            min_safety_clearance_m = min(min_safety_clearance_m, float(dec_app.safety_clearance_m))
+                            last_mppi_decision = dec_app
+                            if dec_app.active:
+                                used_mppi_app = True
+                                avoidance_active_ticks += 1
+                                if dec_app.mode == "CONTACT_STOP":
+                                    contact_stop_ticks += 1
+                                fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.filter_external_velocity_cmd(
+                                    v_des=dec_app.v_des,
+                                    vy_des=dec_app.vy_des,
+                                    wz_raw=dec_app.wz_des,
+                                    current_pose=cur_base,
+                                    sim_time_s=now_s,
+                                    body_vx_mps=body_vx_now,
+                                    body_vy_mps=body_vy_now,
+                                    force_stop=dec_app.force_stop,
+                                    base_tilt_deg=base_tilt_deg,
+                                )
+                        if not used_mppi_app:
                             fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
                                 cur_base,
                                 now_s,
@@ -1653,104 +1453,12 @@ def run_episode(
                                 body_vy_mps=body_vy_now,
                                 base_tilt_deg=base_tilt_deg,
                             )
-                            if fb_stance == 0.0:
-                                fb_approach_raise_walk_ticks += 1
-                        if (now_s - fb_raise_start_s) >= 0.80:
-                            fb_approach_phase = "final"
-                            freebase_nav.set_arm_raise_blend(1.0)
-                            freebase_nav.set_speed_caps(None, None)
-                    elif fb_approach_phase == "final":
-                        fb_approach_arm_cmd = q_ready_cur.copy()
-                        if freebase_nav.stopped:
-                            freebase_nav.stopped = False
-                        # 距料架前缘 < 0.45 m 时延续端臂期的 0.13 m/s 限速平滑进位，防止放开上限惯性冲过站位碰移架上料箱
-                        freebase_nav.set_speed_caps(
-                            max_lin_vel_mps=(0.13 if rack_gap_app < (0.70 if active_pick_tier == "high" else 0.45) else None),
-                            max_wz_rps=None,
-                        )
-                        fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
-                            cur_base,
-                            now_s,
-                            body_vx_mps=body_vx_now,
-                            body_vy_mps=body_vy_now,
-                            base_tilt_deg=base_tilt_deg,
-                        )
-                elif fsm.state == TaskState.CLEAR_RACK and (
-                    (fb_low_clear_phase in ("pull_out", "stand_up", "chest_raise"))
-                    or (fb_high_clear_phase in ("pull_in", "lower_tuck"))
-                ):
+                elif fsm.state == TaskState.CLEAR_RACK and fb_clear_phase in ("pull_in", "stand_up", "tuck"):
                     freebase_nav.stop(current_pose=cur_base)
                     fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
-                elif fsm.state == TaskState.CLEAR_RACK and fb_tuck_active:
-                    fb_tuck_progress = quintic_interp(now_s - fb_tuck_start_s, fb_tuck_duration_s)
-                    tuck_forces = gc.evaluate_mujoco_contacts(
-                        model=env.model,
-                        data=env.data,
-                        left_hand_geoms=left_palm_geoms,
-                        right_hand_geoms=right_palm_geoms,
-                        box_geoms=box_geoms,
-                        workbench_geoms=workbench_geoms,
-                    )
-                    if tuck_forces["left_force_n"] >= 12.0 and tuck_forces["right_force_n"] >= 12.0:
-                        if fb_tuck_contact_ok_since_s is None:
-                            fb_tuck_contact_ok_since_s = now_s
-                        tuck_contact_ok = (now_s - fb_tuck_contact_ok_since_s) >= 0.10
-                    else:
-                        fb_tuck_contact_ok_since_s = None
-                        tuck_contact_ok = False
-
-                    fb_tuck_retreat_allowed = (
-                        fb_tuck_progress >= 0.70 and tuck_contact_ok and base_tilt_deg < 3.5
-                    )
-                    if fb_tuck_retreat_allowed:
-                        if last_waypoint is None or (
-                            math.hypot(last_waypoint.x - cmd.base_target.x, last_waypoint.y - cmd.base_target.y) > 1e-4
-                            or abs(wrap_angle_rad(last_waypoint.yaw - cmd.base_target.yaw)) > 1e-4
-                        ):
-                            freebase_nav.set_target(
-                                cmd.base_target,
-                                carrying=True,
-                                arm_raised=True,
-                                pos_tol_m=0.095,
-                                yaw_tol_rad=0.14,
-                                back_only=True,
-                            )
-                            last_waypoint = cmd.base_target
-                        if freebase_nav.stopped:
-                            freebase_nav.stopped = False
-                        freebase_nav.set_speed_caps(max_lin_vel_mps=0.08, max_wz_rps=0.0)
-                        fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.compute_velocity_cmd(
-                            cur_base,
-                            now_s,
-                            body_vx_mps=body_vx_now,
-                            body_vy_mps=body_vy_now,
-                            base_tilt_deg=base_tilt_deg,
-                        )
-                        if fb_stance == 0.0:
-                            fb_tuck_overlap_ticks += 1
-                    else:
-                        freebase_nav.stop(current_pose=cur_base)
-                        fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
-
-                    if fb_tuck_progress >= 1.0 - 1e-6:
-                        fb_tuck_active = False
-                        freebase_nav.set_speed_caps(None, None)
-                        if last_waypoint is None or (
-                            math.hypot(last_waypoint.x - cmd.base_target.x, last_waypoint.y - cmd.base_target.y) > 1e-4
-                            or abs(wrap_angle_rad(last_waypoint.yaw - cmd.base_target.yaw)) > 1e-4
-                        ):
-                            freebase_nav.set_target(
-                                cmd.base_target,
-                                carrying=True,
-                                arm_raised=True,
-                                pos_tol_m=0.095,
-                                yaw_tol_rad=0.14,
-                                back_only=True,
-                            )
-                            last_waypoint = cmd.base_target
                 elif fsm.state == TaskState.RELEASE_RETREAT and fb_retreat_raise_active:
                     s_ret_now = quintic_interp(now_s - fb_retreat_raise_start_s, 0.60)
-                    ret_tgt = fb_retreat_target_override if fb_retreat_target_override is not None else cmd.base_target
+                    ret_tgt = cmd.base_target
                     if s_ret_now >= 0.70:
                         if last_waypoint is None or (
                             math.hypot(last_waypoint.x - ret_tgt.x, last_waypoint.y - ret_tgt.y) > 1e-4
@@ -1764,7 +1472,7 @@ def run_episode(
                                 yaw_tol_rad=0.14,
                                 back_only=False,
                                 settle_hold_s=0.20,
-                                lateral_tol_m=release_retreat_lat_tol,
+                                straight_dir=-1,
                                 force_near=True,
                                 dynamic_settle=True,
                                 max_settle_speed_mps=0.14,
@@ -1802,7 +1510,7 @@ def run_episode(
                                 yaw_tol_rad=0.14,
                                 back_only=False,
                                 settle_hold_s=0.20,
-                                lateral_tol_m=release_retreat_lat_tol,
+                                straight_dir=-1,
                                 force_near=True,
                                 dynamic_settle=True,
                                 max_settle_speed_mps=0.14,
@@ -1965,7 +1673,6 @@ def run_episode(
                         dyn_settle_flag = True
                     elif fsm.state == TaskState.RELEASE_RETREAT:
                         c_flag, r_flag, p_tol, y_tol, b_only, s_hold, sm_ret = False, True, 0.105, 0.14, False, 0.20, False
-                        lat_tol_opt = release_retreat_lat_tol if lidar_avoidance_enabled else 0.16
                         dyn_settle_flag = True
                     elif fsm.state == TaskState.RETURN_HOME and fsm.waypoint_idx < len(fsm.waypoints) - 1:
                         mid_tol = route.corner_tolerance_m(
@@ -1982,38 +1689,12 @@ def run_episode(
                         p_tol = min(0.050, float(fsm.return_pos_tol_m) * 0.65)
                         y_tol = min(0.08, float(fsm.return_yaw_tol_rad) * 0.80)
 
-                    if fsm.state == TaskState.CLEAR_RACK and active_corridor_obstacles and local_avoid is not None:
-                        nav_tgt = _clear_rack_target(cmd.base_target)
-                        if nav_tgt is not cmd.base_target:
+                    if fsm.state == TaskState.CLEAR_RACK:
+                        nav_tgt = _leave_rack_target(cmd.base_target)
+                        if clear_rack_shift is not None:
                             b_only = False
                             dyn_settle_flag = True
                             s_hold = 0.35
-                            lat_left = -math.sin(_rack_yaw_init) * (nav_tgt.x - cur_base.x) + math.cos(_rack_yaw_init) * (
-                                nav_tgt.y - cur_base.y
-                            )
-                            if abs(lat_left) > 0.12:  # 先横着挪开，再继续后退
-                                nav_tgt = StandPose(
-                                    x=nav_tgt.x + 0.18 * math.cos(_rack_yaw_init),
-                                    y=nav_tgt.y + 0.18 * math.sin(_rack_yaw_init),
-                                    yaw=nav_tgt.yaw,
-                                )
-                    elif fsm.state == TaskState.RELEASE_RETREAT and fb_retreat_target_override is not None:
-                        c_r, s_r = math.cos(fb_retreat_target_override.yaw), math.sin(fb_retreat_target_override.yaw)
-                        ey_ret = -s_r * (fb_retreat_target_override.x - cur_base.x) + c_r * (
-                            fb_retreat_target_override.y - cur_base.y
-                        )
-                        ex_ret = c_r * (fb_retreat_target_override.x - cur_base.x) + s_r * (
-                            fb_retreat_target_override.y - cur_base.y
-                        )
-                        if abs(ey_ret) > 0.12 and ex_ret < -0.14:
-                            stage_ex = max(ex_ret, -0.14)
-                            nav_tgt = StandPose(
-                                x=cur_base.x + stage_ex * c_r - ey_ret * s_r,
-                                y=cur_base.y + stage_ex * s_r + ey_ret * c_r,
-                                yaw=fb_retreat_target_override.yaw,
-                            )
-                        else:
-                            nav_tgt = fb_retreat_target_override
                     elif fsm.state == TaskState.TRANSPORT and fsm.waypoint_idx == len(fsm.waypoints) - 1:
                         # 仅对最终工作台落位点前向微偏 2.0 cm（匹配 5.5 cm 停靠容差），避免过深或近端早停
                         nav_tgt = StandPose(
@@ -2042,6 +1723,7 @@ def run_episode(
                                 fsm.state == TaskState.RELEASE_RETREAT
                                 or (fsm.state == TaskState.CLEAR_RACK and not b_only)
                             ),
+                            straight_dir=(-1 if fsm.state == TaskState.RELEASE_RETREAT else 0),
                             dynamic_settle=dyn_settle_flag,
                             max_settle_speed_mps=settle_v_lim,
                             max_settle_wz_rps=settle_wz_lim,
@@ -2063,14 +1745,14 @@ def run_episode(
                     )
                     use_mppi_state = (
                         fsm.state in (TaskState.TRANSPORT, TaskState.RETURN_HOME) and not in_final_wb_dock
-                    ) or (
+                    )
+                    # 离台只直退，不绕行（转身后头部相机看不到箱子，无法核验放置）；有人走近就停下等
+                    moving_near = [o for o in active_corridor_obstacles if o.is_dynamic]
+                    wait_in_retreat = (
                         fsm.state == TaskState.RELEASE_RETREAT
                         and local_avoid is not None
-                        and active_corridor_obstacles
-                        and local_avoid.current_safety_clearance(
-                            cur_base, active_corridor_obstacles, carrying=False, arm_raised=True
-                        )
-                        < 0.10
+                        and bool(moving_near)
+                        and local_avoid.current_safety_clearance(cur_base, moving_near, carrying=False, arm_raised=True) < 0.10
                     )
                     if local_avoid is not None and active_corridor_obstacles and use_mppi_state:
                         is_final_wp_mppi = (not fsm.waypoints) or (fsm.waypoint_idx >= len(fsm.waypoints) - 1)
@@ -2150,8 +1832,8 @@ def run_episode(
                             body_vy_mps=body_vy_now,
                             base_tilt_deg=base_tilt_deg,
                         )
-                if hold_for_route:
-                    # 没有路：原地站住等待，不朝目标直走
+                if hold_for_route or wait_in_retreat:
+                    # 没有路、或离台时有人走近：原地站住等待，不朝目标直走
                     fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.filter_external_velocity_cmd(
                         v_des=0.0,
                         vy_des=0.0,
@@ -2288,10 +1970,8 @@ def run_episode(
                         collision_detected=bool(rstate["collision_detected"]),
                     )
                     # 防止刚切换路点时或自由浮动前期端臂/贴胸收紧期间误报 reached
-                    if env.is_freebase and fsm.state == TaskState.CLEAR_RACK and active_corridor_obstacles and local_avoid is not None:
-                        expected_wp = _clear_rack_target(cmd.base_target)
-                    elif env.is_freebase and fsm.state == TaskState.RELEASE_RETREAT and fb_retreat_target_override is not None:
-                        expected_wp = fb_retreat_target_override
+                    if env.is_freebase and fsm.state == TaskState.CLEAR_RACK:
+                        expected_wp = _leave_rack_target(cmd.base_target)
                     elif (
                         env.is_freebase
                         and fsm.state == TaskState.TRANSPORT
@@ -2312,39 +1992,21 @@ def run_episode(
                 if env.is_freebase and fsm.state == TaskState.APPROACH_RACK and fb_approach_phase != "final":
                     base_status.reached = False
                 if env.is_freebase and fsm.state == TaskState.CLEAR_RACK:
-                    if fb_tuck_active:
-                        base_status.reached = False
-                    elif fb_low_clear_phase in ("pull_out", "stand_up", "chest_raise"):
-                        base_status.reached = False
-                    elif fb_low_clear_phase == "done":
-                        base_status.reached = True
-                    elif fb_low_clear_phase == "walk_back" and base_status.reached:
-                        # 下层退离货架后原地抬升并收正至标准胸前搬运位，再切入 TRANSPORT
-                        fb_low_clear_phase = "chest_raise"
-                        fb_low_clear_start_s = now_s
-                        assert gc.T_base_left_hold is not None and gc.T_base_right_hold is not None
-                        fb_low_raise_bl0 = gc.T_base_left_hold.copy()
-                        fb_low_raise_br0 = gc.T_base_right_hold.copy()
-                        base_status.reached = False
-                    elif fb_high_clear_phase in ("pull_in", "lower_tuck"):
-                        base_status.reached = False
-                    elif fb_high_clear_phase == "done":
-                        base_status.reached = True
-                    elif fb_high_clear_phase == "walk_back" and (
+                    box_clear_of_rack = (
+                        float(np.dot(np.array([_rack_xy_init[0] - cur_base.x, _rack_xy_init[1] - cur_base.y]), rack_fwd[:2])) >= 0.76
+                    )
+                    if fb_clear_phase == "walk_back" and (
                         base_status.reached
-                        # 退离目标旁有障碍需横移时，举着高位箱体横移很慢；箱体已完全离开层板即可先收到胸前再转入搬运
-                        or (
-                            now_s - fb_high_walk_back_start_s >= 6.0
-                            and float(np.dot(np.array([_rack_xy_init[0] - cur_base.x, _rack_xy_init[1] - cur_base.y]), rack_fwd[:2])) >= 0.76
-                        )
+                        # 后退受阻时，箱体已完全离开层板就先放到搬运位
+                        or (now_s - fb_clear_start_s >= 6.0 and box_clear_of_rack)
                     ):
-                        # 上层退离货架后再原地平滑下放并回正腕角至胸前搬运位，避免在 L3 层板上提前下压碰撞
-                        fb_high_clear_phase = "lower_tuck"
-                        fb_high_clear_start_s = now_s
+                        # 退离货架后再原地放到胸前搬运位，避免箱体在层板间上下移动
+                        fb_clear_phase = "tuck"
+                        fb_clear_start_s = now_s
                         assert gc.T_base_left_hold is not None and gc.T_base_right_hold is not None
-                        fb_high_tuck_bl0 = gc.T_base_left_hold.copy()
-                        fb_high_tuck_br0 = gc.T_base_right_hold.copy()
-                        base_status.reached = False
+                        fb_clear_l0 = gc.T_base_left_hold.copy()
+                        fb_clear_r0 = gc.T_base_right_hold.copy()
+                    base_status.reached = fb_clear_phase == "done" and (clear_rack_shift is None or base_status.reached)
                 if env.is_freebase and fsm.state == TaskState.RELEASE_RETREAT and fb_retreat_raise_active:
                     base_status.reached = False
                 if env.is_freebase and fsm.state == TaskState.RETURN_HOME and (
@@ -2500,7 +2162,31 @@ def run_episode(
                                         fused_p = perceive_filter.add(det_raw)
                                         if len(perceive_filter) >= 2 and fused_p is not None:
                                             inferred_loc = infer_rack_and_tier_from_detection(fused_p, cur_base, scene_cfg)
-                                            if (
+                                            front_yaw = float(inferred_loc.rack_facing_yaw)
+                                            if rack_searcher.is_scanning():
+                                                # 箱子两侧都能抓：去更快走到的那一侧
+                                                far_yaw = wrap_angle_rad(front_yaw + math.pi)
+                                                way = [
+                                                    _way_to_side(fused_p, inferred_loc.rack_pos, a, cur_base)
+                                                    for a in (front_yaw, far_yaw)
+                                                ]
+                                                front_yaw = far_yaw if way[1] < way[0] else front_yaw
+                                                front = rack_searcher.front_view(inferred_loc.rack_id, front_yaw).stand_pose
+                                                at_front = (
+                                                    math.hypot(front.x - cur_base.x, front.y - cur_base.y) <= 0.48
+                                                    and abs(wrap_angle_rad(front.yaw - cur_base.yaw)) <= math.radians(30.0)
+                                                )
+                                            if rack_searcher.is_scanning() and not at_front:
+                                                # 远处看只用来认货架和层数；走到正前方再精确测位置
+                                                rack_searcher.go_to_rack(
+                                                    inferred_loc.rack_id, front_yaw, float(fused_p.center_world[2])
+                                                )
+                                                perceive_filter.reset()
+                                                perceive_settled_since = None
+                                                fsm.state_enter_time_s = now_s
+                                                _go_to_current_viewpoint(cur_base, now_s)
+                                                det = None
+                                            elif (
                                                 fused_p.confidence < 0.88
                                                 and vp_now is not None
                                                 and inferred_loc.rack_id != vp_now.rack_id
@@ -2527,7 +2213,7 @@ def run_episode(
                                                 fsm.stand_planner.update_active_rack(_rack_xy_init, _rack_yaw_init)
                                                 if (
                                                     vp_now is not None
-                                                    and not _can_stand_here(fused_p, active_pick_tier, cur_base)
+                                                    and math.isinf(_way_to_side(fused_p, _rack_xy_init, _rack_yaw_init, cur_base))
                                                     and rack_searcher.view_from_other_side(inferred_loc.rack_id, _rack_yaw_init, box_seen=True)
                                                 ):
                                                     perceive_filter.reset()
@@ -2661,7 +2347,7 @@ def run_episode(
                                             text_lines=overlay_lines,
                                         )
             else:
-                if fb_approach_phase != "pre_recheck":
+                if fb_approach_phase != "raising":
                     perceive_settled_since = None
 
             if cmd.request_place_verify and not verify_done_sent:
@@ -2737,70 +2423,36 @@ def run_episode(
             fb_squat_depth_cmd = None
             fb_squat_extra_load_kg = 0.0
             fb_squat_com_bias_m = 0.0
-            fb_upright_balance = False
-            low_tier_prof = fsm.grasp_generator.tier_profiles.get("low", {})
-            low_squat_target_m = float(low_tier_prof.get("squat_depth_m", 0.165))
-            toe_in_rad_cfg = math.radians(float(fsm.grasp_generator.grasp_toe_in_deg))
-            high_tier_prof = fsm.grasp_generator.tier_profiles.get("high", {})
+            tier_prof = fsm.grasp_generator.tier_profiles[active_pick_tier]
+            squat_target_m = float(tier_prof.get("squat_depth_m", 0.0))
+            grasping = env.is_freebase and fsm.state in (TaskState.PRE_GRASP, TaskState.GRASP_CLOSE, TaskState.LIFT_BOX)
 
-            if env.is_freebase and fsm.state in (TaskState.CLEAR_RACK, TaskState.TRANSPORT) and fb_tuck_active:
-                if fb_tuck_bl0 is not None and fb_tuck_br0 is not None:
-                    s_tuck = quintic_interp(now_s - fb_tuck_start_s, fb_tuck_duration_s)
-                    fb_tuck_progress = s_tuck
-                    T_bl_upd = fb_tuck_bl0.copy()
-                    T_br_upd = fb_tuck_br0.copy()
-                    T_bl_upd[0, 3] += s_tuck * fb_tuck_dx
-                    T_br_upd[0, 3] += s_tuck * fb_tuck_dx
-                    T_bl_upd[1, 3] += s_tuck * fb_tuck_dy
-                    T_br_upd[1, 3] += s_tuck * fb_tuck_dy
-                    T_bl_upd[2, 3] += s_tuck * fb_tuck_dz
-                    T_br_upd[2, 3] += s_tuck * fb_tuck_dz
-                    gc.T_base_left_hold = T_bl_upd
-                    gc.T_base_right_hold = T_br_upd
-                    if s_tuck >= 1.0 - 1e-6:
-                        fb_tuck_active = False
-                        if freebase_nav is not None:
-                            freebase_nav.set_speed_caps(None, None)
-
-            # 下层退离后胸前抬升收正（CLEAR_RACK -> chest_raise）
-            if env.is_freebase and fsm.state == TaskState.CLEAR_RACK and fb_low_clear_phase == "chest_raise":
-                if fb_low_raise_bl0 is not None and fb_low_raise_br0 is not None:
-                    s_cr = quintic_interp(now_s - fb_low_clear_start_s, 1.20)
-                    p_rad_cr = math.radians(float(low_tier_prof.get("grasp_pitch_deg", 14.0)) * (1.0 - s_cr))
-                    Rl_cr = rot_z(-toe_in_rad_cfg) @ rot_y(p_rad_cr)
-                    Rr_cr = rot_z(toe_in_rad_cfg) @ rot_y(p_rad_cr)
-                    y_span_cr = 0.5 * float(fb_low_raise_bl0[1, 3] - fb_low_raise_br0[1, 3])
-                    y_tgt_cr = min(max(y_span_cr, 0.124), 0.128)
-                    p_l_tgt = np.array([0.26, y_tgt_cr, 0.15], dtype=np.float64)
-                    p_r_tgt = np.array([0.26, -y_tgt_cr, 0.15], dtype=np.float64)
-                    T_bl_cr = make_transform(Rl_cr, (1.0 - s_cr) * fb_low_raise_bl0[:3, 3] + s_cr * p_l_tgt)
-                    T_br_cr = make_transform(Rr_cr, (1.0 - s_cr) * fb_low_raise_br0[:3, 3] + s_cr * p_r_tgt)
-                    gc.T_base_left_hold = T_bl_cr
-                    gc.T_base_right_hold = T_br_cr
-                    if s_cr >= 1.0 - 1e-6:
-                        fb_low_clear_phase = "done"
-
-            # 上层退离后胸前平滑下放收正（CLEAR_RACK -> lower_tuck）
-            if env.is_freebase and fsm.state == TaskState.CLEAR_RACK and fb_high_clear_phase == "lower_tuck":
-                if fb_high_tuck_bl0 is not None and fb_high_tuck_br0 is not None:
-                    s_ht = quintic_interp(now_s - fb_high_clear_start_s, 1.25)
-                    y_span_ht = 0.5 * float(fb_high_tuck_bl0[1, 3] - fb_high_tuck_br0[1, 3])
-                    y_tgt_ht = min(max(y_span_ht, 0.126), 0.132)
-                    # 搬运位保持抓取时的腕角与手-箱相对位置，箱体水平且中心与中层搬运位一致
-                    x_ht = 0.278 + float(high_tier_prof["grasp_x_offset_m"])
-                    z_ht = 0.103 + float(high_tier_prof["grasp_z_offset_m"])
-                    R_ht_l, R_ht_r = fsm.grasp_generator.ee_rot_offsets_for_pitch(
-                        float(high_tier_prof["grasp_pitch_deg"]), high_tier_prof.get("grasp_toe_in_deg")
-                    )
-                    T_tuck_l = make_transform(R_ht_l, [x_ht, y_tgt_ht, z_ht])
-                    T_tuck_r = make_transform(R_ht_r, [x_ht, -y_tgt_ht, z_ht])
-                    # 从当前实际握持位姿连续过渡（机身与箱体不平行时，直接重置腕部朝向会造成阶跃并甩脱箱体）
-                    T_bl_ht = interpolate_pose(fb_high_tuck_bl0, T_tuck_l, s_ht)
-                    T_br_ht = interpolate_pose(fb_high_tuck_br0, T_tuck_r, s_ht)
-                    gc.T_base_left_hold = T_bl_ht
-                    gc.T_base_right_hold = T_br_ht
-                    if s_ht >= 1.0 - 1e-6:
-                        fb_high_clear_phase = "done"
+            # 退离货架后把箱体平滑放到胸前搬运位：腕角与手-箱相对位置保持抓取时的样子，箱体水平，三层箱体位置一致
+            if env.is_freebase and fsm.state == TaskState.CLEAR_RACK and fb_clear_phase == "tuck":
+                assert fb_clear_l0 is not None and fb_clear_r0 is not None
+                s_tk = quintic_interp(now_s - fb_clear_start_s, 1.25)
+                y_tk = min(max(0.5 * float(fb_clear_l0[1, 3] - fb_clear_r0[1, 3]), 0.126), 0.132)
+                x_tk = 0.278 + float(tier_prof["grasp_x_offset_m"])
+                z_tk = 0.103 + float(tier_prof["grasp_z_offset_m"])
+                R_tk_l, R_tk_r = fsm.grasp_generator.ee_rot_offsets_for_pitch(
+                    float(tier_prof["grasp_pitch_deg"]), tier_prof.get("grasp_toe_in_deg")
+                )
+                # 从当前实际握持位姿连续过渡（直接重置腕部朝向会造成阶跃并甩脱箱体）
+                gc.T_base_left_hold = interpolate_pose(fb_clear_l0, make_transform(R_tk_l, [x_tk, y_tk, z_tk]), s_tk)
+                gc.T_base_right_hold = interpolate_pose(fb_clear_r0, make_transform(R_tk_r, [x_tk, -y_tk, z_tk]), s_tk)
+                if s_tk >= 1.0 - 1e-6:
+                    fb_clear_phase = "done"
+                    still_near = [o for o in active_corridor_obstacles if not o.is_dynamic]
+                    if robot_outline.nearest_gap(cur_base, still_near, robot_outline.CARRYING) < robot_outline.HARD_CLEARANCE_M:
+                        # 这里离静止障碍太近，转不了身：沿货架方向挪到有空隙处
+                        clear_rack_shift = robot_outline.slide_until_clear(
+                            StandPose(cur_base.x, cur_base.y, _rack_yaw_init),
+                            still_near,
+                            robot_outline.CARRYING,
+                            (-math.sin(_rack_yaw_init), math.cos(_rack_yaw_init)),
+                            robot_outline.PLAN_CLEARANCE_M,
+                        )
+                        last_waypoint = None
 
             traj_finished = False
             ik_converged = True
@@ -2810,122 +2462,48 @@ def run_episode(
             if env.is_freebase and fsm.state in (TaskState.RETURN_HOME, TaskState.SAFE_POSTURE):
                 Tl_ref, Tr_ref = None, None
                 traj_finished = True
-            elif env.is_freebase and fsm.state == TaskState.CLEAR_RACK and fb_high_clear_phase == "pull_in":
-                # 上层离架前双脚不动，先把箱体收到胸前高位（箱体移出层板前缘、箱底仍高于层板）：
-                # 箱体离机身过远时 AMP-RL 会为平衡前伸重心而向前漂移，无法后退
-                assert fb_low_pull_tl0 is not None and fb_low_pull_tr0 is not None
-                assert fb_low_pull_tl1 is not None and fb_low_pull_tr1 is not None
-                s_hpi = quintic_interp(now_s - fb_high_clear_start_s, float(high_tier_prof.get("pull_in_duration_s", 1.6)))
-                fb_squat_depth_cmd = 0.0
-                fb_upright_balance = True
+            elif env.is_freebase and fsm.state == TaskState.CLEAR_RACK and fb_clear_phase in ("pull_in", "stand_up"):
+                # 离架前双脚不动，先把箱体收到身前（箱体离机身过远时步行策略会为平衡而向前漂移，无法后退）；
+                # 蹲着的层再边起身边抬高一点，高度始终低于上方层板
+                assert fb_clear_l0 is not None and fb_clear_r0 is not None and fb_clear_l1 is not None and fb_clear_r1 is not None
+                s_cl = quintic_interp(now_s - fb_clear_start_s, fb_clear_dur_s)
                 fb_squat_extra_load_kg = 1.0
-                fb_squat_com_bias_m = fb_high_reach_bias_m * (1.0 - s_hpi)
-                Tl_ref = interpolate_pose(fb_low_pull_tl0, fb_low_pull_tl1, s_hpi)
-                Tr_ref = interpolate_pose(fb_low_pull_tr0, fb_low_pull_tr1, s_hpi)
-                traj_finished = False
-                if s_hpi >= 1.0 - 1e-6:
-                    gc.latch_hold_poses(rstate["T_world_base"], fb_low_pull_tl1, fb_low_pull_tr1)
-                    fb_high_clear_phase = "walk_back"
-                    fb_high_walk_back_start_s = now_s
-                    fb_squat_depth_cmd = None
-                    last_waypoint = None
-            elif env.is_freebase and fsm.state == TaskState.CLEAR_RACK and fb_low_clear_phase == "pull_out":
-                assert fb_low_pull_tl0 is not None and fb_low_pull_tr0 is not None
-                assert fb_low_pull_tl1 is not None and fb_low_pull_tr1 is not None
-                s_po = quintic_interp(now_s - fb_low_clear_start_s, 1.10)
-                fb_squat_depth_cmd = low_squat_target_m
-                fb_squat_extra_load_kg = 1.0
-                fb_squat_com_bias_m = 0.020
-                Tl_ref = fb_low_pull_tl1.copy()
-                Tr_ref = fb_low_pull_tr1.copy()
-                Tl_ref[:3, 3] = (1.0 - s_po) * fb_low_pull_tl0[:3, 3] + s_po * fb_low_pull_tl1[:3, 3]
-                Tr_ref[:3, 3] = (1.0 - s_po) * fb_low_pull_tr0[:3, 3] + s_po * fb_low_pull_tr1[:3, 3]
-                traj_finished = False
-                if s_po >= 1.0 - 1e-6:
-                    fb_low_clear_phase = "stand_up"
-                    fb_low_clear_start_s = now_s
-                    # 起身瞬间无阶跃地将末端位姿锁存在机器人 base 局部系，随起身髋部自然微移同步平稳拉出箱体
-                    T_bw_po = np.linalg.inv(rstate["T_world_base"])
-                    fb_low_stand_tl1 = T_bw_po @ fb_low_pull_tl1
-                    fb_low_stand_tr1 = T_bw_po @ fb_low_pull_tr1
-            elif env.is_freebase and fsm.state == TaskState.CLEAR_RACK and fb_low_clear_phase == "stand_up":
-                assert fb_low_pull_tl1 is not None and fb_low_pull_tr1 is not None
-                assert fb_low_stand_tl1 is not None and fb_low_stand_tr1 is not None
-                s_su = quintic_interp(now_s - fb_low_clear_start_s, 1.40)
-                fb_squat_depth_cmd = low_squat_target_m * (1.0 - s_su)
-                fb_squat_extra_load_kg = 1.0
-                fb_squat_com_bias_m = -0.045 * s_su
-                Tl_ref = rstate["T_world_base"] @ fb_low_stand_tl1
-                Tr_ref = rstate["T_world_base"] @ fb_low_stand_tr1
-                # 世界系 Z 严格钳位在中层隔板底面 (0.796 m) 下方（留足拇指指尖余量，防起身时勾挂 L2 底面）
-                z_cap_l = min(float(fb_low_pull_tl1[2, 3]) + 0.015 * s_su, 0.715)
-                z_cap_r = min(float(fb_low_pull_tr1[2, 3]) + 0.015 * s_su, 0.715)
-                Tl_ref[2, 3] = min(float(Tl_ref[2, 3]), z_cap_l)
-                Tr_ref[2, 3] = min(float(Tr_ref[2, 3]), z_cap_r)
-                traj_finished = False
-                if s_su >= 1.0 - 1e-6:
-                    gc.latch_hold_poses(rstate["T_world_base"], Tl_ref, Tr_ref)
-                    fb_low_clear_phase = "walk_back"
-                    fb_squat_depth_cmd = None
-                    last_waypoint = None
-            elif env.is_freebase and fsm.state == TaskState.PRE_GRASP and active_pick_tier == "low" and fb_low_pre_phase == "settle":
-                # 仅在进入下蹲瞬间双足未落稳或仍有残余速度时短暂由 AMP-RL 原地驻稳，待静止后切入 500 Hz 深蹲
-                fb_squat_depth_cmd = None
+                fb_squat_depth_cmd = squat_target_m * ((1.0 - s_cl) if fb_clear_phase == "stand_up" else 1.0)
+                fb_squat_com_bias_m = fb_reach_bias_m * (1.0 - s_cl) if fb_clear_phase == "pull_in" else 0.0
+                # 终点跟着机身走：重心调整和起身时骨盆会前后移动几厘米，手钉在原地会把手臂拉直
+                T_ground_base = make_transform(rot_z(cur_base.yaw), [cur_base.x, cur_base.y, 0.0])
+                Tl_ref = interpolate_pose(fb_clear_l0, T_ground_base @ fb_clear_l1, s_cl)
+                Tr_ref = interpolate_pose(fb_clear_r0, T_ground_base @ fb_clear_r1, s_cl)
+                if s_cl >= 1.0 - 1e-6:
+                    if fb_clear_phase == "pull_in" and squat_target_m > 0.0:
+                        fb_clear_phase, fb_clear_dur_s = "stand_up", 1.40
+                        fb_clear_l0, fb_clear_r0 = Tl_ref.copy(), Tr_ref.copy()
+                        fb_clear_l1[2, 3] += float(tier_prof["stand_up_rise_m"])
+                        fb_clear_r1[2, 3] += float(tier_prof["stand_up_rise_m"])
+                    else:
+                        gc.latch_hold_poses(rstate["T_world_base"], Tl_ref, Tr_ref)
+                        fb_clear_phase = "walk_back"
+                        fb_squat_depth_cmd = None
+                        last_waypoint = None
+                    fb_clear_start_s = now_s
+            elif env.is_freebase and fsm.state == TaskState.PRE_GRASP and fb_grasp_phase == "settle":
+                # 双脚未落稳或仍有残余速度时短暂原地驻稳，静止后再蹲
                 Tl_ref, Tr_ref = None, None
-                traj_finished = False
-                settle_elapsed_sq = now_s - fb_low_pre_start_s
-                feet_flat_sq = (
+                feet_flat = (
                     float(rstate["l_foot_sole_pos"][2]) < 0.012
                     and float(rstate["r_foot_sole_pos"][2]) < 0.012
                     and base_tilt_deg < 4.5
                     and math.hypot(body_vx_now, body_vy_now) < 0.08
                 )
-                if (settle_elapsed_sq >= 0.35 and feet_flat_sq) or settle_elapsed_sq >= 1.05:
-                    fb_low_pre_phase = "squat_down"
-                    fb_low_pre_start_s = now_s
-            elif env.is_freebase and fsm.state == TaskState.PRE_GRASP and active_pick_tier == "low" and fb_low_pre_phase == "squat_down":
-                s_sq = quintic_interp(now_s - fb_low_pre_start_s, 1.20)
-                fb_squat_depth_cmd = low_squat_target_m * s_sq
-                fb_squat_com_bias_m = 0.0
+                if feet_flat or now_s - fb_grasp_start_s >= 1.05:
+                    fb_grasp_phase = "squat_down" if squat_target_m > 0.0 else "reach"
+                    fb_grasp_start_s = now_s
+            elif env.is_freebase and fsm.state == TaskState.PRE_GRASP and fb_grasp_phase == "squat_down":
                 Tl_ref, Tr_ref = None, None
-                traj_finished = False
-                if (now_s - fb_low_pre_start_s) >= 1.40:
-                    fb_low_pre_phase = "waypoint"
-                    fb_low_pre_start_s = now_s
-                    assert cmd.arm_targets is not None
-                    fb_low_way_tl = cmd.arm_targets.T_frame_left.copy()
-                    fb_low_way_tr = cmd.arm_targets.T_frame_right.copy()
-                    fb_low_way_tl[:3, 3] = fb_low_way_tl[:3, 3] - 0.19 * rack_fwd
-                    fb_low_way_tr[:3, 3] = fb_low_way_tr[:3, 3] - 0.19 * rack_fwd
-                    fb_low_way_tl[2, 3] = max(float(fb_low_way_tl[2, 3]) + 0.04, 0.64)
-                    fb_low_way_tr[2, 3] = max(float(fb_low_way_tr[2, 3]) + 0.04, 0.64)
-                    active_traj = DualArmTrajectory(
-                        T_left_start=rstate["T_world_ee_left"].copy(),
-                        T_right_start=rstate["T_world_ee_right"].copy(),
-                        T_left_end=fb_low_way_tl,
-                        T_right_end=fb_low_way_tr,
-                        start_time_s=now_s,
-                        duration_s=0.60,
-                        profile="quintic",
-                    )
-            elif env.is_freebase and fsm.state == TaskState.PRE_GRASP and active_pick_tier == "low" and fb_low_pre_phase == "waypoint":
-                fb_squat_depth_cmd = low_squat_target_m
-                fb_squat_com_bias_m = 0.024 * quintic_interp(now_s - fb_low_pre_start_s, 0.60)
-                assert active_traj is not None and cmd.arm_targets is not None
-                assert fb_low_way_tl is not None and fb_low_way_tr is not None
-                Tl_ref, Tr_ref, way_done = active_traj.sample(now_s)
-                traj_finished = False
-                if way_done:
-                    fb_low_pre_phase = "pre_grasp"
-                    active_traj = DualArmTrajectory(
-                        T_left_start=fb_low_way_tl,
-                        T_right_start=fb_low_way_tr,
-                        T_left_end=cmd.arm_targets.T_frame_left,
-                        T_right_end=cmd.arm_targets.T_frame_right,
-                        start_time_s=now_s,
-                        duration_s=0.85,
-                        profile="quintic",
-                    )
+                fb_squat_depth_cmd = squat_target_m * quintic_interp(now_s - fb_grasp_start_s, 1.20)
+                if now_s - fb_grasp_start_s >= 1.40:
+                    fb_grasp_phase = "reach"
+                    fb_grasp_start_s = now_s
             elif cmd.hold_mode and gc.T_base_left_hold is not None and gc.T_base_right_hold is not None:
                 Tl_ref, Tr_ref = gc.compute_hold_targets(rstate["T_world_base"])
                 traj_finished = True
@@ -2933,31 +2511,17 @@ def run_episode(
                 Tl_ref, Tr_ref = gc.compute_hold_targets(rstate["T_world_base"])
                 traj_finished = True
             elif cmd.arm_targets is not None:
-                if env.is_freebase and active_pick_tier == "low" and fsm.state in (
-                    TaskState.PRE_GRASP,
-                    TaskState.GRASP_CLOSE,
-                    TaskState.LIFT_BOX,
-                ):
-                    fb_squat_depth_cmd = low_squat_target_m
-                    fb_squat_com_bias_m = 0.024
-                    if fsm.state == TaskState.LIFT_BOX:
-                        fb_squat_extra_load_kg = 1.0 * quintic_interp(now_s - fsm.state_enter_time_s, max(cmd.arm_targets.duration_s, 0.5))
-                elif env.is_freebase and active_pick_tier == "high" and fsm.state in (
-                    TaskState.PRE_GRASP,
-                    TaskState.GRASP_CLOSE,
-                    TaskState.LIFT_BOX,
-                ):
-                    fb_squat_depth_cmd = 0.0
-                    fb_upright_balance = True
-                    fb_squat_com_bias_m = fb_high_reach_bias_m
+                if grasping:
+                    fb_squat_depth_cmd = squat_target_m
                     if fsm.state == TaskState.PRE_GRASP:
-                        if last_state != fsm.state:
-                            # 双脚停下后不再挪步：按视觉箱位与机身的实际前向距离小幅前移/后移重心，
-                            # 补偿步行到位误差，使双肩到箱体的距离落在“前臂不碰层板且肘部不伸直”的窗口内
+                        if active_traj is None:
+                            # 双脚停下后不再挪步：按视觉箱位与机身的实际前向距离小幅前移/后移重心，补偿步行到位误差
                             assert fsm.latest_detection is not None
-                            fb_high_reach_bias_m = _high_reach_com_bias(fsm.latest_detection, cur_base, high_tier_prof)
-                        fb_squat_com_bias_m = fb_high_reach_bias_m * quintic_interp(now_s - fsm.state_enter_time_s, 0.8)
-                    elif fsm.state == TaskState.LIFT_BOX:
+                            fb_reach_bias_m = _stance_com_bias(fsm.latest_detection, cur_base, tier_prof)
+                        fb_squat_com_bias_m = fb_reach_bias_m * quintic_interp(now_s - fb_grasp_start_s, 0.8)
+                    else:
+                        fb_squat_com_bias_m = fb_reach_bias_m
+                    if fsm.state == TaskState.LIFT_BOX:
                         fb_squat_extra_load_kg = 1.0 * quintic_interp(now_s - fsm.state_enter_time_s, max(cmd.arm_targets.duration_s, 0.5))
                 if last_state != fsm.state or active_traj is None:
                     if last_traj_arm_ref is not None and fsm.state in (
@@ -2972,12 +2536,12 @@ def run_episode(
                     else:
                         Tl_start = rstate["T_world_ee_left"].copy()
                         Tr_start = rstate["T_world_ee_right"].copy()
-                    traj_dur = 1.30 if (env.is_freebase and active_pick_tier == "low" and fsm.state == TaskState.LIFT_BOX) else cmd.arm_targets.duration_s
+                    traj_dur = cmd.arm_targets.duration_s
                     first_targets = cmd.arm_targets
-                    fb_high_waypoint_active = (
+                    fb_waypoint_active = (
                         env.is_freebase and fsm.state == TaskState.PRE_GRASP and fsm.pre_grasp_waypoint is not None
                     )
-                    if fb_high_waypoint_active:
+                    if fb_waypoint_active:
                         first_targets = fsm.pre_grasp_waypoint
                         traj_dur = first_targets.duration_s
                     active_traj = DualArmTrajectory(
@@ -3000,9 +2564,9 @@ def run_episode(
                     traj_finished = False
                 else:
                     Tl_ref, Tr_ref, traj_finished = active_traj.sample(now_s)
-                    if fb_high_waypoint_active and traj_finished:
+                    if fb_waypoint_active and traj_finished:
                         # 已在箱体近侧张开到位，继续沿箱体前向伸入预抱位
-                        fb_high_waypoint_active = False
+                        fb_waypoint_active = False
                         traj_finished = False
                         active_traj = DualArmTrajectory(
                             T_left_start=Tl_ref,
@@ -3029,8 +2593,8 @@ def run_episode(
                 ext_arm_q_14 = _freebase_ready_q_for_tier(active_pick_tier, fsm.grasp_generator.tier_profiles).copy()
                 last_ik_q_left = ext_arm_q_14[:7].copy()
                 last_ik_q_right = ext_arm_q_14[7:].copy()
-            elif env.is_freebase and fsm.state == TaskState.PRE_GRASP and active_pick_tier == "low" and (fb_low_pre_phase in ("settle", "squat_down") or Tl_ref is None):
-                ext_arm_q_14 = _FREEBASE_Q_READY_LOW_14.copy()
+            elif env.is_freebase and fsm.state == TaskState.PRE_GRASP and Tl_ref is None:
+                ext_arm_q_14 = _freebase_ready_q_for_tier(active_pick_tier, fsm.grasp_generator.tier_profiles).copy()
                 last_ik_q_left = ext_arm_q_14[:7].copy()
                 last_ik_q_right = ext_arm_q_14[7:].copy()
             elif env.is_freebase and fsm.state == TaskState.RELEASE_RETREAT and fsm._release_arms_done:
@@ -3071,9 +2635,8 @@ def run_episode(
                 )
                 ik_converged = ik_res.converged or (
                     env.is_freebase
-                    and active_pick_tier == "low"
                     and fsm.state == TaskState.PRE_GRASP
-                    and max(ik_res.left_pos_err_m, ik_res.right_pos_err_m) <= 0.025
+                    and max(ik_res.left_pos_err_m, ik_res.right_pos_err_m) <= rack_checker.max_ik_error_m
                 )
                 l_err = ik_res.left_pos_err_m
                 r_err = ik_res.right_pos_err_m
@@ -3181,23 +2744,17 @@ def run_episode(
                 last_release_hold_latched = False
                 if prev_state == TaskState.APPROACH_RACK:
                     fb_approach_phase = "idle"
-                    fb_high_raise_ready = False
-                    fb_high_final_realign = False
-                    fb_raise_misaligned = True
                     if freebase_nav is not None:
                         freebase_nav.set_speed_caps(None, None)
                 if prev_state == TaskState.CLEAR_RACK:
-                    fb_tuck_active = False
-                    fb_tuck_contact_ok_since_s = None
-                    fb_low_clear_phase = "idle"
-                    fb_high_clear_phase = "idle"
+                    fb_clear_phase = "idle"
+                    clear_rack_goal = clear_rack_shift = None
                     if freebase_nav is not None:
                         freebase_nav.set_speed_caps(None, None)
                 if prev_state == TaskState.PRE_GRASP:
-                    fb_low_pre_phase = "idle"
+                    fb_grasp_phase = "idle"
                 if prev_state == TaskState.RELEASE_RETREAT:
                     fb_retreat_raise_active = False
-                    fb_retreat_target_override = None
                     fb_release_clear_since_s = None
                     fb_release_lifted = False
                     if freebase_nav is not None:
@@ -3215,84 +2772,36 @@ def run_episode(
                     pre_perceive_start_s = now_s
                 if fsm.state == TaskState.APPROACH_RACK:
                     pre_dock_recheck_done = False
-                    fb_approach_near_since_s = None
-                    fb_approach_relaxed = False
                 if fsm.state == TaskState.RECHECK:
                     recheck_filter.reset()
                 if env.is_freebase and fsm.state == TaskState.PRE_GRASP:
                     last_ik_q_left = rstate["q_left_arm"].copy()
                     last_ik_q_right = rstate["q_right_arm"].copy()
-                    if active_pick_tier == "low":
-                        already_flat_still = (
-                            float(rstate["l_foot_sole_pos"][2]) < 0.012
-                            and float(rstate["r_foot_sole_pos"][2]) < 0.012
-                            and base_tilt_deg < 4.5
-                            and math.hypot(body_vx_now, body_vy_now) < 0.08
-                        )
-                        exit_dist_m = (
-                            math.hypot(cur_base.x - fsm.active_rack_stand.x, cur_base.y - fsm.active_rack_stand.y)
-                            if fsm.active_rack_stand is not None
-                            else 0.0
-                        )
-                        need_low_settle = fb_approach_relaxed and (
-                            (not already_flat_still)
-                            or exit_dist_m > 0.038
-                            or (pre_dock_recheck_det is None)
-                        )
-                        fb_low_pre_phase = "settle" if need_low_settle else "squat_down"
-                        fb_low_pre_start_s = now_s
-                    else:
-                        fb_low_pre_phase = "idle"
+                    fb_grasp_phase = "settle"
+                    fb_grasp_start_s = now_s
                 if fsm.state == TaskState.CLEAR_RACK and last_traj_arm_ref is not None:
                     gc.latch_hold_poses(rstate["T_world_base"], last_traj_arm_ref[0], last_traj_arm_ref[1])
                     if env.is_freebase:
-                        if active_pick_tier == "low":
-                            # 下层深蹲离架：先保持下蹲将箱体水平拉出 0.13 m（避开下蹲膝盖与中层底板），再起身、退离货架、最后抬升至胸前
-                            fb_tuck_active = False
-                            fb_low_clear_phase = "pull_out"
-                            fb_low_clear_start_s = now_s
-                            fb_low_pull_tl0 = last_traj_arm_ref[0].copy()
-                            fb_low_pull_tr0 = last_traj_arm_ref[1].copy()
-                            fb_low_pull_tl1 = fb_low_pull_tl0.copy()
-                            fb_low_pull_tr1 = fb_low_pull_tr0.copy()
-                            rack_lat_vec = np.array([-rack_fwd[1], rack_fwd[0], 0.0], dtype=np.float64)
-                            fb_low_pull_tl1[:3, 3] = fb_low_pull_tl1[:3, 3] - 0.13 * rack_fwd - 0.012 * rack_lat_vec - np.array([0.0, 0.0, 0.010])
-                            fb_low_pull_tr1[:3, 3] = fb_low_pull_tr1[:3, 3] - 0.13 * rack_fwd + 0.012 * rack_lat_vec - np.array([0.0, 0.0, 0.010])
-                            last_waypoint = None
-                        elif active_pick_tier == "high":
-                            # 上层离架：先在机身系收到胸前高位（腕部加大上仰、箱底高于层板），再由 AMP-RL 后退并下放至标准搬运位
-                            fb_tuck_active = False
-                            fb_high_clear_phase = "pull_in"
-                            fb_high_clear_start_s = now_s
-                            fb_low_pull_tl0 = last_traj_arm_ref[0].copy()
-                            fb_low_pull_tr0 = last_traj_arm_ref[1].copy()
-                            T_ground_base = make_transform(rot_z(cur_base.yaw), [cur_base.x, cur_base.y, 0.0])
-                            pull_x_m = float(high_tier_prof.get("pull_in_base_x_m", 0.25))
-                            pull_z_m = 0.5 * float(fb_low_pull_tl0[2, 3] + fb_low_pull_tr0[2, 3]) - float(
-                                high_tier_prof.get("pull_in_drop_m", 0.088)
-                            )
-                            pull_half_y_m = 0.5 * float(np.linalg.norm(fb_low_pull_tl0[:3, 3] - fb_low_pull_tr0[:3, 3]))
-                            R_pull_l, R_pull_r = fsm.grasp_generator.ee_rot_offsets_for_pitch(
-                                float(high_tier_prof.get("pull_in_pitch_deg", -42.0)),
-                                high_tier_prof.get("grasp_toe_in_deg"),
-                            )
-                            fb_low_pull_tl1 = T_ground_base @ make_transform(R_pull_l, [pull_x_m, pull_half_y_m, pull_z_m])
-                            fb_low_pull_tr1 = T_ground_base @ make_transform(R_pull_r, [pull_x_m, -pull_half_y_m, pull_z_m])
-                            last_waypoint = None
-                        else:
-                            fb_tuck_active = True
-                            fb_tuck_start_s = now_s
-                            fb_tuck_progress = 0.0
-                            fb_tuck_contact_ok_since_s = None
-                            assert gc.T_base_left_hold is not None and gc.T_base_right_hold is not None
-                            fb_tuck_bl0 = gc.T_base_left_hold.copy()
-                            fb_tuck_br0 = gc.T_base_right_hold.copy()
-                            cur_xl = 0.5 * float(fb_tuck_bl0[0, 3] + fb_tuck_br0[0, 3])
-                            cur_yl = 0.5 * float(fb_tuck_bl0[1, 3] + fb_tuck_br0[1, 3])
-                            fb_tuck_dx = 0.25 - cur_xl
-                            fb_tuck_dy = -cur_yl
-                            fb_tuck_dz = -0.020
-                            last_waypoint = None
+                        # 收到身前：手在机身前 0.25 m、左右对称（机身地面投影系，高度为离地高度）
+                        fb_clear_phase = "pull_in"
+                        fb_clear_start_s = now_s
+                        fb_clear_l0, fb_clear_r0 = last_traj_arm_ref[0].copy(), last_traj_arm_ref[1].copy()
+                        clear_prof = fsm.grasp_generator.tier_profiles[active_pick_tier]
+                        pull_z_m = 0.5 * float(fb_clear_l0[2, 3] + fb_clear_r0[2, 3]) - float(clear_prof.get("pull_in_drop_m", 0.020))
+                        pull_half_y_m = 0.5 * float(np.linalg.norm(fb_clear_l0[:3, 3] - fb_clear_r0[:3, 3]))
+                        R_pull_l, R_pull_r = fsm.grasp_generator.ee_rot_offsets_for_pitch(
+                            float(clear_prof.get("pull_in_pitch_deg", clear_prof["grasp_pitch_deg"])),
+                            clear_prof.get("grasp_toe_in_deg"),
+                        )
+                        fb_clear_l1 = make_transform(R_pull_l, [0.25, pull_half_y_m, pull_z_m])
+                        fb_clear_r1 = make_transform(R_pull_r, [0.25, -pull_half_y_m, pull_z_m])
+                        # 手移动越远用时越长（平均 0.18 m/s）
+                        hands_fwd_m = float(
+                            (0.5 * (fb_clear_l0[:2, 3] + fb_clear_r0[:2, 3]) - np.array([cur_base.x, cur_base.y]))
+                            @ np.array([math.cos(cur_base.yaw), math.sin(cur_base.yaw)])
+                        )
+                        fb_clear_dur_s = max(1.0, (hands_fwd_m - 0.25) / 0.18)
+                        last_waypoint = None
                 elif fsm.state == TaskState.CLEAR_RACK and env.is_freebase and fsm.active_rack_stand is not None:
                     # 身后没有障碍时多退一段再转身，给持箱转身的侧漂留出空间
                     behind_obs = [o for o in active_corridor_obstacles if not o.is_dynamic]
@@ -3406,35 +2915,6 @@ def run_episode(
                     fb_retreat_q_start = np.concatenate(
                         [rstate["q_left_arm"], rstate["q_right_arm"]]
                     ).astype(np.float64)
-                    # 在抬臂启动瞬间预先规划静态障碍垂臂安全撤退位，供 70% 重叠直退直接使用（纯激光雷达输入）
-                    fb_retreat_target_override = None
-                    static_corridor_obs = [o for o in active_corridor_obstacles if not o.is_dynamic]
-                    ret_nom = fsm.get_command().base_target
-                    if arm_sweep_checker is not None and static_corridor_obs and ret_nom is not None:
-                        nom_sweep = arm_sweep_checker.check_arm_fade_trajectory(
-                            base_pose=ret_nom,
-                            base_z=base_h_m,
-                            q_arm_start_14=_FREEBASE_Q_RETREAT_14,
-                            obstacles=static_corridor_obs,
-                            duration_s=0.45,
-                            tracking_margin_m=avoid_cfg.arm_sweep_tracking_margin_m,
-                            required_margin_m=avoid_cfg.arm_sweep_margin_m,
-                            base_qpos_template=env.data.qpos,
-                        )
-                        if not nom_sweep.safe:
-                            safe_ret = arm_sweep_checker.find_safe_arm_fade_pose(
-                                base_pose=ret_nom,
-                                base_z=base_h_m,
-                                q_arm_start_14=_FREEBASE_Q_RETREAT_14,
-                                obstacles=static_corridor_obs,
-                                static_rects=avoid_static_rects,
-                                duration_s=0.45,
-                                tracking_margin_m=avoid_cfg.arm_sweep_tracking_margin_m,
-                                required_margin_m=avoid_cfg.arm_sweep_margin_m,
-                                base_qpos_template=env.data.qpos,
-                            )
-                            if safe_ret is not None:
-                                fb_retreat_target_override = safe_ret
                     last_waypoint = None
                     last_release_hold_latched = True
                 elif last_traj_arm_ref is not None:
@@ -3443,7 +2923,9 @@ def run_episode(
 
             # 8. 离线评测轨迹与视频帧采集
             gt_step = env.get_ground_truth_for_eval()
-            if prev_state == TaskState.LIFT_BOX:
+            if prev_state == TaskState.LIFT_BOX or (
+                prev_state == TaskState.CLEAR_RACK and fb_clear_phase in ("pull_in", "stand_up")
+            ):
                 offline_lift_heights.append(float(gt_step["lift_height_m"]))
             if fsm.state in (TaskState.CLEAR_RACK, TaskState.TRANSPORT):
                 bz = float(gt_step["center_world"][2])
@@ -3561,7 +3043,6 @@ def run_episode(
                     squat_depth_m=fb_squat_depth_cmd,
                     extra_load_mass_kg=fb_squat_extra_load_kg,
                     com_fwd_bias_m=fb_squat_com_bias_m,
-                    upright_balance=fb_upright_balance,
                 )
                 arm_rack_n = env.pop_arm_rack_contact_max_n()
                 if arm_rack_n > 0.0:
@@ -3742,16 +3223,7 @@ def run_episode(
             "return_net_yaw_deg": ret_net_yaw_deg,
             "return_cum_abs_yaw_deg": ret_cum_yaw_deg,
             "brake_trigger_count": int(freebase_nav.brake_trigger_count) if freebase_nav is not None else 0,
-            "approach_raise_walk_ticks": int(fb_approach_raise_walk_ticks),
             "retreat_overlap_ticks": int(fb_retreat_overlap_ticks),
-            "tuck_overlap_ticks": int(fb_tuck_overlap_ticks),
-            "tuck_completed": bool(
-                (not fb_tuck_active and fb_tuck_progress >= 1.0 - 1e-6)
-                or (active_pick_tier == "low" and TaskState.TRANSPORT in fsm.visited_states)
-                or (active_pick_tier == "high" and TaskState.TRANSPORT in fsm.visited_states)
-            )
-            if env.is_freebase
-            else True,
             "place_gt_inside": box_inside_gt,
             "place_gt_oob_m": round(box_oob_gt, 5),
             "place_gt_tilt_deg": round(float(gt_final["tilt_deg"]), 3),

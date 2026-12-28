@@ -15,6 +15,7 @@ perception:
 
 planning:
   stand_dist_range_m: [0.39, 0.43]
+  stand_yaw_follow: 0.35            # 机身只跟随箱体转角的 35%，两侧手臂都离立柱远一些
   pre_grasp_offset_m: 0.10
   palm_contact_offset_m: 0.005
   grasp_squeeze_m: 0.038
@@ -26,23 +27,37 @@ planning:
   lift_verify_range_m: [0.080, 0.16]
   lift_max_ik_error_m: 0.030        # 抬箱结束时 IK 误差超过该值不放行离架
   tier_grasp_profiles:
+    # 三层共用同一套抓取流程，差别只在下面这些数。站距与抓法按机器人真实外形逐项算过：
+    # 停偏、箱子偏移与转角同时存在时，手臂、手、躯干和腿都不碰货架，且双手够得到
     low:
-      grasp_pitch_deg: 14.0
-      grasp_x_offset_m: -0.002
-      grasp_z_offset_m: 0.068
-      pre_grasp_offset_m: 0.062
+      # 蹲到底时肘部仍高于中层板，小臂只能斜着伸入：抓箱体靠外一侧并压低手腕，小臂才从板下通过
+      grasp_pitch_deg: 33.0
+      grasp_x_offset_m: -0.100
+      grasp_z_offset_m: 0.045
+      pre_grasp_offset_m: 0.045
+      pre_grasp_retract_m: 0.120
       grasp_squeeze_m: 0.056
-      lift_height_m: 0.128
-      place_x_comp_m: -0.040           # 下层箱体在手中后仰约 15°，落平时中心会前移，落点相应提前
-      stand_dist_range_m: [0.455, 0.480]
-      squat_depth_m: 0.165
+      lift_height_m: 0.075              # 上方就是中层板，只抬离底板，拉出并起身后再抬高
+      lift_verify_min_m: 0.035          # 受力后手会下沉约 1.5 cm
+      place_pitch_deg: 25.0
+      lift_back_m: 0.050
+      lift_min_box_dist_m: 0.320
+      stand_dist_range_m: [0.45, 0.47]
+      squat_depth_m: 0.180
+      stance_com_bias_range_m: [0.024, 0.024]
+      pull_in_drop_m: 0.010
+      stand_up_rise_m: 0.045            # 起身时手跟着抬高这么多：再低手臂够不到，再高会顶中层板
     mid:
       grasp_pitch_deg: 0.0
       grasp_x_offset_m: -0.028
       grasp_z_offset_m: 0.072
+      pre_grasp_offset_m: 0.045
+      pre_grasp_retract_m: 0.120
       grasp_squeeze_m: 0.038
-      lift_height_m: 0.145
-      stand_dist_range_m: [0.39, 0.43]
+      lift_height_m: 0.120              # 实际约抬 10 cm；再高手会顶到上层板
+      lift_back_m: 0.050
+      lift_min_box_dist_m: 0.420
+      stand_dist_range_m: [0.51, 0.53]
       squat_depth_m: 0.0
     high:
       # 上层：站得更远、手更高，前臂从层板前缘上方越过再下探（原姿态前臂先撞层板，把机身顶偏后掉箱）
@@ -57,28 +72,25 @@ planning:
       lift_back_m: 0.050                # 抬箱同时后收，避免高位伸臂时肘部伸直
       lift_min_box_dist_m: 0.550        # 后收后双手与机身前向距离不小于该值
       stand_dist_range_m: [0.635, 0.655]
-      stand_yaw_follow: 0.35            # 机身只跟随箱体转角的 35%
       reach_x_max_m: 0.70
       squat_depth_m: 0.0
       ready_arm_q_left: [0.19, 0.44, -0.30, -2.48, 0.0, 0.0, 0.0]   # 右臂镜像
       # 双脚停下后按视觉箱距前后移动重心，补偿步行到位误差
       stance_box_dist_ref_m: 0.610
       stance_com_bias_range_m: [-0.015, 0.045]
-      # 离架前先原地收到胸前高位（机身系手部位姿），再后退
-      pull_in_base_x_m: 0.25
+      # 离架前先原地收到胸前高位，再后退
       pull_in_drop_m: 0.098
       pull_in_pitch_deg: -42.0
-      pull_in_duration_s: 2.0
       place_pitch_deg: -20.0
       place_x_comp_m: 0.012
-      # 抓取前用自身运动学 + 已知货架几何预演手臂路径，不合格则调整站距重新靠架
-      pre_grasp_check:
-        min_clearance_m: 0.010
-        max_ik_error_m: 0.020
-        reach_back_m: 0.02
-        stand_correction_m: 0.03
-        hands_fwd_ref_m: 0.56           # IK 不可达时，双手前向距离小于该值判为站得过近，否则过远
-  place_hover_height_m: 0.15
+  # 伸手前预演“伸手 -> 合拢 -> 抬箱”（下层按蹲下后的姿态），全身任何部位离货架太近就调整站距重新靠架
+  pre_grasp_check:
+    min_clearance_m: 0.008
+    max_ik_error_m: 0.025
+    reach_back_m: 0.02
+    lift_sway_m: 0.045
+    stand_correction_m: 0.03
+  place_hover_height_m: 0.10
   release_retreat_offset_m: 0.12
   place_settle_wait_s: 1.0
   place_max_tilt_deg: 10.0
@@ -162,6 +174,7 @@ control:
   assistance_mode: "none"
   weld_eq_name: "box_grasp_weld"
   dls_lambda: 0.05
+  ik_posture_gain: 0.05             # 手臂多余自由度回正的快慢
   ik_rot_weight: 0.5
   ik_max_iters: 48
   ik_step_clip_rad: 0.06
@@ -183,7 +196,6 @@ avoidance:
   arm_sweep_margin_m: 0.050
   arm_sweep_tracking_margin_m: 0.020
   dynamic_hard_margin_m: 0.080
-  release_retreat_lateral_tol_m: 0.10
   eval_interval_ticks: 4
   rollout_substeps: 3
   tau_v_carrying_s: 0.20

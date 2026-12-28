@@ -112,7 +112,6 @@ class TaskStateMachine:
         self.max_pre_grasp_retries: int = int(retries.get("max_pre_grasp_retries", 2))
 
         plan_cfg = self.config.get("planning", {})
-        self.lift_min_height_m: float = float(plan_cfg.get("lift_verify_range_m", [0.10, 0.15])[0])
         self.place_settle_wait_s: float = float(plan_cfg.get("place_settle_wait_s", 1.0))
         self.return_pos_tol_m: float = float(plan_cfg.get("return_pos_tol_m", 0.05))
         self.return_yaw_tol_rad: float = math.radians(float(plan_cfg.get("return_yaw_tol_deg", 5.0)))
@@ -443,9 +442,10 @@ class TaskStateMachine:
                 return self.state
             if grasp_feedback is not None and grasp_feedback.targets_reached:
                 box_lift = grasp_feedback.extra.get("box_lift_height_m") if grasp_feedback.extra else None
-                if box_lift is not None and float(box_lift) < self.lift_min_height_m:
+                min_lift_m = self.grasp_generator.lift_verify_min_m
+                if box_lift is not None and float(box_lift) < min_lift_m:
                     self.trigger_fail_safe(
-                        f"只抬手未抬箱或离架高度不足 ({float(box_lift):.3f} m < {self.lift_min_height_m:.3f} m)",
+                        f"只抬手未抬箱或离架高度不足 ({float(box_lift):.3f} m < {min_lift_m:.3f} m)",
                         now_s,
                     )
                     return self.state

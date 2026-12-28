@@ -966,7 +966,6 @@ class FactoryEnv:
         squat_depth_m: Optional[float] = None,
         extra_load_mass_kg: float = 0.0,
         com_fwd_bias_m: float = 0.0,
-        upright_balance: bool = False,
     ) -> None:
         model, data = self._require_loaded()
         assert self.amp_ctrl is not None
@@ -998,7 +997,6 @@ class FactoryEnv:
                 right_leg_dof_adrs=self._right_leg_dof_adrs,
                 extra_load_mass_kg=float(extra_load_mass_kg),
                 com_fwd_bias_m=float(com_fwd_bias_m),
-                upright_balance=bool(upright_balance),
             )
             if external_arm_q_14 is not None:
                 q_arm_ref = np.asarray(external_arm_q_14, dtype=np.float64).reshape(14)
@@ -1060,7 +1058,6 @@ class FactoryEnv:
         squat_depth_m: Optional[float] = None,
         extra_load_mass_kg: float = 0.0,
         com_fwd_bias_m: float = 0.0,
-        upright_balance: bool = False,
     ) -> float:
         """在 freebase_amp_rl 模式下以 500 Hz 物理步推进并同步运行 50 Hz ONNX 步态推理（支持下蹲平衡接管）。"""
         if not self.is_freebase or self.amp_ctrl is None:
@@ -1079,7 +1076,6 @@ class FactoryEnv:
                 squat_depth_m=squat_depth_m,
                 extra_load_mass_kg=extra_load_mass_kg,
                 com_fwd_bias_m=com_fwd_bias_m,
-                upright_balance=upright_balance,
             )
         _, data = self._require_loaded()
         self.sim_time_s = float(data.time) - self._time_offset_s

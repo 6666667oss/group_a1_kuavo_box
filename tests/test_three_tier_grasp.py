@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 from control.dual_arm_ik import DualArmIK
-from control.pregrasp_check import PreGraspChecker, PreGraspCheckResult, capsule_box_gap
+from control.pregrasp_check import PreGraspChecker, PreGraspCheckResult, points_box_gap
 from experiments.runner import EpisodeConfig, _FREEBASE_Q_READY_LOW_14, _freebase_ready_q_for_tier, run_episode
 from interfaces import BaseStatus, BoxDetection, GraspFeedback, StandPose
 from planning.state_machine import TaskState, TaskStateMachine
@@ -174,22 +174,27 @@ def test_multiface_box_detector_accuracy_across_three_tiers_and_colors() -> None
 
 
 def test_multi_tier_searcher_patrol_plan_and_zero_gt_inference() -> None:
-    """验证 MultiTierRackSearcher 就近巡检全部 4 联货架 × 3 层扫描序列及无遮挡近距复测距离。"""
+    """先原地扫视，再逐个货架查看（4 联货架 × 3 层）；并验证无遮挡近距复测距离。"""
     scene_cfg, _ = _load_freebase_configs()
     searcher = MultiTierRackSearcher(scene_config=scene_cfg, home_pose=StandPose(0.0, 0.0, 0.0))
-    assert len(searcher.viewpoints) == 4
-    assert searcher.viewpoints[0].rack_id == "R-01"
-    for vp in searcher.viewpoints:
+    assert searcher.is_scanning() and searcher.viewpoints[0].stand_pose == StandPose(0.0, 0.0, 0.0)
+    n_scan = len(searcher.viewpoints[0].gaze_sequence)
+    assert 1 <= n_scan <= 4
+    patrol = searcher.viewpoints[1:]
+    assert len(patrol) == 4 and patrol[0].rack_id == "R-01"
+    for vp in patrol:
         assert len(vp.gaze_sequence) == 3
 
-    # 遍历完所有 4×3=12 个视角后才标记 exhausted
+    # 扫视加 4×3=12 个视角都看完后才标记 exhausted
     steps = 1
     while True:
         _, exhausted = searcher.advance_gaze_or_viewpoint()
         if exhausted:
             break
         steps += 1
-    assert steps == 12
+    assert steps == n_scan + 12
+    # 扫视时没看到，先去看得最斜（最容易漏看）的货架
+    assert searcher.viewpoints[1].rack_id == "R-03"
 
     # 近距复测距离按低/中/高逐级递增无遮挡余量
     assert get_recheck_dist_for_level("low") > get_recheck_dist_for_level("mid") > get_recheck_dist_for_level("high")
@@ -210,6 +215,39 @@ def test_multi_tier_searcher_patrol_plan_and_zero_gt_inference() -> None:
     assert inf_e.approach_side == "east"
     assert abs(inf_e.rack_facing_yaw - math.pi) < 1e-6
     assert inf_e.shelf_level == "high"
+
+
+@pytest.mark.parametrize("pose", [(0.0, 0.0, 0.0), (-2.3, 1.3, 2.4), (2.4, -0.6, 0.0), (4.3, -2.5, 1.0), (2.2, 1.8, -1.6)])
+def test_scan_from_start_covers_every_rack(pose) -> None:
+    """不论起点朝哪：转身加转头后，每个货架的每一层都落在某一眼的画面里。"""
+    scene_cfg, _ = _load_freebase_configs()
+    home = StandPose(*pose)
+    view = MultiTierRackSearcher(scene_config=scene_cfg, home_pose=home).viewpoints[0]
+    assert (view.stand_pose.x, view.stand_pose.y) == (home.x, home.y)
+    cam = np.array([home.x + 0.11 * math.cos(view.stand_pose.yaw), home.y + 0.11 * math.sin(view.stand_pose.yaw), 1.62])
+    for rack in scene_cfg["pick_racks"]:
+        for z in (0.53, 0.91, 1.29):
+            dx, dy, dz = np.array([rack["position_world"][0], rack["position_world"][1], z]) - cam
+            bearing = math.atan2(dy, dx) - view.stand_pose.yaw
+            down = math.atan2(-dz, math.hypot(dx, dy))
+            assert any(
+                abs(math.remainder(bearing - yaw, 2 * math.pi)) < math.radians(34)
+                and abs(down - pitch - math.radians(32)) < math.radians(29)
+                for yaw, pitch in view.gaze_sequence
+            ), (rack["id"], z)
+
+
+def test_searcher_goes_straight_to_seen_rack_then_only_swaps_side() -> None:
+    scene_cfg, _ = _load_freebase_configs()
+    searcher = MultiTierRackSearcher(scene_config=scene_cfg, home_pose=StandPose(0.0, 0.0, 0.0))
+    searcher.go_to_rack("R-02", 0.0, 0.53)
+    vp = searcher.current_viewpoint()
+    assert vp.rack_id == "R-02" and vp.approach_side == "west" and not searcher.is_scanning()
+    assert vp.gaze_sequence[0][1] == max(g[1] for g in vp.gaze_sequence)  # 箱子在下层，先低头看下层
+    # 这一侧走不过去：换到同一货架的另一侧，而不是去看别的货架；两侧都试过就不再换
+    assert searcher.give_way(0.0)
+    assert (searcher.current_viewpoint().rack_id, searcher.current_viewpoint().approach_side) == ("R-02", "east")
+    assert not searcher.give_way(math.pi)
 
 
 def test_freebase_squat_controller_500hz_squat_standup_and_rl_handoff() -> None:
@@ -395,20 +433,20 @@ def test_freebase_e2e_high_tier_seed_13239_regression() -> None:
     _assert_high_tier_clean_done(out)
 
 
-def test_capsule_box_gap_matches_analytic_values() -> None:
-    """胶囊-长方体间隙：外侧、棱边与穿透三种情形与解析值一致。"""
-    half = np.array([0.2, 0.5, 0.01])
-    y_axis = np.array([0.0, 1.0, 0.0])
-    args = dict(axis=y_axis, half_len=0.1, radius=0.04, box_pos=np.zeros(3), box_mat=np.eye(3), box_half=half)
-    assert capsule_box_gap(np.array([0.0, 0.0, 0.10]), **args) == pytest.approx(0.05, abs=1e-9)
-    assert capsule_box_gap(np.array([0.23, 0.0, 0.05]), **args) == pytest.approx(0.01, abs=1e-9)
-    assert capsule_box_gap(np.array([0.0, 0.0, 0.03]), **args) == pytest.approx(-0.02, abs=1e-9)
+def test_points_box_gap_matches_analytic_values() -> None:
+    """采样点-长方体间隙：外侧、棱边与穿透三种情形与解析值一致。"""
+    pts = np.array([[0.0, 0.0, 0.10], [0.23, 0.0, 0.05], [0.0, 0.0, 0.03]])
+    gaps = points_box_gap(pts, np.full(3, 0.04), np.zeros(3), np.eye(3), np.array([0.2, 0.5, 0.01]))
+    assert gaps == pytest.approx([0.05, 0.01, -0.02], abs=1e-9)
 
 
-def _high_box_detection(yaw_rad: float = 0.0) -> BoxDetection:
+_TIER_BOX_Z = {"low": 0.53, "mid": 0.91, "high": 1.29}
+
+
+def _box_detection(tier: str = "high", yaw_rad: float = 0.0) -> BoxDetection:
     return BoxDetection(
         valid=True,
-        center_world=np.array([1.20, 0.0, 1.29]),
+        center_world=np.array([1.20, 0.0, _TIER_BOX_Z[tier]]),
         yaw_world=yaw_rad,
         box_size=np.array([0.34, 0.24, 0.18]),
         confidence=0.95,
@@ -418,20 +456,29 @@ def _high_box_detection(yaw_rad: float = 0.0) -> BoxDetection:
     )
 
 
-def test_pre_grasp_checker_flags_too_close_and_too_far_stands() -> None:
-    """抓取前预演：标称站距通过；站得过近/过远时判不合格，并给出方向正确的站距修正。"""
+@pytest.mark.parametrize("tier", ["low", "mid", "high"])
+def test_pre_grasp_checker_flags_too_close_and_too_far_stands(tier: str) -> None:
+    """抓取前预演（三层共用）：标称站距通过；站得过近/过远时判不合格，并给出方向正确的站距修正。"""
     scene_cfg, ctrl_cfg = _load_freebase_configs()
     env = FactoryEnv(ROOT / scene_cfg["robot_model"]["xml_path"], scene_config=scene_cfg, control_config=ctrl_cfg)
     env.load()
     try:
-        env.reset(seed=0, run_set="dev", fixed_baseline=True, rack_id="R-01", shelf_level="high", num_obstacles=0)
-        fsm = TaskStateMachine(control_config=ctrl_cfg, formal_mode=True, scene_config=scene_cfg)
-        gen = fsm.grasp_generator
+        env.reset(seed=0, run_set="dev", fixed_baseline=True, rack_id="R-01", shelf_level=tier, num_obstacles=0)
+        gen = TaskStateMachine(control_config=ctrl_cfg, formal_mode=True, scene_config=scene_cfg).grasp_generator
+        prof = gen.tier_profiles[tier]
         rm = scene_cfg["robot_model"]
         ik = DualArmIK(control_config=ctrl_cfg, left_joint_names=rm["left_arm_joints"], right_joint_names=rm["right_arm_joints"])
-        checker = PreGraspChecker(env.model, ik, env._base_free_qpos_adr, **gen.tier_profiles["high"]["pre_grasp_check"])
-        q_ready = _freebase_ready_q_for_tier("high", gen.tier_profiles)
-        det = _high_box_detection(math.radians(10.0))
+        checker = PreGraspChecker(
+            env.model,
+            ik,
+            env._base_free_qpos_adr,
+            env._left_leg_qpos_adrs + env._right_leg_qpos_adrs,
+            **ctrl_cfg["planning"]["pre_grasp_check"],
+        )
+        q_ready = _freebase_ready_q_for_tier(tier, gen.tier_profiles)
+        for _ in range(100):
+            env.step_freebase_control(0.0, 0.0, 0.0, 1.0, external_arm_q_14=q_ready)
+        det = _box_detection(tier, math.radians(10.0))
         adr = env._base_free_qpos_adr
 
         def _check(dist_m: float):
@@ -442,11 +489,12 @@ def test_pre_grasp_checker_flags_too_close_and_too_far_stands() -> None:
             close = gen.make_close_targets(det)
             chain = [gen.make_pre_grasp_waypoint(det, pre), pre, close, gen.make_lift_targets(close, base_pose=base)]
             qpos_before = env.data.qpos.copy()
-            res = checker.evaluate(env.data, chain, q_ready[:7], q_ready[7:])
+            res = checker.evaluate(env.data, chain, q_ready[:7], q_ready[7:], squat_depth_m=prof["squat_depth_m"])
             assert np.array_equal(qpos_before, env.data.qpos), "预演不得改动仿真状态"
             return res
 
-        nominal, near, far = _check(0.635), _check(0.50), _check(0.80)
+        stand = 0.5 * sum(prof["stand_dist_range_m"])
+        nominal, near, far = _check(stand), _check(0.28), _check(stand + 0.20)
         assert nominal.ok, nominal
         assert (not near.ok) and near.blocking and near.stand_dist_correction_m > 0.0, near
         assert (not far.ok) and far.blocking and far.stand_dist_correction_m < 0.0, far
@@ -458,7 +506,7 @@ def _fsm_at_recheck(scene_cfg, ctrl_cfg, check):
     fsm = TaskStateMachine(control_config=ctrl_cfg, formal_mode=True, scene_config=scene_cfg)
     fsm.pre_grasp_check = check
     fsm.step(0.0)
-    fsm.step(0.1, detection=_high_box_detection())
+    fsm.step(0.1, detection=_box_detection())
     return fsm
 
 
@@ -473,7 +521,7 @@ def _drive_to_recheck(fsm, now_s: float) -> StandPose:
 def test_fsm_pre_grasp_check_retries_then_blocks_or_proceeds() -> None:
     """预演不合格先调整站距重新靠架；次数用尽后，预测会碰撞则停机，仅余量偏小则继续抓取。"""
     scene_cfg, ctrl_cfg = _load_freebase_configs()
-    det = _high_box_detection()
+    det = _box_detection()
     for blocking, final_state in ((True, TaskState.FAIL_SAFE), (False, TaskState.PRE_GRASP)):
         bad = PreGraspCheckResult(False, 0.004, 0.0, 0.03, "间隙不足", blocking)
         fsm = _fsm_at_recheck(scene_cfg, ctrl_cfg, lambda chain: bad)
@@ -496,7 +544,7 @@ def test_fsm_blocks_clear_rack_when_lift_ik_error_is_large(ik_error_m: float, ex
     scene_cfg, ctrl_cfg = _load_freebase_configs()
     fsm = _fsm_at_recheck(scene_cfg, ctrl_cfg, None)
     _drive_to_recheck(fsm, 1.0)
-    assert fsm.step(1.2, detection=_high_box_detection()) == TaskState.PRE_GRASP
+    assert fsm.step(1.2, detection=_box_detection()) == TaskState.PRE_GRASP
 
     def _fb(err: float = 0.0) -> GraspFeedback:
         return GraspFeedback(True, True, True, True, False, True, err, 0.0, extra={"box_lift_height_m": 0.12})

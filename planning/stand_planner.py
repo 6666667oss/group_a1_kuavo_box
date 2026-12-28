@@ -104,6 +104,7 @@ class StandPlanner:
         self.stand_dist_range = [float(v) for v in plan_cfg.get("stand_dist_range_m", [0.42, 0.52])]
         # 抓取前预演不合格、重新靠架时叠加的站距修正（正值站远、负值站近），每回合清零
         self.stand_dist_correction_m: float = 0.0
+        self.stand_yaw_follow: float = float(plan_cfg.get("stand_yaw_follow", 1.0))
         self._grasp_gen = GraspPointGenerator(scene_config=self.scene_config, control_config=self.control_config)
 
     def update_active_rack(self, rack_pos: Sequence[float], facing_yaw_rad: float) -> None:
@@ -178,8 +179,8 @@ class StandPlanner:
 
         # 候选朝向：优先对准箱体偏航（限幅在料架正前方 ±22° 内），其次严格正对料架
         yaw_diff = wrap_angle_rad(float(detection.yaw_world) - self.rack_facing_yaw)
-        # stand_yaw_follow < 1 时机身仅部分跟随箱体偏航，避免转角一侧的前臂探到层板前缘上方（上层货架）
-        yaw_diff *= float(tier_prof.get("stand_yaw_follow", 1.0))
+        # 机身只跟随箱体转角的一部分：跟得太多，外侧前臂会探到立柱或层板前缘
+        yaw_diff *= self.stand_yaw_follow
         yaw_clamped = wrap_angle_rad(self.rack_facing_yaw + max(-math.radians(22.0), min(math.radians(22.0), yaw_diff)))
         yaw_candidates = [yaw_clamped]
         if abs(wrap_angle_rad(yaw_clamped - self.rack_facing_yaw)) > 1e-3:
@@ -190,8 +191,8 @@ class StandPlanner:
 
         for yaw in yaw_candidates:
             for dist in distances:
-                # 若对准箱体方向站位，则从箱中心沿 -yaw 方向后退 dist；同时再生成沿料架法向退 dist 的候选
-                for anchor_yaw in (yaw, self.rack_facing_yaw):
+                # 优先沿料架法向从箱中心后退 dist（离立柱更远），其次沿机身朝向后退
+                for anchor_yaw in (self.rack_facing_yaw, yaw):
                     sx = cx - dist * math.cos(anchor_yaw)
                     sy = cy - dist * math.sin(anchor_yaw)
                     pose = StandPose(x=sx, y=sy, yaw=yaw)

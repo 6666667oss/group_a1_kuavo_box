@@ -30,10 +30,11 @@ class FreebaseSquatController:
     KP_SQUAT = np.array([280.0, 160.0, 320.0, 360.0, 200.0, 140.0] * 2, dtype=np.float64)
     KD_SQUAT = np.array([22.0, 12.0, 26.0, 28.0, 18.0, 12.0] * 2, dtype=np.float64)
 
-    # 直腿站立伸臂（upright_balance）时叠加的踝部质心偏移 / 速度反馈与积分泄放系数（每 2 ms）
-    UPRIGHT_ANKLE_KP: float = 2.5
-    UPRIGHT_ANKLE_KV: float = 0.8
-    UPRIGHT_DX_INT_LEAK: float = 0.999
+    # 踝部对质心偏移 / 速度的附加反馈与积分泄放系数（每 2 ms）：抵抗伸臂与收箱引起的重心移动，
+    # 积分缓慢泄放以免前后过冲
+    COM_ANKLE_KP: float = 2.5
+    COM_ANKLE_KV: float = 0.8
+    DX_INT_LEAK: float = 0.999
 
     def __init__(self, max_depth_m: float = 0.18) -> None:
         self.max_depth_m: float = float(max_depth_m)
@@ -90,9 +91,16 @@ class FreebaseSquatController:
         self._jacp_r = np.zeros((3, model.nv), dtype=np.float64)
         self._active = True
 
-    def _solve_sagittal_leg_ik(self, squat_depth_m: float, x_foot_rel_hip_m: float) -> tuple[float, float, float]:
-        l1, l2 = self.L_THIGH_M, self.L_SHIN_M
-        qh0, qk0, qa0 = self._q_h0, self._q_k0, self._q_a0
+    @staticmethod
+    def squat_lean_rad(squat_depth_m: float) -> float:
+        """下蹲时躯干的自然前倾角（随深度线性增至约 5.5°）。"""
+        return 0.095 * float(squat_depth_m) / 0.18
+
+    @classmethod
+    def squat_leg_angles(cls, q_hka0: Sequence[float], squat_depth_m: float, x_foot_rel_hip_m: float = 0.0) -> tuple[float, float, float]:
+        """从站立时的髋/膝/踝俯仰角出发，返回骨盆下降 squat_depth_m 后的三个角度（足底保持平放）。"""
+        l1, l2 = cls.L_THIGH_M, cls.L_SHIN_M
+        qh0, qk0, qa0 = (float(v) for v in q_hka0)
         z0 = l1 * math.cos(qh0) + l2 * math.cos(qh0 + qk0)
         x0 = -l1 * math.sin(qh0) - l2 * math.sin(qh0 + qk0)
 
@@ -125,13 +133,8 @@ class FreebaseSquatController:
         extra_load_mass_kg: float = 0.0,
         com_fwd_bias_m: float = 0.0,
         dt_s: float = 0.002,
-        upright_balance: bool = False,
     ) -> np.ndarray:
-        """在单个 500 Hz 物理步计算 12-DOF 下肢平衡与下蹲力矩（N·m）。
-
-        upright_balance=True 用于直腿站立伸臂作业（上层货架）：直腿时重心更高、踝部等效刚度不足以抵抗
-        伸臂与收箱引起的重心移动，需加大踝部对质心偏移与速度的反馈，并让积分项缓慢泄放以免过冲后仰。
-        """
+        """在单个 500 Hz 物理步计算 12-DOF 下肢平衡与下蹲力矩（N·m）；squat_depth_m=0 即直立伸臂作业。"""
         leg_qpos = list(left_leg_qpos_adrs) + list(right_leg_qpos_adrs)
         leg_dof = list(left_leg_dof_adrs) + list(right_leg_dof_adrs)
 
@@ -166,13 +169,12 @@ class FreebaseSquatController:
         vx_b = cy * float(data.qvel[base_free_dof_adr]) + sy * float(data.qvel[base_free_dof_adr + 1])
         vy_b = -sy * float(data.qvel[base_free_dof_adr]) + cy * float(data.qvel[base_free_dof_adr + 1])
 
-        # 下蹲时允许自然前倾（随下蹲深度线性增至 ~5.5°），既符合人体工学又将双肩前移贴近下层料箱
-        target_pitch = 0.095 * (depth / max(self.max_depth_m, 1e-6))
+        # 下蹲时允许自然前倾，既符合人体工学又将双肩前移贴近下层料箱
+        target_pitch = self.squat_lean_rad(depth)
         pitch_err = pitch - target_pitch
 
         dx_err = dx_com - (self._dx_com_ref + float(com_fwd_bias_m))
-        dx_int_leak = self.UPRIGHT_DX_INT_LEAK if upright_balance else 1.0
-        self._dx_int = float(np.clip(dx_int_leak * self._dx_int + dx_err * dt_s, -0.06, 0.06))
+        self._dx_int = float(np.clip(self.DX_INT_LEAK * self._dx_int + dx_err * dt_s, -0.06, 0.06))
         self._pitch_int = float(np.clip(self._pitch_int + pitch_err * dt_s, -0.15, 0.15))
 
         # 足底支反力重力前馈（含可选持箱附加负载）
@@ -188,7 +190,7 @@ class FreebaseSquatController:
 
         # 质心投影闭环 + 矢状面双腿对称下蹲逆解（保证双腿等长、骨盆水平无侧倾）
         x_foot = float(np.clip(0.90 * dx_err + 2.5 * self._dx_int + 0.16 * vx_b, -0.08, 0.10))
-        qh_d, qk_d, qa_d = self._solve_sagittal_leg_ik(depth, x_foot)
+        qh_d, qk_d, qa_d = self.squat_leg_angles((self._q_h0, self._q_k0, self._q_a0), depth, x_foot)
         q_leg_des = self._q_leg_start.copy()
         q_leg_des[2], q_leg_des[3], q_leg_des[4] = qh_d, qk_d, qa_d
         q_leg_des[8], q_leg_des[9], q_leg_des[10] = qh_d, qk_d, qa_d
@@ -198,8 +200,7 @@ class FreebaseSquatController:
         q_leg_des[2] += hip_p_corr
         q_leg_des[8] += hip_p_corr
         ank_p_corr = 1.00 * dx_err + 2.0 * self._dx_int + 0.22 * vx_b + 0.35 * pitch_err + 0.06 * float(ang_vel[1])
-        if upright_balance:
-            ank_p_corr += float(np.clip(self.UPRIGHT_ANKLE_KP * dx_err + self.UPRIGHT_ANKLE_KV * vx_b, -0.20, 0.20))
+        ank_p_corr += float(np.clip(self.COM_ANKLE_KP * dx_err + self.COM_ANKLE_KV * vx_b, -0.20, 0.20))
         q_leg_des[4] += ank_p_corr
         q_leg_des[10] += ank_p_corr
 

@@ -124,6 +124,9 @@ class GraspPointGenerator:
                         merged[pk] = pv
             self.tier_profiles[k] = merged
         self._last_pick_lift_m: float = self.lift_height_m
+        # 抬箱后箱体至少要离开层板这么高，才算真的抬起来了；上方空间小的层可单独配置
+        self._lift_verify_default_m: float = float(plan_cfg.get("lift_verify_range_m", [0.10, 0.15])[0])
+        self.lift_verify_min_m: float = self._lift_verify_default_m
         self._last_pick_lift_back_m: float = 0.0
         self._last_pick_lift_min_box_dist_m: float = 0.0
         self._last_place_x_comp_m: float = 0.0
@@ -248,6 +251,7 @@ class GraspPointGenerator:
         """生成同步合拢至箱体左右接触面的目标（按层高自适应俯仰与压紧量）。"""
         prof = self._profile_for_box_z(float(detection.center_world[2]))
         self._last_pick_lift_m = float(prof["lift_height_m"])
+        self.lift_verify_min_m = float(prof.get("lift_verify_min_m", self._lift_verify_default_m))
         self._last_pick_lift_back_m = float(prof.get("lift_back_m", 0.0))
         self._last_pick_lift_min_box_dist_m = float(prof.get("lift_min_box_dist_m", 0.0))
         self._last_place_x_comp_m = float(prof.get("place_x_comp_m", 0.0))

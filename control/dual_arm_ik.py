@@ -46,6 +46,8 @@ class _ArmBinding:
 class DualArmIK:
     """双臂阻尼最小二乘（DLS）数值逆运动学求解器。"""
 
+    ELBOW_BENT_RAD: float = 0.6
+
     def __init__(
         self,
         arm_dof_indices: Optional[Sequence[int]] = None,
@@ -69,6 +71,9 @@ class DualArmIK:
         self.step_clip_rad: float = float(ctrl_cfg.get("ik_step_clip_rad", 0.05))
         self.pos_tol_m: float = float(ctrl_cfg.get("ik_pos_tol_m", 0.003))
         self.rot_tol_rad: float = float(ctrl_cfg.get("ik_rot_tol_rad", 0.03))
+        # 7 个关节只需 6 个就能定住手，多出的自由度让上臂/前臂自转（第 3、5 关节）缓慢回正，
+        # 手肘快伸直时留一点往里弯的倾向；否则手臂伸直后自转会漂到限位，手肘再也弯不回来
+        self.posture_gain: float = float(ctrl_cfg.get("ik_posture_gain", 0.0))
         self.min_hand_gap_m: float = float(ctrl_cfg.get("min_hand_gap_m", 0.14))
         self.max_hand_gap_m: float = float(ctrl_cfg.get("max_hand_gap_m", 0.65))
 
@@ -151,13 +156,24 @@ class DualArmIK:
         J = np.vstack([J_pos, J_rot])
         e = np.concatenate([e_pos, self.rot_weight * e_rot])
 
-        # dq = J^T (J J^T + lambda^2 I)^(-1) e
-        A = J @ J.T + (self.damping ** 2) * np.eye(6, dtype=np.float64)
-        dq = J.T @ np.linalg.solve(A, e)
-        dq = np.clip(dq, -self.step_clip_rad, self.step_clip_rad)
-
-        q_next = ik_data.qpos[binding.qpos_indices] + dq
-        ik_data.qpos[binding.qpos_indices] = np.clip(q_next, binding.q_min, binding.q_max)
+        q = ik_data.qpos[binding.qpos_indices].copy()
+        to_rest = np.zeros(len(q), dtype=np.float64)
+        to_rest[[2, 4]] = -self.posture_gain * q[[2, 4]]
+        to_rest[3] = -self.posture_gain * max(q[3] + self.ELBOW_BENT_RAD, 0.0)
+        # dq = J^T (J J^T + lambda^2 I)^(-1) (e - J dq0) + dq0；到限位的关节就地固定，由其余关节重新分担
+        dq = np.zeros(len(q), dtype=np.float64)
+        free = np.ones(len(q), dtype=bool)
+        for _ in range(3):
+            Jf = J[:, free]
+            A = Jf @ Jf.T + (self.damping ** 2) * np.eye(6, dtype=np.float64)
+            left = e - J[:, ~free] @ dq[~free] - Jf @ to_rest[free]
+            dq[free] = np.clip(Jf.T @ np.linalg.solve(A, left) + to_rest[free], -self.step_clip_rad, self.step_clip_rad)
+            over = free & ((q + dq < binding.q_min) | (q + dq > binding.q_max))
+            if not over.any():
+                break
+            dq[over] = np.clip(q[over] + dq[over], binding.q_min[over], binding.q_max[over]) - q[over]
+            free &= ~over
+        ik_data.qpos[binding.qpos_indices] = np.clip(q + dq, binding.q_min, binding.q_max)
         return pos_err, rot_err
 
     def solve(
