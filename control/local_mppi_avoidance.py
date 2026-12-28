@@ -11,12 +11,13 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import mujoco
 import numpy as np
 
+from control import robot_outline
 from control.trajectory import quintic_interp
 from interfaces import StandPose
 
@@ -67,6 +68,7 @@ class CircleObstacle:
     name: str = "circle"
     z_min: float = 0.0
     z_max: float = 0.96
+    shape: Optional[robot_outline.SeenShape] = field(default=None, compare=False)  # 静止障碍的真实轮廓；有它时 radius 只是外接圆
 
 
 @dataclass
@@ -104,8 +106,8 @@ class LocalMPPIConfig:
     torso_radius_m: float = 0.25
     box_forward_offset_m: float = 0.34 # 持箱时蓝箱中心相对 base_link 前伸距离
     box_radius_m: float = 0.24         # 蓝箱+双掌外包圆半径（覆盖 0.24×0.34 m 及双掌）
-    static_floor_m: float = 0.08       # 致命净空底线
-    static_margin_m: float = 0.26      # 静态障碍软排斥区宽度
+    static_floor_m: float = 0.04       # 致命净空底线
+    static_margin_m: float = 0.15      # 静态障碍软排斥区宽度（外形表已含摆臂与晃动，这里不再重复补偿）
     dynamic_margin_m: float = 0.16     # 动态障碍安全缓冲
     repulsion_distance_m: float = 0.55 # 动态社交排斥距离
     contact_stop_time_s: float = 1.2   # v2.1.0 碰人停车前瞻窗口
@@ -117,14 +119,9 @@ class LocalMPPIConfig:
     seed: int = 2026
     # 内部精确安全几何参数（保持上方旧双圆字段与历史契约 100% 兼容）
     safety_box_forward_m: float = 0.295
-    safety_box_half_x_m: float = 0.120
-    safety_box_half_y_m: float = 0.170
-    safety_box_inflate_m: float = 0.020
-    safety_hand_y_pad_m: float = 0.025
-    empty_arm_radius_m: float = 0.345
     arm_sweep_margin_m: float = 0.050
     arm_sweep_tracking_margin_m: float = 0.020
-    static_hard_margin_m: float = 0.050
+    static_hard_margin_m: float = robot_outline.HARD_CLEARANCE_M
     dynamic_hard_margin_m: float = 0.080
     # Stage 3 双频调度、动力学 rollout 与动态停让参数
     eval_interval_ticks: int = 4       # 40 ms (25 Hz) 整数 tick 重规划，对齐 50 Hz AMP-RL
@@ -133,6 +130,12 @@ class LocalMPPIConfig:
     tau_wz_carrying_s: float = 0.16
     tau_v_empty_s: float = 0.15
     tau_wz_empty_s: float = 0.13
+    # 实测的双足行走特性（避障给出的速度 -> 机身真实速度）
+    walk_gain_carrying: float = 1.20   # 前后方向实际比给定值快
+    walk_gain_empty: float = 1.10
+    side_gain: float = 0.50            # 横移只走出一部分
+    turn_backslip_carrying_m: float = 0.03  # 每转 1 弧度机身向后退多少
+    turn_backslip_empty_m: float = 0.14
     dynamic_crossing_window_s: float = 7.5
     dynamic_stop_debounce_s: float = 0.25
     contact_stop_min_hold_s: float = 0.40
@@ -151,11 +154,6 @@ class LocalMPPIConfig:
         int_fields = {"eval_interval_ticks", "rollout_substeps"}
         for field_name in (
             "safety_box_forward_m",
-            "safety_box_half_x_m",
-            "safety_box_half_y_m",
-            "safety_box_inflate_m",
-            "safety_hand_y_pad_m",
-            "empty_arm_radius_m",
             "arm_sweep_margin_m",
             "arm_sweep_tracking_margin_m",
             "static_hard_margin_m",
@@ -166,6 +164,11 @@ class LocalMPPIConfig:
             "tau_wz_carrying_s",
             "tau_v_empty_s",
             "tau_wz_empty_s",
+            "walk_gain_carrying",
+            "walk_gain_empty",
+            "side_gain",
+            "turn_backslip_carrying_m",
+            "turn_backslip_empty_m",
             "dynamic_crossing_window_s",
             "dynamic_stop_debounce_s",
             "contact_stop_min_hold_s",
@@ -417,7 +420,12 @@ class ArmSweepChecker:
         # 禁止沿朝向正向 (+df) 逼近工作台/料架，仅允许原地横向微移或后退 (-df) 远离多障碍夹角
         fwd_offsets = [0.0, -0.08, -0.14, -0.24, -0.36, -0.50]
         candidates: List[Tuple[float, StandPose]] = []
-        base_obs_dists = [math.hypot(o.x - base_pose.x, o.y - base_pose.y) for o in obstacles]
+        def gap_at(x: float, y: float, item) -> float:
+            fn = robot_outline.gap_to_rect if isinstance(item, StaticRectObstacle) else robot_outline.gap_to_obstacle
+            return float(fn(x, y, base_pose.yaw, item, robot_outline.EMPTY))
+
+        around = [*static_rects, *obstacles]
+        gaps_now = [gap_at(base_pose.x, base_pose.y, item) for item in around]
         for sign in (pref_sign, -pref_sign):
             for dl in lat_offsets:
                 if dl == 0.0 and sign != pref_sign:
@@ -431,25 +439,12 @@ class ArmSweepChecker:
                     for alpha in (0.25, 0.50, 0.75, 1.0):
                         px_a = base_pose.x + alpha * (cx - base_pose.x)
                         py_a = base_pose.y + alpha * (cy - base_pose.y)
-                        for rect in static_rects:
-                            dx_r = abs(px_a - rect.cx) - rect.hx
-                            dy_r = abs(py_a - rect.cy) - rect.hy
-                            dist_r = math.hypot(max(dx_r, 0.0), max(dy_r, 0.0)) + min(max(dx_r, dy_r), 0.0)
-                            if dist_r < 0.38:
-                                path_ok = False
-                                break
-                        if not path_ok:
-                            break
-                        for obs, d0 in zip(obstacles, base_obs_dists):
-                            d_a = math.hypot(px_a - obs.x, py_a - obs.y)
-                            gap_a = d_a - obs.radius - 0.31
-                            gap_0 = d0 - obs.radius - 0.31
-                            # 若某障碍已偏近 (<0.08 m) 则要求单调远离退出；对远距次级障碍仅约束不侵入 >=0.08 m 安全裕度
-                            min_req_a = 0.05 if alpha >= 0.99 else min(0.05, gap_0 - 0.01)
-                            if gap_a < min_req_a or (gap_a < 0.08 and d_a < d0 - 0.02):
-                                path_ok = False
-                                break
-                        if not path_ok:
+                        # 离得够远的不许越过余量；已经偏近的只要求不再靠近
+                        if any(
+                            gap_at(px_a, py_a, item) < min(robot_outline.HARD_CLEARANCE_M, g0 - 0.01)
+                            for item, g0 in zip(around, gaps_now)
+                        ):
+                            path_ok = False
                             break
                     if not path_ok:
                         continue
@@ -563,22 +558,6 @@ class LocalMPPIAvoidance:
         gap_box = np.hypot(bx - ox, by - oy) - (r_obs + self.cfg.box_radius_m)
         return np.minimum(gap_torso, gap_box)
 
-    def _footprint_rect_gap(
-        self,
-        px: np.ndarray,
-        py: np.ndarray,
-        yaw: np.ndarray,
-        rect: StaticRectObstacle,
-        carrying: bool,
-    ) -> np.ndarray:
-        gap_torso = self._rect_signed_gap(px, py, rect, self.cfg.torso_radius_m)
-        if not carrying:
-            return gap_torso
-        bx = px + self.cfg.box_forward_offset_m * np.cos(yaw)
-        by = py + self.cfg.box_forward_offset_m * np.sin(yaw)
-        gap_box = self._rect_signed_gap(bx, by, rect, self.cfg.box_radius_m)
-        return np.minimum(gap_torso, gap_box)
-
     def current_min_clearance(
         self,
         pose: StandPose,
@@ -595,45 +574,6 @@ class LocalMPPIAvoidance:
             min_gap = min(min_gap, g)
         return min_gap
 
-    def safety_footprint_circle_gap(
-        self,
-        px: np.ndarray,
-        py: np.ndarray,
-        yaw: np.ndarray,
-        ox: np.ndarray | float,
-        oy: np.ndarray | float,
-        r_obs: float,
-        carrying: bool,
-        arm_raised: bool = False,
-        obs_z_max: float = 0.96,
-    ) -> np.ndarray:
-        """内部姿态相关安全包络净空（持箱用真实前伸 0.295 m 朝向 OBB + 手掌/躯干；空手计入前臂肩宽 0.345 m）。"""
-        if not carrying:
-            if obs_z_max >= 0.48:
-                r_body = 0.29 if arm_raised else self.cfg.empty_arm_radius_m
-            else:
-                r_body = max(self.cfg.torso_radius_m, 0.27)
-            return np.hypot(px - ox, py - oy) - (r_obs + r_body)
-
-        # 持箱：躯干圆 (0.26 m) 与前伸 0.295 m 朝向蓝箱 OBB（含双掌横向余量）取最小值
-        gap_torso = np.hypot(px - ox, py - oy) - (r_obs + 0.26)
-        c_y = np.cos(yaw)
-        s_y = np.sin(yaw)
-        bx = px + self.cfg.safety_box_forward_m * c_y
-        by = py + self.cfg.safety_box_forward_m * s_y
-        rel_x = ox - bx
-        rel_y = oy - by
-        loc_x = c_y * rel_x + s_y * rel_y
-        loc_y = -s_y * rel_x + c_y * rel_y
-        hx = self.cfg.safety_box_half_x_m + self.cfg.safety_box_inflate_m
-        hy = self.cfg.safety_box_half_y_m + self.cfg.safety_box_inflate_m + self.cfg.safety_hand_y_pad_m
-        dx = np.abs(loc_x) - hx
-        dy = np.abs(loc_y) - hy
-        outside = np.hypot(np.maximum(dx, 0.0), np.maximum(dy, 0.0))
-        inside = np.minimum(np.maximum(dx, dy), 0.0)
-        gap_box_obb = (outside + inside) - r_obs
-        return np.minimum(gap_torso, gap_box_obb)
-
     def current_safety_clearance(
         self,
         pose: StandPose,
@@ -648,9 +588,7 @@ class LocalMPPIAvoidance:
         min_gap = float("inf")
         for obs in obstacles:
             g = float(
-                self.safety_footprint_circle_gap(
-                    px, py, yw, obs.x, obs.y, obs.radius, carrying=carrying, arm_raised=arm_raised, obs_z_max=obs.z_max
-                )[0, 0]
+                robot_outline.gap_to_obstacle(px, py, yw, obs, robot_outline.posture_of(carrying, arm_raised))[0, 0]
             )
             min_gap = min(min_gap, g)
         return min_gap
@@ -697,8 +635,8 @@ class LocalMPPIAvoidance:
             for t_s in sample_ts:
                 ox_t = obs.x + obs.vx * t_s
                 oy_t = obs.y + obs.vy * t_s
-                g = self.safety_footprint_circle_gap(
-                    px_a, py_a, yaw_a, ox_t, oy_t, obs.radius, carrying=carrying, arm_raised=arm_raised, obs_z_max=obs.z_max
+                g = robot_outline.gap_to_obstacle(
+                    px_a, py_a, yaw_a, obs, robot_outline.posture_of(carrying, arm_raised), ox_t, oy_t
                 )
                 better = g < min_gap
                 min_gap = np.where(better, g, min_gap)
@@ -733,7 +671,15 @@ class LocalMPPIAvoidance:
         ux, uy = dx / seg_len, dy / seg_len
         lnx, lny = -uy, ux
 
-        eff_r = 0.36 if carrying else (self.cfg.empty_arm_radius_m + self.cfg.static_hard_margin_m + 0.01)
+        posture = robot_outline.posture_of(carrying)
+
+        def pass_r(height_m: float) -> float:
+            """正着从障碍旁走过时，机身中心需要离障碍表面多远。"""
+            return robot_outline.passing_half_width_m(posture, height_m) + self.cfg.static_hard_margin_m
+
+        seg_t = np.linspace(0.05, 1.0, 16)
+        seg_x, seg_y = pose.x + seg_t * dx, pose.y + seg_t * dy
+        seg_yaw = np.full_like(seg_t, math.atan2(dy, dx))
 
         def find_blocking() -> Optional[CircleObstacle]:
             blk: Optional[CircleObstacle] = None
@@ -741,21 +687,12 @@ class LocalMPPIAvoidance:
             for obs in obstacles:
                 if obs.is_dynamic:
                     continue
-                rx, ry = obs.x - pose.x, obs.y - pose.y
-                proj = rx * ux + ry * uy
-                t_seg = max(0.0, min(1.0, proj / seg_len))
-                if t_seg <= 0.02 or t_seg >= 0.96:
+                proj = (obs.x - pose.x) * ux + (obs.y - pose.y) * uy
+                if proj <= 0.02 * seg_len:
                     continue
-                cx = pose.x + t_seg * dx
-                cy = pose.y + t_seg * dy
-                seg_dist = math.hypot(obs.x - cx, obs.y - cy)
-                obs_to_target = math.hypot(obs.x - target.x, obs.y - target.y)
-                if carrying:
-                    obs_eff_r = 0.36
-                else:
-                    obs_eff_r = 0.40 if obs.z_max >= 0.85 else (0.36 if obs.z_max >= 0.48 else 0.33)
-                eff_thresh = min(obs.radius + obs_eff_r, max(obs.radius + 0.26, obs_to_target - 0.04))
-                if seg_dist < eff_thresh and proj < best_p:
+                gaps = robot_outline.gap_to_obstacle(seg_x, seg_y, seg_yaw, obs, posture)
+                # 终点本身就挨着障碍时（如窄通道里的站位），只要沿途不比终点更近就不算挡路
+                if float(np.min(gaps)) < min(self.cfg.static_hard_margin_m, float(gaps[-1]) - 0.02) and proj < best_p:
                     best_p = proj
                     blk = obs
             return blk
@@ -770,8 +707,7 @@ class LocalMPPIAvoidance:
             c_y, s_y = math.cos(pose.yaw), math.sin(pose.yaw)
             ex_sg = c_y * (subgoal.x - pose.x) + s_y * (subgoal.y - pose.y)
             d_turn = (
-                self.cfg.safety_box_forward_m
-                + self.cfg.box_radius_m
+                robot_outline.turning_radius_m(posture, blk_obs.z_max)
                 + blk_obs.radius
                 + self.cfg.static_hard_margin_m
             )
@@ -804,8 +740,7 @@ class LocalMPPIAvoidance:
                 self._committed_side = 0
             else:
                 d_turn = (
-                    self.cfg.safety_box_forward_m
-                    + self.cfg.box_radius_m
+                    robot_outline.turning_radius_m(posture, blocking.z_max)
                     + blocking.radius
                     + self.cfg.static_hard_margin_m
                 )
@@ -834,10 +769,7 @@ class LocalMPPIAvoidance:
             return target, False
 
         # 计算左右两侧“入弯切角 wp1 + 出弯切角 wp2”稳定绕行折线，优先远离料架/工作台且满足安全转弯距离的一侧
-        eff_r_blk = eff_r
-        if not carrying:
-            eff_r_blk = max(eff_r, self.cfg.empty_arm_radius_m if blocking.z_max >= 0.85 else 0.31)
-        side_offset = blocking.radius + eff_r_blk + (0.06 if carrying else 0.08)
+        side_offset = blocking.radius + pass_r(blocking.z_max) + 0.06
         # 限制沿路径前后偏置，严禁 wp2 越过目标点冲入工作台/料架内部
         blk_proj = (blocking.x - pose.x) * ux + (blocking.y - pose.y) * uy
         along_back = min(0.45 * side_offset, max(0.18, blk_proj + 0.12))
@@ -861,7 +793,7 @@ class LocalMPPIAvoidance:
             py = np.array([[p[1] for p in sample_pts]], dtype=np.float64)
             min_rect_gap = float("inf")
             for rect in self.static_rects:
-                g = float(np.min(self._rect_signed_gap(px, py, rect, self.cfg.torso_radius_m)))
+                g = float(np.min(self._rect_signed_gap(px, py, rect, pass_r(rect.z_max))))
                 min_rect_gap = min(min_rect_gap, g)
             rect_pen = (
                 (20.0 if min_rect_gap < 0.0 else 0.0)
@@ -874,7 +806,7 @@ class LocalMPPIAvoidance:
                 if o_other is blocking or o_other.is_dynamic:
                     continue
                 for sx_p, sy_p in sample_pts:
-                    g_o = math.hypot(sx_p - o_other.x, sy_p - o_other.y) - (o_other.radius + eff_r)
+                    g_o = math.hypot(sx_p - o_other.x, sy_p - o_other.y) - (o_other.radius + pass_r(o_other.z_max))
                     min_other_gap = min(min_other_gap, g_o)
             other_pen = (
                 (22.0 if min_other_gap < 0.0 else 0.0)
@@ -930,6 +862,8 @@ class LocalMPPIAvoidance:
 
         tau_v = self.cfg.tau_v_carrying_s if carrying else self.cfg.tau_v_empty_s
         tau_wz = self.cfg.tau_wz_carrying_s if carrying else self.cfg.tau_wz_empty_s
+        gain = self.cfg.walk_gain_carrying if carrying else self.cfg.walk_gain_empty
+        backslip = self.cfg.turn_backslip_carrying_m if carrying else self.cfg.turn_backslip_empty_m
         alpha_v = 1.0 - math.exp(-sub_dt / max(tau_v, 1e-3))
         alpha_wz = 1.0 - math.exp(-sub_dt / max(tau_wz, 1e-3))
 
@@ -946,9 +880,9 @@ class LocalMPPIAvoidance:
 
         idx = 0
         for j in range(H):
-            ux = U[:, j, 0]
-            uy = U[:, j, 1]
             uw = U[:, j, 2]
+            ux = gain * U[:, j, 0] - backslip * np.abs(uw)
+            uy = self.cfg.side_gain * U[:, j, 1]
             for _ in range(n_sub):
                 vx_s = vx_s + alpha_v * (ux - vx_s)
                 vy_s = vy_s + alpha_v * (uy - vy_s)
@@ -978,7 +912,7 @@ class LocalMPPIAvoidance:
         carrying: bool,
         arm_raised: bool,
         obs_eff_dyn: Dict[str, bool],
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """全障碍（静态矩形 + 静态/动态圆 + 7.5 s 终点横穿）向量化硬可行性掩码与碰障代价评估。"""
         K, M = px_sub.shape
         sub_dt = float(t_sub[0, 0]) if M > 0 else self.cfg.dt_s
@@ -986,7 +920,6 @@ class LocalMPPIAvoidance:
         escape_start_idx = min(max(1, int(round(0.60 / max(sub_dt, 1e-3)))), max(1, M - 1))
 
         feasible_mask = np.ones(K, dtype=bool)
-        min_circle_gap = np.full(K, np.inf, dtype=np.float64)
         min_all_gap = np.full(K, np.inf, dtype=np.float64)
         dyn_min_hit_s = np.full(K, np.inf, dtype=np.float64)
         obs_cost = np.zeros(K, dtype=np.float64)
@@ -995,16 +928,25 @@ class LocalMPPIAvoidance:
         p0y = np.array([pose.y], dtype=np.float64)
         p0w = np.array([pose.yaw], dtype=np.float64)
 
-        # 1. 静态矩形障碍（料架/工作台台面高 0.80 m，低于持箱/端臂高度，使用躯干/腿部包络 0.16 m）
+        posture = robot_outline.posture_of(carrying, arm_raised)
+        hard_static = self.cfg.static_hard_margin_m
+
+        def not_closer(gap_min: np.ndarray, gap0: float) -> np.ndarray:
+            """静止物体的统一规则：离得够远时不许越过余量；已在余量内时，只要不再靠近就允许（逐步退出）。"""
+            return gap_min >= (hard_static if gap0 >= hard_static else gap0 - 0.01)
+
+        def static_threat(gap_min: np.ndarray, gap0: float) -> np.ndarray:
+            """急停让行判定用的净空：静止物体不会撞过来，没有更靠近就不算威胁。"""
+            calm = gap_min >= gap0 - 0.01
+            return np.where(calm, np.maximum(gap_min, self.cfg.dynamic_hard_margin_m), gap_min)
+
+        # 1. 固定矩形物体：货架、工作台、输送线
         for rect in self.static_rects:
-            gap = self._rect_signed_gap(px_sub, py_sub, rect, 0.16)
+            gap = robot_outline.gap_to_rect(px_sub, py_sub, yaw_sub, rect, posture)
             g_min_k = np.min(gap, axis=1)
-            min_all_gap = np.minimum(min_all_gap, g_min_k)
-            g0_r = float(self._rect_signed_gap(p0x, p0y, rect, 0.16)[0])
-            if g0_r >= 0.01:
-                feasible_mask &= g_min_k >= 0.01
-            else:
-                feasible_mask &= (g_min_k >= g0_r - 0.005) & (np.min(gap[:, escape_start_idx:], axis=1) >= 0.01)
+            g0_r = float(robot_outline.gap_to_rect(p0x, p0y, p0w, rect, posture)[0])
+            min_all_gap = np.minimum(min_all_gap, static_threat(g_min_k, g0_r))
+            feasible_mask &= not_closer(g_min_k, g0_r)
             hit_mask = gap < 0.02
             any_hit = np.any(hit_mask, axis=1)
             first_idx = np.argmax(hit_mask, axis=1)
@@ -1022,7 +964,7 @@ class LocalMPPIAvoidance:
             in_margin = np.clip(0.14 - gap, 0.0, None)
             obs_cost += 120.0 * np.mean(in_margin ** 2, axis=1)
 
-        # 2. 走廊静态/动态圆形障碍（使用内部姿态相关 safety_footprint_circle_gap）
+        # 2. 走廊静态/动态圆形障碍（外形取自 robot_outline）
         for obs in obstacles:
             eff_dyn = bool(obs.is_dynamic or obs_eff_dyn.get(obs.name, False))
             if obs.is_dynamic:
@@ -1032,28 +974,24 @@ class LocalMPPIAvoidance:
                 ox = obs.x
                 oy = obs.y
 
-            gap = self.safety_footprint_circle_gap(
-                px_sub, py_sub, yaw_sub, ox, oy, obs.radius, carrying=carrying, arm_raised=arm_raised, obs_z_max=obs.z_max
-            )
+            gap = robot_outline.gap_to_obstacle(px_sub, py_sub, yaw_sub, obs, posture, ox, oy)
             g_min_k = np.min(gap, axis=1)
-            min_circle_gap = np.minimum(min_circle_gap, g_min_k)
-            min_all_gap = np.minimum(min_all_gap, g_min_k)
-
-            hard_m = self.cfg.dynamic_hard_margin_m if eff_dyn else self.cfg.static_hard_margin_m
-            g0_obs = float(
-                self.safety_footprint_circle_gap(
-                    p0x, p0y, p0w, obs.x, obs.y, obs.radius, carrying=carrying, arm_raised=arm_raised, obs_z_max=obs.z_max
-                )[0]
-            )
-            if g0_obs >= hard_m:
-                feasible_mask &= g_min_k >= hard_m
-            elif g0_obs >= 0.015:
-                # 若初始站位已略低于规划硬裕量（例如离架时 0.045 m < 0.050 m），要求全程不继续逼近并在 0.60 s 内脱离至 >= hard_m
-                feasible_mask &= (g_min_k >= max(0.015, g0_obs - 0.008)) & (
-                    np.min(gap[:, escape_start_idx:], axis=1) >= hard_m
-                )
+            g0_obs = float(robot_outline.gap_to_obstacle(p0x, p0y, p0w, obs, posture)[0])
+            if not eff_dyn:
+                min_all_gap = np.minimum(min_all_gap, static_threat(g_min_k, g0_obs))
+                feasible_mask &= not_closer(g_min_k, g0_obs)
             else:
-                feasible_mask &= False
+                min_all_gap = np.minimum(min_all_gap, g_min_k)
+                hard_m = self.cfg.dynamic_hard_margin_m
+                if g0_obs >= hard_m:
+                    feasible_mask &= g_min_k >= hard_m
+                elif g0_obs >= 0.015:
+                    # 行人已进入余量：不许再靠近，并在 0.60 s 内拉开
+                    feasible_mask &= (g_min_k >= max(0.015, g0_obs - 0.008)) & (
+                        np.min(gap[:, escape_start_idx:], axis=1) >= hard_m
+                    )
+                else:
+                    feasible_mask &= False
 
             if eff_dyn:
                 hit_mask = gap < self.cfg.dynamic_margin_m
@@ -1108,7 +1046,7 @@ class LocalMPPIAvoidance:
         end_pen = np.clip(self.cfg.dynamic_margin_m - end_cross_gap, 0.0, None)
         obs_cost += 8000.0 * (end_pen ** 2) + 1500.0 * end_pen
 
-        return feasible_mask, min_circle_gap, min_all_gap, dyn_min_hit_s, obs_cost, end_cross_gap
+        return feasible_mask, min_all_gap, dyn_min_hit_s, obs_cost, end_cross_gap
 
     def _compute_ordered_fan(
         self,
@@ -1132,17 +1070,17 @@ class LocalMPPIAvoidance:
 
         hit_mask = np.zeros((num_arcs, n_steps), dtype=bool)
         for rect in self.static_rects:
-            g_r = self._rect_signed_gap(fx, fy, rect, 0.16)
-            hit_mask |= g_r < 0.02
+            g_r = robot_outline.gap_to_rect(fx, fy, yaw_seq, rect, robot_outline.posture_of(carrying))
+            hit_mask |= g_r < self.cfg.static_hard_margin_m
         for obs in obstacles:
             if obs.is_dynamic:
                 ox = obs.x + obs.vx * t_steps[None, :]
                 oy = obs.y + obs.vy * t_steps[None, :]
-                g_o = self._footprint_circle_gap(fx, fy, yaw_seq, ox, oy, obs.radius, carrying)
+                g_o = robot_outline.gap_to_obstacle(fx, fy, yaw_seq, obs, robot_outline.posture_of(carrying), ox, oy)
                 hit_mask |= g_o < self.cfg.dynamic_margin_m
             else:
-                g_o = self._footprint_circle_gap(fx, fy, yaw_seq, obs.x, obs.y, obs.radius, carrying)
-                hit_mask |= g_o < self.cfg.static_floor_m
+                g_o = robot_outline.gap_to_obstacle(fx, fy, yaw_seq, obs, robot_outline.posture_of(carrying))
+                hit_mask |= g_o < self.cfg.static_hard_margin_m
 
         end_dist = np.hypot(fx[:, -1] - guide_target.x, fy[:, -1] - guide_target.y)
         d_min, d_max = float(np.min(end_dist)), float(np.max(end_dist))
@@ -1265,6 +1203,16 @@ class LocalMPPIAvoidance:
         # 基元末尾：直接按最短角转向最终目标朝向并推进（支持 SHORT_ARC 平滑收敛）
         prims.append(make_arc(final_target.yaw, 0.85 * v_max))
         prims.append(make_arc(final_target.yaw, 0.45 * v_max))
+
+        # 小步基元：走一小段或转一点就停。窄通道里连续走满整个预测时长几乎必然越界，
+        # 没有这些动作时“站着不动”会成为唯一可行解
+        for deg in (0.0, 20.0, -20.0, 45.0, -45.0):
+            heading = _wrap_angle(heading_goal + math.radians(deg))
+            if abs(_wrap_angle(heading - pose.yaw)) < 0.5 * math.pi:
+                prims.append(make_arc(heading, 0.48 * v_max, stop_after=7))
+        for turn_to in (heading_goal, final_target.yaw):
+            if abs(_wrap_angle(turn_to - pose.yaw)) > 0.08:  # 已经对准时原地转等于没动，不能算作可行动作
+                prims.append(make_arc(turn_to, 0.0, stop_after=7))
 
         return np.stack(prims, axis=0)
 
@@ -1424,7 +1372,7 @@ class LocalMPPIAvoidance:
         nearest_obs_surface = min(math.hypot(o.x - pose.x, o.y - pose.y) - o.radius for o in obstacles)
         activate_surface_m = max(0.50, self.cfg.activate_dist_m - 0.14)
         near_safety_threat = (
-            cur_safety_gap < 0.16
+            cur_safety_gap < self.cfg.static_hard_margin_m + 0.04
             or cur_cross_gap < 0.24
             or self._contact_stop_active
         )
@@ -1450,7 +1398,7 @@ class LocalMPPIAvoidance:
         # 40 ms 整数 tick 调度 + 高风险提前触发重规划 + 缓存帧实时刷新净空
         target_key = (round(target.x, 2), round(target.y, 2))
         risk_escalated = (
-            cur_safety_gap < 0.16
+            cur_safety_gap < self.cfg.static_hard_margin_m + 0.04
             or cur_safety_gap < (self._last_safety_gap - 0.03)
             or (cur_dyn_flags != self._last_obs_dyn_flags)
             or (self._detour_target_key is not None and target_key != self._detour_target_key)
@@ -1604,7 +1552,7 @@ class LocalMPPIAvoidance:
         )
 
         # 2. 全障碍硬可行性筛选 + 碰障代价
-        feasible_mask, min_circle_gap, min_all_gap, dyn_min_hit_s, obs_cost, end_cross_gap = (
+        feasible_mask, min_all_gap, dyn_min_hit_s, obs_cost, end_cross_gap = (
             self._evaluate_trajectories_safety(
                 pose=pose,
                 px_sub=px_sub,
@@ -1729,7 +1677,13 @@ class LocalMPPIAvoidance:
         # 仅当动态障碍距横穿当前位置还有 > 1.0 s 逃离裕量时优先离道逃逸；若 <= 1.0 s 已贴近则立即触发 CONTACT_STOP 急停
         can_lane_escape = has_dynamic_raw and (g_stop < 0.02) and (cur_cross_t > 1.0)
         want_dynamic_stop = False
-        if has_dynamic_raw:
+        # 行人近到会影响这一步，才谈得上为他停让；离得远时走不动是周围物体的问题，交给后面的退出与换路处理
+        moving = [o for o in obstacles if o.is_dynamic or obs_eff_dyn.get(o.name, False)]
+        person_near = (
+            self.current_safety_clearance(pose, moving, carrying, arm_raised=arm_raised) < 1.35
+            or cur_cross_gap < self.cfg.dynamic_margin_m
+        )
+        if has_dynamic_raw and person_near:
             if (not np.any(safe_non_stop_dyn)) and (not can_lane_escape):
                 want_dynamic_stop = True
             elif best_feasible_idx == stop_prim_idx and (not can_lane_escape):
@@ -1754,12 +1708,12 @@ class LocalMPPIAvoidance:
                     (not corridor_blocking_soon)
                     and (not path_crossing_threat)
                     and np.any(safe_non_stop_dyn)
-                    and (cur_safety_gap >= min_rel_gap)
+                    and (dyn_gap >= min_rel_gap)
                     and (cur_cross_gap >= self.cfg.dynamic_hard_margin_m + 0.04)
                 )
             else:
-                # 动态障碍已完全静止：只要完成去抖且存在硬可行绕行轨迹（安全净空 >= 静态硬裕量）即可有序绕行恢复
-                clear_now = bool(np.any(feasible_non_stop)) and (cur_safety_gap >= self.cfg.static_hard_margin_m)
+                # 动态障碍已完全静止：只要完成去抖且存在硬可行绕行轨迹即可有序绕行恢复
+                clear_now = bool(np.any(feasible_non_stop))
             if t_now >= self._contact_stop_hold_until_s and clear_now:
                 if self._contact_clear_since_s is None:
                     self._contact_clear_since_s = t_now
@@ -1812,7 +1766,7 @@ class LocalMPPIAvoidance:
         need_lane_escape = can_lane_escape and (not np.any(safe_non_stop_dyn))
         if (not np.any(feasible_non_stop)) or need_lane_escape:
             # 5a. 存在动态障碍且急停制动轨迹在 7.5 s 横穿窗内安全（或已距横穿 <= 1.0 s 无逃离时间）时进入 CONTACT_STOP 让行
-            if has_dynamic_eff and (not need_lane_escape) and ((min_all_gap[stop_prim_idx] >= 0.02 and end_cross_gap[stop_prim_idx] >= 0.02) or cur_cross_t <= 1.0):
+            if has_dynamic_eff and person_near and (not need_lane_escape) and ((min_all_gap[stop_prim_idx] >= 0.02 and end_cross_gap[stop_prim_idx] >= 0.02) or cur_cross_t <= 1.0):
                 self._contact_stop_active = True
                 self._contact_stop_hold_until_s = max(self._contact_stop_hold_until_s, t_now + self.cfg.contact_stop_min_hold_s)
                 self._contact_clear_since_s = None
@@ -1849,7 +1803,7 @@ class LocalMPPIAvoidance:
             r_px_s, r_py_s, r_yw_s, r_t_s, r_px, r_py, _ = self._rollout_trajectories(
                 pose=pose, U=rec_U, carrying=carrying, body_vx=body_vx, body_vy=body_vy, body_wz=body_wz,
             )
-            _, r_min_circ, r_min_all, _, _, r_end_cross = self._evaluate_trajectories_safety(
+            _, r_min_all, _, _, r_end_cross = self._evaluate_trajectories_safety(
                 pose, r_px_s, r_py_s, r_yw_s, r_t_s, obstacles, carrying, arm_raised, obs_eff_dyn,
             )
             # 末端安全净空须明确高于当前净空且过程不碰撞静矩形
@@ -1857,9 +1811,8 @@ class LocalMPPIAvoidance:
             for obs in obstacles:
                 ox_e = obs.x + (obs.vx * horizon if obs.is_dynamic else 0.0)
                 oy_e = obs.y + (obs.vy * horizon if obs.is_dynamic else 0.0)
-                g_e = self.safety_footprint_circle_gap(
-                    r_px_s[:, -1], r_py_s[:, -1], r_yw_s[:, -1], ox_e, oy_e, obs.radius,
-                    carrying=carrying, arm_raised=arm_raised, obs_z_max=obs.z_max,
+                g_e = robot_outline.gap_to_obstacle(
+                    r_px_s[:, -1], r_py_s[:, -1], r_yw_s[:, -1], obs, robot_outline.posture_of(carrying, arm_raised), ox_e, oy_e
                 )
                 r_end_circ = np.minimum(r_end_circ, g_e)
             r_score = np.minimum(r_min_all, r_end_cross) + 0.5 * r_end_circ
@@ -1977,7 +1930,7 @@ class LocalMPPIAvoidance:
             body_vy=body_vy,
             body_wz=body_wz,
         )
-        f_feas, _, _, f_dyn_hit, _, _ = self._evaluate_trajectories_safety(
+        f_feas, _, f_dyn_hit, _, _ = self._evaluate_trajectories_safety(
             pose, f_px_s, f_py_s, f_yw_s, f_t_s, obstacles, carrying, arm_raised, obs_eff_dyn,
         )
         if not bool(f_feas[0]):

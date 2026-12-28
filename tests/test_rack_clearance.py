@@ -68,12 +68,16 @@ def test_waypoint_shortcut_is_rejected_when_it_cuts_a_rack_corner() -> None:
     assert planner.is_rack_clear((0.55, -2.35), (2.60, -2.35), carrying=True)
 
 
-def test_global_planner_falls_back_to_tighter_margin_in_narrow_aisle() -> None:
-    """留足余量走不通时应退回较小余量给出绕行路径，而不是直线穿过障碍。"""
+@pytest.mark.parametrize("stack_x, passable", [(-0.75, True), (-0.45, False)])
+def test_global_planner_in_narrow_aisle(stack_x: float, passable: bool) -> None:
+    """通道宽 1.13 m：不能原地转身但能正着通过，应给出路线；宽 0.83 m：比摆臂还窄，应报告没有路。"""
     planner = GlobalGridPlanner.from_scene_config(_configs()[0])
-    obs = [CircleObstacle(-0.45, 0.0, 0.62, name="stack"), CircleObstacle(-2.90, 0.0, 1.25, name="wide_stack")]
+    obs = [CircleObstacle(stack_x, 0.0, 0.62, name="stack"), CircleObstacle(-2.90, 0.0, 1.25, name="wide_stack")]
     start, goal = StandPose(-0.60, 1.60, -1.57), StandPose(-0.60, -1.60, -1.57)
     wps = planner.plan_path(start, goal, carrying=False, lidar_obstacles=obs)
+    if not passable:
+        assert wps is None
+        return
     pts = [(start.x, start.y)] + [(w.x, w.y) for w in wps]
     assert len(wps) >= 2
     for o in obs:

@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from control.local_mppi_avoidance import CircleObstacle, StaticRectObstacle
+from control.robot_outline import LAYER_BOTTOM_M, RobotBody
 from interfaces import StandPose
 
 
@@ -29,18 +30,7 @@ class GlobalPlannerConfig:
     x_max: float = 5.75
     y_min: float = -4.60
     y_max: float = 3.20
-    resolution_m: float = 0.15
-    carrying_inflate_m: float = 0.36
-    empty_inflate_m: float = 0.30
-    workbench_inflate_m: float = 0.24
-    # 多层货架高于手臂，按上身外形 + 步态晃动余量膨胀；窄处无解时退回上面的通用膨胀
-    rack_carrying_inflate_m: float = 0.46
-    rack_empty_inflate_m: float = 0.48
-    # 工作台/输送线面高 0.80 m，空手摆动的手会扫到；从旁边或背后路过时同样留足余量
-    workbench_wide_inflate_m: float = 0.44
-    # 首选路径对随机障碍额外多留的余量（摆动的手指外缘约 0.45 m），走不通时去掉
-    obstacle_extra_inflate_m: float = 0.10
-    lidar_obs_extra_margin_m: float = 0.04
+    resolution_m: float = 0.10
     replan_hysteresis_m: float = 0.10
     proximity_weight: float = 1.6
 
@@ -53,8 +43,10 @@ class GlobalGridPlanner:
         rack_rects: Sequence[StaticRectObstacle],
         workbench_rects: Sequence[StaticRectObstacle],
         config: Optional[GlobalPlannerConfig] = None,
+        body: Optional[RobotBody] = None,
     ) -> None:
         self.cfg = config or GlobalPlannerConfig()
+        self.body = body or RobotBody()  # 行走者的外形：对不同高度的障碍各需离多远
         self.rack_rects: List[StaticRectObstacle] = list(rack_rects)
         self.workbench_rects: List[StaticRectObstacle] = list(workbench_rects)
 
@@ -65,9 +57,10 @@ class GlobalGridPlanner:
         ys = self.cfg.y_min + (np.arange(self.ny, dtype=np.float64) + 0.5) * self.cfg.resolution_m
         self._grid_x, self._grid_y = np.meshgrid(xs, ys, indexing="ij")
 
-        # 预计算静态基底占据栅格，键为 (持箱与否, 货架余量收紧, 工作台余量收紧)
-        self._static_occ: Dict[Tuple[bool, bool, bool], np.ndarray] = {
-            (c, tr, tb): self._build_static_grid(c, tr, tb) for c in (False, True) for tr in (False, True) for tb in (False, True)
+        self._shape_dist: Dict[int, Tuple[object, List[Tuple[np.ndarray, float]]]] = {}
+        # 预计算固定物体的占据栅格，键为 (持箱与否, 余量档位)
+        self._static_occ: Dict[Tuple[bool, int], np.ndarray] = {
+            (c, level): self._build_static_grid(c, level) for c in (False, True) for level in range(3)
         }
 
     @classmethod
@@ -75,16 +68,17 @@ class GlobalGridPlanner:
         cls,
         scene_config: Dict[str, Any],
         config: Optional[GlobalPlannerConfig] = None,
+        body: Optional[RobotBody] = None,
     ) -> "GlobalGridPlanner":
         rack_rects: List[StaticRectObstacle] = []
         pick_racks = scene_config.get("pick_racks", [])
         if pick_racks:
             for item in pick_racks:
                 rp = item.get("position_world", [1.20, 0.0, 0.0])
-                rack_rects.append(StaticRectObstacle(float(rp[0]), float(rp[1]), 0.22, 0.52, name=str(item.get("id", "rack"))))
+                rack_rects.append(StaticRectObstacle(float(rp[0]), float(rp[1]), 0.20, 0.50, name=str(item.get("id", "rack")), z_max=1.66))
         else:
             rp = scene_config.get("rack", {}).get("position_world", [1.20, 0.0, 0.0])
-            rack_rects.append(StaticRectObstacle(float(rp[0]), float(rp[1]), 0.22, 0.52, name="rack"))
+            rack_rects.append(StaticRectObstacle(float(rp[0]), float(rp[1]), 0.20, 0.50, name="rack", z_max=1.66))
 
         wb_rects: List[StaticRectObstacle] = []
         goal_stations = scene_config.get("goal_stations", [])
@@ -103,28 +97,15 @@ class GlobalGridPlanner:
         # 南侧接驳输送线（x∈[-1.12, 3.68], y∈[-4.25, -3.53]）为车间固定产线，加入先验静态禁行区
         wb_rects.append(StaticRectObstacle(1.28, -3.88, 2.42, 0.36, name="south_conveyor"))
 
-        return cls(rack_rects=rack_rects, workbench_rects=wb_rects, config=config)
+        return cls(rack_rects=rack_rects, workbench_rects=wb_rects, config=config, body=body)
 
-    def _build_static_grid(self, carrying: bool, tight_rack: bool, tight_bench: bool) -> np.ndarray:
+    def _build_static_grid(self, carrying: bool, level: int) -> np.ndarray:
         occ = np.zeros((self.nx, self.ny), dtype=bool)
-        if tight_rack:
-            inf_rack = self.cfg.carrying_inflate_m if carrying else self.cfg.empty_inflate_m
-        else:
-            inf_rack = self.cfg.rack_carrying_inflate_m if carrying else self.cfg.rack_empty_inflate_m
-        inf_wb = self.cfg.workbench_inflate_m if tight_bench else self.cfg.workbench_wide_inflate_m
-
-        for rect in self.rack_rects:
-            hit = (
-                (np.abs(self._grid_x - rect.cx) <= (rect.hx + inf_rack))
-                & (np.abs(self._grid_y - rect.cy) <= (rect.hy + inf_rack))
-            )
-            occ |= hit
-        for rect in self.workbench_rects:
-            hit = (
-                (np.abs(self._grid_x - rect.cx) <= (rect.hx + inf_wb))
-                & (np.abs(self._grid_y - rect.cy) <= (rect.hy + inf_wb))
-            )
-            occ |= hit
+        for rect in (*self.rack_rects, *self.workbench_rects):
+            inflate = self.body.clearances_m(carrying, rect.z_max)[level]
+            ex = np.maximum(np.abs(self._grid_x - rect.cx) - rect.hx, 0.0)
+            ey = np.maximum(np.abs(self._grid_y - rect.cy) - rect.hy, 0.0)
+            occ |= np.hypot(ex, ey) <= inflate
         return occ
 
     def _world_to_grid(self, x: float, y: float) -> Tuple[int, int]:
@@ -193,8 +174,7 @@ class GlobalGridPlanner:
             carrying=carrying,
             lidar_obstacles=lidar_obstacles,
             extra_margin_offset=-self.cfg.replan_hysteresis_m,
-            tight_rack=True,
-            tight_bench=True,
+            level=1,
         )
         return not self._line_is_free(occ, p0, p1)
 
@@ -203,20 +183,15 @@ class GlobalGridPlanner:
         carrying: bool,
         lidar_obstacles: Sequence[CircleObstacle],
         extra_margin_offset: float = 0.0,
-        tight_rack: bool = False,
-        tight_bench: bool = False,
-        wide_obstacles: bool = False,
+        level: int = 0,
     ) -> np.ndarray:
-        occ = self._static_occ[(bool(carrying), bool(tight_rack), bool(tight_bench))].copy()
-        base_inf = self.cfg.carrying_inflate_m if carrying else self.cfg.empty_inflate_m
-        if wide_obstacles:
-            base_inf += self.cfg.obstacle_extra_inflate_m
-        inf_r = max(0.18, base_inf + self.cfg.lidar_obs_extra_margin_m + extra_margin_offset)
+        occ = self._static_occ[(bool(carrying), level)].copy()
         for obs in lidar_obstacles:
             if obs.is_dynamic:
                 continue
-            r_eff = float(obs.radius) + inf_r
-            hit = ((self._grid_x - float(obs.x)) ** 2 + (self._grid_y - float(obs.y)) ** 2) <= (r_eff * r_eff)
+            hit = np.zeros_like(occ)
+            for dist, top in self._obstacle_distance(obs):
+                hit |= dist <= self.body.clearances_m(carrying, top)[level] + extra_margin_offset
             occ |= hit
         return occ
 
@@ -232,7 +207,7 @@ class GlobalGridPlanner:
 
         起点已在余量带内时（如刚离架），只要求沿途不再靠近货架。
         """
-        need = (self.cfg.rack_carrying_inflate_m if carrying else self.cfg.rack_empty_inflate_m) - 0.03
+        need = max((self.body.clearances_m(carrying, r.z_max)[1] for r in self.rack_rects), default=0.0)
         need = min(need, self.rack_clearance(*p0) - 0.01, self.rack_clearance(*p1) - 0.01)
         n = max(2, int(math.ceil(math.hypot(p1[0] - p0[0], p1[1] - p0[1]) / 0.04)))
         return all(
@@ -254,24 +229,34 @@ class GlobalGridPlanner:
         if math.hypot(goal.x - start.x, goal.y - start.y) < 0.20:
             return [goal]
         solid = self._build_solid_grid(lidar_obstacles)
-        # 余量由宽到窄依次尝试：全部留足 -> 随机障碍收紧 -> 货架收紧 -> 全部最小余量
-        for tight_rack, tight_bench, wide in (
-            (False, False, True),
-            (False, False, False),
-            (True, False, False),
-            (True, True, False),
-        ):
-            occ = self._build_occ_with_lidar(
-                carrying=carrying,
-                lidar_obstacles=lidar_obstacles,
-                tight_rack=tight_rack,
-                tight_bench=tight_bench,
-                wide_obstacles=wide,
-            )
+        # 从宽到窄依次尝试：处处能转身 -> 只能正着通过 -> 刚好挤过去
+        for level in range(3):
+            occ = self._build_occ_with_lidar(carrying=carrying, lidar_obstacles=lidar_obstacles, level=level)
             path = self._plan_on_grid(occ, solid, start, goal, pre_dock_dist_m)
             if path is not None and self._route_avoids_solid(solid, start, path):
                 return path
         return None
+
+    def _obstacle_distance(self, obs: CircleObstacle) -> List[Tuple[np.ndarray, float]]:
+        """各栅格到障碍表面的距离，按高度分开：[(距离表, 该部分高度), ...]。"""
+        if obs.shape is None:
+            return [(self._distance_to_points(np.array([[obs.x, obs.y]])) - float(obs.radius), obs.z_max)]
+        cached = self._shape_dist.get(id(obs.shape))
+        if cached is None or cached[0] is not obs.shape:
+            layer = np.digitize(obs.shape.tops_m, LAYER_BOTTOM_M)
+            parts = [
+                (self._distance_to_points(obs.shape.cells_xy[layer == k]) - 0.03, float(np.max(obs.shape.tops_m[layer == k])))
+                for k in np.unique(layer)
+            ]
+            if len(self._shape_dist) > 32:
+                self._shape_dist.clear()
+            cached = self._shape_dist[id(obs.shape)] = (obs.shape, parts)
+        return cached[1]
+
+    def _distance_to_points(self, xy: np.ndarray) -> np.ndarray:
+        """每个栅格中心到一组点的最近距离。"""
+        d2 = (self._grid_x[..., None] - xy[:, 0]) ** 2 + (self._grid_y[..., None] - xy[:, 1]) ** 2
+        return np.sqrt(np.min(d2, axis=-1))
 
     def _build_solid_grid(self, lidar_obstacles: Sequence[CircleObstacle]) -> np.ndarray:
         """实体本身占据的栅格（不含任何安全余量）：无论余量放多窄，路线都不允许穿过这里。"""
@@ -280,9 +265,10 @@ class GlobalGridPlanner:
             solid |= (np.abs(self._grid_x - rect.cx) <= rect.hx) & (np.abs(self._grid_y - rect.cy) <= rect.hy)
         for obs in lidar_obstacles:
             if not obs.is_dynamic:
-                # 雷达给出的是外接圆，实体按其内核计，避免把紧挨障碍站立的自身位置也算成实体
-                core_r = 0.6 * float(obs.radius)
-                solid |= (self._grid_x - float(obs.x)) ** 2 + (self._grid_y - float(obs.y)) ** 2 <= core_r * core_r
+                if obs.shape is not None:
+                    solid |= self._distance_to_points(obs.shape.cells_xy) <= 0.08
+                else:  # 还没看清的障碍只有外接圆，实体按其内核计，避免把紧挨着站立的自身位置也算成实体
+                    solid |= self._distance_to_points(np.array([[obs.x, obs.y]])) <= 0.6 * float(obs.radius)
         return solid
 
     def _route_avoids_solid(self, solid: np.ndarray, start: StandPose, route: Sequence[StandPose]) -> bool:

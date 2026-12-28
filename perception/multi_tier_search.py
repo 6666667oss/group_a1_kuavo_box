@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from interfaces import BoxDetection, StandPose
 from perception.box_detector import compute_head_gaze_for_world_point
@@ -145,6 +145,8 @@ class MultiTierRackSearcher:
         self.vp_idx: int = 0
         self._deferred_rack_ids: set[str] = set()
         self._revisited_rack_ids: set[str] = set()
+        self._other_side_rack_ids: set[str] = set()
+        self._box_rack_id: Optional[str] = None
         self.gaze_idx: int = 0
 
     def _gaze_sequence_for_rack(
@@ -243,8 +245,38 @@ class MultiTierRackSearcher:
         vp = self.current_viewpoint()
         if vp is None or vp.rack_id in self._deferred_rack_ids or self.vp_idx + 1 >= len(self.viewpoints):
             return False
+        if vp.rack_id == self._box_rack_id:
+            return False
         self._deferred_rack_ids.add(vp.rack_id)
         self.viewpoints.append(self.viewpoints.pop(self.vp_idx))
+        self.gaze_idx = 0
+        return True
+
+    def view_from_other_side(self, rack_id: str, current_yaw: float, box_seen: bool = False) -> bool:
+        """这一侧站不下或走不到时，改到同一货架的另一侧去看、去抓；每个货架最多一次。"""
+        rack = next((r for r in self.pick_racks if str(r.get("id", "R-01")) == rack_id), None)
+        if rack is None or rack_id in self._other_side_rack_ids:
+            return False
+        self._other_side_rack_ids.add(rack_id)
+        if box_seen:
+            self._box_rack_id = rack_id  # 已知箱子在这个货架上，不再去别的货架
+        yaw = 0.0 if abs(math.cos(current_yaw) + 1.0) < 0.5 else math.pi
+        pos = [float(v) for v in rack["position_world"]]
+        rack_pos = (pos[0], pos[1], pos[2] if len(pos) >= 3 else 0.0)
+        stand = StandPose(x=pos[0] - self.obs_dist_m * math.cos(yaw), y=pos[1], yaw=yaw)
+        other = SearchViewpoint(
+            rack_id=rack_id,
+            rack_pos=rack_pos,
+            approach_side="east" if yaw > 1.0 else "west",
+            rack_facing_yaw=yaw,
+            stand_pose=stand,
+            gaze_sequence=self._gaze_sequence_for_rack(stand, rack_pos),
+        )
+        vp = self.current_viewpoint()
+        if vp is not None and vp.rack_id == rack_id:
+            self.viewpoints[self.vp_idx] = other
+        else:
+            self.viewpoints.insert(self.vp_idx, other)
         self.gaze_idx = 0
         return True
 

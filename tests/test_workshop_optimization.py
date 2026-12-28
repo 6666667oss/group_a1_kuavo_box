@@ -79,14 +79,14 @@ def test_global_planner_cross_aisle_u_trap_and_lidar_z_max_estimation() -> None:
     wps_cross = gp.plan_path(StandPose(0.0, 0.0, 0.0), StandPose(3.63, 0.20, 0.0), carrying=True)
     assert len(wps_cross) >= 2
     assert any(w.y < -0.6 for w in wps_cross)
-    pts = [StandPose(0.0, 0.0, 0.0)] + wps_cross
+    pts = [StandPose(0.0, 0.0, 0.0)] + wps_cross[:-1]  # 最后一段是贴近工位的对接，不按行走余量检查
     for a, b in zip(pts[:-1], pts[1:]):
-        assert not gp.is_segment_blocked((a.x, a.y), (b.x, b.y), carrying=False)
+        assert not gp.is_segment_blocked((a.x, a.y), (b.x, b.y), carrying=True)
 
     # 2. 注入雷达感知到的 ST-01 多障碍 U 型夹角，A* 应规划绕出夹角的无碰撞全局路径
     u_obs = [
         CircleObstacle(x=-0.966, y=-2.518, radius=0.42, name="lidar_u1", z_max=0.99),
-        CircleObstacle(x=-2.453, y=-2.053, radius=0.44, name="lidar_u2", z_max=0.795),
+        CircleObstacle(x=-2.853, y=-2.053, radius=0.44, name="lidar_u2", z_max=0.795),
         CircleObstacle(x=-1.296, y=-1.025, radius=0.46, name="lidar_u3", z_max=0.55),
     ]
     wps_u = gp.plan_path(

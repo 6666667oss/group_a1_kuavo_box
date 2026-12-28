@@ -8,7 +8,9 @@
 2. 机身与手抱周转箱自遮挡滤波（在 base_link 坐标系下剔除自身躯干、双臂与持箱包络）；
 3. 已知静态工位先验滤波（剔除静态料架与工作台已知占位，仅保留走廊未建图静态/动态障碍）；
 4. 2D 欧氏连通聚类 + 单侧激光圆弧半径与中心补偿（修正激光只照到柱面迎光侧导致的中心前偏）；
-5. 多帧最近邻数据关联 + 指数平滑速度估计 + 动/静态迟滞判定 + 短时遮挡外推，直接输出 `CircleObstacle` 供局部 MPPI 避障。
+5. 多帧最近邻数据关联 + 指数平滑速度估计 + 动/静态迟滞判定 + 短时遮挡外推；
+6. 确认静止的目标写入 `ObstacleMap` 格子地图（按真实形状记忆），之后落在其上的点不再参与聚类；
+   行人和刚看到、还没确认的目标仍按圆形输出。
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import numpy as np
 
 from control.local_mppi_avoidance import CircleObstacle, StaticRectObstacle
 from interfaces import StandPose
+from perception.obstacle_map import ObstacleMap
 
 
 @dataclass
@@ -49,11 +52,11 @@ class LidarTrackerConfig:
     dyn_min_disp_wide_m: float = 0.30       # 宽体障碍（r>0.22m，如托盘纸箱堆/AMR）确认运动的滑窗最小净位移
     dyn_window_s: float = 0.90              # 滑窗位移统计时长（抑制静态大矩形物体因视角旋转产生的瞬时质心漂移）
     max_coast_s: float = 0.50               # 动态目标短暂遮挡下的航迹外推保持时长
-    static_persist_s: float = 6.0           # 仅短暂见过的静态目标（命中帧数不足 static_confirm_hits）的记忆时长
-    static_confirm_hits: int = 10           # 累计命中 10 帧（约 1 s）后视为可靠的静止障碍
-    static_confirmed_persist_s: float = 180.0  # 可靠静止障碍看不到时也不遗忘（雷达近身有盲区、抱箱或背对时会被遮挡）
-    clear_min_rays: int = 3                 # 单帧至少 3 条射线从障碍位置穿过、打到其后方，才算看到此处已空
-    clear_confirm_scans: int = 5            # 连续 5 帧看到已空后删除该障碍
+    static_persist_s: float = 6.0           # 尚未写入地图的静态目标看不到时的保留时长
+    static_confirm_hits: int = 10           # 累计命中 10 帧（约 1 s）且没有移动，确认为静止障碍并写入地图
+    person_clear_m: float = 0.10            # 行人周围这一圈内的点不写入地图
+    person_min_height_m: float = 1.35       # 又高又窄的目标按人处理：站着不动也不写入地图，随时可能走开
+    person_max_radius_m: float = 0.36
 
 
 @dataclass
@@ -70,7 +73,7 @@ class _LidarTrack:
     static_streak: int = 0
     last_seen_s: float = 0.0
     hits: int = 1
-    clear_streak: int = 0
+    part_of_known: bool = False  # 紧挨已知障碍，等着并入地图
     history: List[Tuple[float, float, float]] = field(default_factory=list)
 
 
@@ -96,6 +99,7 @@ class LidarObstacleTracker:
         self.cfg = config or LidarTrackerConfig()
         self.static_rects: List[StaticRectObstacle] = list(static_rects or [])
         self._tracks: List[_LidarTrack] = []
+        self.map = ObstacleMap()
         self._next_id: int = 1
         self._last_scan_time_s: float = -1.0
         self._last_result: LidarPerceptionResult = LidarPerceptionResult()
@@ -131,6 +135,7 @@ class LidarObstacleTracker:
 
     def reset(self) -> None:
         self._tracks.clear()
+        self.map.reset()
         self._next_id = 1
         self._last_scan_time_s = -1.0
         self._last_result = LidarPerceptionResult()
@@ -189,7 +194,7 @@ class LidarObstacleTracker:
         self,
         pts_world: np.ndarray,
         lidar_origin_world: np.ndarray,
-    ) -> List[Tuple[float, float, float, float]]:
+    ) -> List[Tuple[float, float, float, float, np.ndarray]]:
         """2D 欧氏连通聚类并按单侧迎光圆弧几何补偿反推障碍圆心、半径与纯点云 3D 顶部高度 z_max。"""
         n = len(pts_world)
         if n < self.cfg.min_cluster_pts:
@@ -198,7 +203,7 @@ class LidarObstacleTracker:
         xy = pts_world[:, :2]
         eps2 = float(self.cfg.cluster_eps_m) ** 2
         visited = np.zeros(n, dtype=bool)
-        detections: List[Tuple[float, float, float, float]] = []
+        detections: List[Tuple[float, float, float, float, np.ndarray]] = []
 
         ox, oy = float(lidar_origin_world[0]), float(lidar_origin_world[1])
 
@@ -256,7 +261,7 @@ class LidarObstacleTracker:
             center_xy = mean_xy + comp_shift * u_ray
             # 纯点云估计障碍顶部高度（+4 cm 保守裕度补偿激光线束垂直间隔）
             est_z_max = float(np.clip(float(np.max(pts_world[cluster_idx, 2])) + 0.04, 0.35, 1.80))
-            detections.append((float(center_xy[0]), float(center_xy[1]), est_r, est_z_max))
+            detections.append((float(center_xy[0]), float(center_xy[1]), est_r, est_z_max, pts_world[cluster_idx]))
 
         return detections
 
@@ -271,9 +276,19 @@ class LidarObstacleTracker:
         """融合一帧新的头部激光雷达点云，更新障碍航迹并返回局部避障障碍列表。"""
         raw_count = int(len(points_world)) if points_world is not None else 0
         obs_pts = self._filter_corridor_points(points_world, robot_pose, carrying)
-        detections = self._cluster_2d_obstacles(obs_pts, lidar_origin_world)
-
         t_now = float(sim_time_s)
+
+        # 已知静止障碍上的点只用来刷新地图；剩下的才去聚类，行人贴着障碍走过时也不会和它粘成一团
+        known = self.map.explains(obs_pts) if len(obs_pts) else np.zeros(0, dtype=bool)
+        by_person = np.zeros(len(obs_pts), dtype=bool)
+        for tr in self._tracks:
+            if tr.is_dynamic and len(obs_pts):
+                age = t_now - tr.last_seen_s
+                by_person |= np.hypot(obs_pts[:, 0] - tr.x - tr.vx * age, obs_pts[:, 1] - tr.y - tr.vy * age) < (
+                    tr.radius + self.cfg.person_clear_m
+                )
+        self.map.update(obs_pts[known & ~by_person], points_world, lidar_origin_world)
+        detections = self._cluster_2d_obstacles(obs_pts[~known | by_person], lidar_origin_world)
         matched_tracks: set[int] = set()
         matched_dets: set[int] = set()
 
@@ -283,7 +298,7 @@ class LidarObstacleTracker:
             dt_t = max(0.0, t_now - tr.last_seen_s)
             px = tr.x + tr.vx * dt_t
             py = tr.y + tr.vy * dt_t
-            for di, (dx, dy, _, _) in enumerate(detections):
+            for di, (dx, dy, *_) in enumerate(detections):
                 dist = math.hypot(dx - px, dy - py)
                 if dist <= self.cfg.assoc_gate_m:
                     pairs.append((dist, ti, di))
@@ -295,7 +310,7 @@ class LidarObstacleTracker:
             matched_tracks.add(ti)
             matched_dets.add(di)
             tr = self._tracks[ti]
-            mx, my, mr, mz = detections[di]
+            mx, my, mr, mz, cluster_pts = detections[di]
             dt = t_now - tr.last_seen_s
             if dt >= 0.04:
                 inst_vx = (mx - tr.x) / dt
@@ -358,12 +373,19 @@ class LidarObstacleTracker:
                 tr.z_max = 0.985 * tr.z_max + 0.015 * mz
             tr.last_seen_s = t_now
             tr.hits += 1
-            tr.clear_streak = 0
+            looks_like_person = tr.z_max >= self.cfg.person_min_height_m and tr.radius <= self.cfg.person_max_radius_m
+            tr.part_of_known = not looks_like_person and not tr.is_dynamic and self.map.touches(cluster_pts)
+            need_hits = 3 if tr.part_of_known else self.cfg.static_confirm_hits
+            settled = tr.hits >= need_hits and not tr.is_dynamic and tr.dyn_streak == 0
+            if settled and not looks_like_person:
+                self.map.add(cluster_pts)
+                tr.last_seen_s = -math.inf  # 已由地图接管
 
         # 新建未匹配聚类的航迹
-        for di, (mx, my, mr, mz) in enumerate(detections):
+        for di, (mx, my, mr, mz, cluster_pts) in enumerate(detections):
             if di in matched_dets:
                 continue
+            looks_like_person = mz >= self.cfg.person_min_height_m and mr <= self.cfg.person_max_radius_m
             self._tracks.append(
                 _LidarTrack(
                     track_id=self._next_id,
@@ -372,21 +394,13 @@ class LidarObstacleTracker:
                     radius=mr,
                     z_max=mz,
                     last_seen_s=t_now,
+                    part_of_known=not looks_like_person and self.map.touches(cluster_pts),
                     history=[(t_now, mx, my)],
                 )
             )
             self._next_id += 1
 
-        # 淘汰航迹：动态/短暂目标按时间过期；可靠的静止障碍要等射线确实穿过该位置（看到已空）才删除
-        kept_tracks: List[_LidarTrack] = []
-        for tr in self._tracks:
-            age = t_now - tr.last_seen_s
-            if age > 1e-6 and not tr.is_dynamic:
-                seen_empty = self._count_rays_through(tr, points_world, lidar_origin_world) >= self.cfg.clear_min_rays
-                tr.clear_streak = tr.clear_streak + 1 if seen_empty else 0
-            if age <= self._track_ttl_s(tr) and tr.clear_streak < self.cfg.clear_confirm_scans:
-                kept_tracks.append(tr)
-        self._tracks = kept_tracks
+        self._tracks = [tr for tr in self._tracks if t_now - tr.last_seen_s <= self._track_ttl_s(tr)]
         self._last_scan_time_s = t_now
 
         result = LidarPerceptionResult(
@@ -402,34 +416,15 @@ class LidarObstacleTracker:
     def _track_ttl_s(self, tr: _LidarTrack) -> float:
         if tr.is_dynamic or tr.hits < 2:
             return self.cfg.max_coast_s
-        if tr.hits < self.cfg.static_confirm_hits:
-            return self.cfg.static_persist_s
-        return self.cfg.static_confirmed_persist_s
-
-    @staticmethod
-    def _count_rays_through(tr: _LidarTrack, points_world: np.ndarray, lidar_origin_world: np.ndarray) -> int:
-        """统计从障碍记忆位置的中心区域穿过、且打到其后方的射线数（真有障碍时这些射线会被挡住）。"""
-        if points_world is None or len(points_world) == 0:
-            return 0
-        o = np.asarray(lidar_origin_world, dtype=np.float64).reshape(3)
-        d = np.asarray(points_world, dtype=np.float64).reshape(-1, 3) - o
-        c = np.array([tr.x - o[0], tr.y - o[1]])
-        core_r = 0.5 * tr.radius
-        len2 = np.maximum(d[:, 0] ** 2 + d[:, 1] ** 2, 1e-9)
-        s = (d[:, 0] * c[0] + d[:, 1] * c[1]) / len2  # 射线水平投影离障碍中心最近处的比例位置
-        miss = np.hypot(s * d[:, 0] - c[0], s * d[:, 1] - c[1])
-        z_at = o[2] + s * d[:, 2]
-        beyond = (1.0 - s) * np.sqrt(len2) > core_r
-        through = (s > 0.0) & beyond & (miss <= core_r) & (z_at > 0.05) & (z_at < 0.6 * tr.z_max)
-        return int(np.count_nonzero(through))
+        return self.cfg.static_persist_s
 
     def predict_obstacles(self, sim_time_s: float) -> List[CircleObstacle]:
         """在两帧 10 Hz 雷达扫描之间，利用雷达自估计速度匀速外推当前障碍位置。"""
         t_now = float(sim_time_s)
-        out: List[CircleObstacle] = []
+        out: List[CircleObstacle] = list(self.map.objects)
         for tr in self._tracks:
             dt = max(0.0, t_now - tr.last_seen_s)
-            if dt > self._track_ttl_s(tr):
+            if dt > self._track_ttl_s(tr) or tr.part_of_known:
                 continue
             vx = tr.vx if tr.is_dynamic else 0.0
             vy = tr.vy if tr.is_dynamic else 0.0

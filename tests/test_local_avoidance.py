@@ -7,6 +7,7 @@ from pathlib import Path
 
 import yaml
 
+from control import robot_outline
 from control.local_mppi_avoidance import (
     CircleObstacle,
     LocalMPPIAvoidance,
@@ -339,7 +340,7 @@ def test_freebase_e2e_random_scene_with_lidar_and_global_planner() -> None:
 
 
 def test_legacy_two_circle_clearance_unchanged() -> None:
-    """验证历史双圆代理净空契约（0.26 m）保持兼容，同时内部安全包络正确计入空手前臂宽与持箱真实 OBB。"""
+    """验证历史双圆代理净空契约（0.26 m）保持兼容，同时内部安全净空取自统一外形表。"""
     la = LocalMPPIAvoidance()
     assert math.isclose(la.cfg.torso_radius_m, 0.25, abs_tol=1e-9)
     assert math.isclose(la.cfg.box_forward_offset_m, 0.34, abs_tol=1e-9)
@@ -349,9 +350,9 @@ def test_legacy_two_circle_clearance_unchanged() -> None:
     obs = [CircleObstacle(x=0.65, y=0.0, radius=0.14, is_dynamic=False)]
     assert math.isclose(la.current_min_clearance(pose, obs, carrying=False), 0.26, abs_tol=1e-6)
     safe_empty = la.current_safety_clearance(pose, obs, carrying=False, arm_raised=False)
-    assert math.isclose(safe_empty, 0.165, abs_tol=1e-6)
+    assert math.isclose(safe_empty, 0.65 - 0.14 - robot_outline.reach_table("empty", 0.96)[0], abs_tol=1e-6)
     safe_carry = la.current_safety_clearance(pose, obs, carrying=True)
-    assert math.isclose(safe_carry, 0.075, abs_tol=1e-6)
+    assert math.isclose(safe_carry, 0.65 - 0.14 - robot_outline.reach_table("carrying", 0.96)[0], abs_tol=1e-6)
 
 
 def test_corridor_collision_latched_at_500hz() -> None:
@@ -539,11 +540,11 @@ def test_fused_command_rechecked_for_collision() -> None:
     u_seq = la._warm_u
     assert u_seq is not None
     px_s, py_s, yw_s, t_s, _, _, _ = la._rollout_trajectories(pose, u_seq[None, :, :], carrying=False)
-    feas, min_circ, _, _, _, _ = la._evaluate_trajectories_safety(
+    feas, min_gap, _, _, _ = la._evaluate_trajectories_safety(
         pose, px_s, py_s, yw_s, t_s, obs, carrying=False, arm_raised=False, obs_eff_dyn={"center_pillar": False}
     )
     assert bool(feas[0]) is True
-    assert float(min_circ[0]) >= la.cfg.static_hard_margin_m - 1e-6
+    assert float(min_gap[0]) >= la.cfg.static_hard_margin_m - 1e-6
 
 
 def test_dynamic_obstacle_stopping_preserves_safety() -> None:
@@ -565,14 +566,14 @@ def test_safe_yield_pose_before_crossing() -> None:
     """验证 7.5 s 横穿预测在进入危险扫掠带前即择优停让，且当前站位不安全时主动移入安全候车区。"""
     rects = [
         StaticRectObstacle(1.20, 0.0, 0.25, 0.50, name="rack"),
-        StaticRectObstacle(0.0, -1.50, 0.45, 0.30, name="workbench"),
+        StaticRectObstacle(0.0, -1.75, 0.45, 0.30, name="workbench"),
     ]
     la = LocalMPPIAvoidance(static_rects=rects)
     la.reset()
     dec_tr = la.compute_avoidance_cmd(
         pose=StandPose(0.40, 0.0, 0.0),
         target=StandPose(0.0, -0.98, -0.5 * math.pi),
-        obstacles=[CircleObstacle(-0.25, -0.50, 0.14, vx=0.28, vy=0.0, is_dynamic=True, name="worker")],
+        obstacles=[CircleObstacle(-0.25, -0.70, 0.14, vx=0.28, vy=0.0, is_dynamic=True, name="worker")],
         sim_time_s=14.0,
         carrying=True,
         tick_index=1400,
@@ -624,7 +625,7 @@ def test_cached_decision_refreshes_clearance() -> None:
     )
     assert d1.replan_executed is False
     expected_gap = math.hypot(0.82, 0.60) - (0.14 + 0.25)
-    expected_safe = math.hypot(0.82, 0.60) - (0.14 + la.cfg.empty_arm_radius_m)
+    expected_safe = float(robot_outline.gap_to_circle(0.0, 0.0, 0.0, 0.82, 0.60, 0.14, "empty", 0.96))
     assert math.isclose(d1.min_clearance_m, expected_gap, abs_tol=1e-6)
     assert math.isclose(d1.safety_clearance_m, expected_safe, abs_tol=1e-6)
     assert d1.min_clearance_m != d0.min_clearance_m

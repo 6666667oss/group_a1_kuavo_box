@@ -38,6 +38,13 @@ class PedestrianState:
     waiting: bool = False
 
 
+class _PedestrianBody:
+    """行人（半径 0.18 m）规划路线时与物体保持的距离：平时 0.42 m，窄处 0.30 m。"""
+
+    def clearances_m(self, carrying: bool, height_m: float) -> Tuple[float, ...]:
+        return 0.42, 0.30, 0.30
+
+
 class DynamicPedestrianController:
     """随机路径车间巡检行人控制器（100 Hz 步进，速度可配）。"""
 
@@ -65,12 +72,8 @@ class DynamicPedestrianController:
             y_min=-3.35,
             y_max=2.85,
             resolution_m=0.15,
-            carrying_inflate_m=0.38,
-            empty_inflate_m=0.36,
-            workbench_inflate_m=0.30,
-            lidar_obs_extra_margin_m=0.06,
         )
-        self._planner = GlobalGridPlanner.from_scene_config(scene_config, config=ped_cfg)
+        self._planner = GlobalGridPlanner.from_scene_config(scene_config, config=ped_cfg, body=_PedestrianBody())
         self._static_obs: List[CircleObstacle] = [
             CircleObstacle(
                 x=float(o["pos"][0]),
