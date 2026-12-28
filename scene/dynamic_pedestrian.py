@@ -146,7 +146,8 @@ class DynamicPedestrianController:
         avoid_xy: Optional[Tuple[float, float]] = None,
         min_goal_dist: float = 2.0,
         avoid_robot_as_obs: bool = False,
-    ) -> None:
+    ) -> bool:
+        """换一个能走到的随机目的地；周围暂时都走不通时返回 False，调用方原地等待后再试。"""
         cur_pose = StandPose(x=self._x, y=self._y, yaw=self._yaw)
         plan_obs = list(self._static_obs)
         if avoid_robot_as_obs and avoid_xy is not None:
@@ -172,16 +173,32 @@ class DynamicPedestrianController:
                 carrying=False,
                 lidar_obstacles=plan_obs,
             )
-            if wps:
+            if wps is not None:
                 self._waypoints = [(float(w.x), float(w.y)) for w in wps]
                 self._wp_idx = 0
                 dx = self._waypoints[0][0] - self._x
                 dy = self._waypoints[0][1] - self._y
                 if math.hypot(dx, dy) > 1e-3:
                     self._yaw = math.atan2(dy, dx)
-                return
-        self._waypoints = [(self._x, self._y)]
+                return True
+        self._waypoints = []
         self._wp_idx = 0
+        return False
+
+    def _solid_gap(self, x: float, y: float) -> float:
+        """行人身体表面到最近实体（货架、工作台、输送线、静止障碍）的距离；负值表示已侵入。"""
+        gap = float("inf")
+        for r in (*self._planner.rack_rects, *self._planner.workbench_rects):
+            dx, dy = abs(x - r.cx) - r.hx, abs(y - r.cy) - r.hy
+            gap = min(gap, math.hypot(max(dx, 0.0), max(dy, 0.0)) + min(max(dx, dy), 0.0))
+        for o in self._static_obs:
+            gap = min(gap, math.hypot(x - o.x, y - o.y) - o.radius)
+        return gap - self.radius_m
+
+    def _wait(self, now_s: float) -> PedestrianState:
+        self._vx, self._vy = 0.0, 0.0
+        self._pause_until_s = now_s + 0.8
+        return self.get_state()
 
     def get_state(self) -> PedestrianState:
         return PedestrianState(
@@ -210,8 +227,10 @@ class DynamicPedestrianController:
             self._vx, self._vy = 0.0, 0.0
             return self.get_state()
 
-        if self._wp_idx >= len(self._waypoints):
-            self._pick_new_random_route(avoid_xy=(robot_pose.x, robot_pose.y), min_goal_dist=2.0)
+        if self._wp_idx >= len(self._waypoints) and not self._pick_new_random_route(
+            avoid_xy=(robot_pose.x, robot_pose.y), min_goal_dist=2.0
+        ):
+            return self._wait(t_now)
 
         tx, ty = self._waypoints[self._wp_idx]
         dx = tx - self._x
@@ -253,6 +272,12 @@ class DynamicPedestrianController:
         step_d = min(dist_wp, self.speed_mps * dt)
         nx = self._x + ux * step_d
         ny = self._y + uy * step_d
+        # 行人位置由程序直接设定，物理引擎挡不住它：每一步都确认不会走进实体，否则停下换路
+        next_gap = self._solid_gap(nx, ny)
+        if next_gap < 0.0 and next_gap < self._solid_gap(self._x, self._y):
+            self._waypoints = []
+            self._wp_idx = 0
+            return self._wait(t_now)
         self._vx = (nx - self._x) / dt
         self._vy = (ny - self._y) / dt
         self._x = nx

@@ -140,8 +140,11 @@ class GlobalGridPlanner:
             self.cfg.y_min + (iy + 0.5) * self.cfg.resolution_m,
         )
 
-    def _nearest_free_cell(self, occ: np.ndarray, start_cell: Tuple[int, int], max_radius: int = 8) -> Tuple[int, int]:
-        sx, sy = start_cell
+    def _nearest_free_cell(
+        self, occ: np.ndarray, solid: np.ndarray, xy: Tuple[float, float], max_radius: int = 8
+    ) -> Optional[Tuple[int, int]]:
+        """离 xy 最近、且中间没有实体阻隔的空格；没有则返回 None。"""
+        sx, sy = self._world_to_grid(*xy)
         if not occ[sx, sy]:
             return sx, sy
         best = None
@@ -152,14 +155,19 @@ class GlobalGridPlanner:
                     if max(abs(dx), abs(dy)) != r:
                         continue
                     nx_, ny_ = sx + dx, sy + dy
-                    if 0 <= nx_ < self.nx and 0 <= ny_ < self.ny and (not occ[nx_, ny_]):
+                    if (
+                        0 <= nx_ < self.nx
+                        and 0 <= ny_ < self.ny
+                        and (not occ[nx_, ny_])
+                        and self._line_is_free(solid, xy, self._grid_to_world(nx_, ny_))
+                    ):
                         d2 = dx * dx + dy * dy
                         if d2 < best_d2:
                             best_d2 = d2
                             best = (nx_, ny_)
             if best is not None:
                 return best
-        return sx, sy
+        return None
 
     def _line_is_free(self, occ: np.ndarray, p0: Tuple[float, float], p1: Tuple[float, float]) -> bool:
         dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
@@ -238,10 +246,14 @@ class GlobalGridPlanner:
         carrying: bool = False,
         lidar_obstacles: Sequence[CircleObstacle] = (),
         pre_dock_dist_m: float = 0.0,
-    ) -> List[StandPose]:
-        """规划从 start 到 goal 的无碰撞平滑路点队列（末项恒为 goal）。"""
+    ) -> Optional[List[StandPose]]:
+        """规划从 start 到 goal 的平滑路点队列（末项恒为 goal）；没有路时返回 None。
+
+        返回的每一段都保证不穿过货架、工作台、输送线和已知静止障碍的实体。
+        """
         if math.hypot(goal.x - start.x, goal.y - start.y) < 0.20:
             return [goal]
+        solid = self._build_solid_grid(lidar_obstacles)
         # 余量由宽到窄依次尝试：全部留足 -> 随机障碍收紧 -> 货架收紧 -> 全部最小余量
         for tight_rack, tight_bench, wide in (
             (False, False, True),
@@ -256,19 +268,38 @@ class GlobalGridPlanner:
                 tight_bench=tight_bench,
                 wide_obstacles=wide,
             )
-            path, found = self._plan_on_grid(occ, start, goal, pre_dock_dist_m)
-            if found:
-                break
-        return path
+            path = self._plan_on_grid(occ, solid, start, goal, pre_dock_dist_m)
+            if path is not None and self._route_avoids_solid(solid, start, path):
+                return path
+        return None
+
+    def _build_solid_grid(self, lidar_obstacles: Sequence[CircleObstacle]) -> np.ndarray:
+        """实体本身占据的栅格（不含任何安全余量）：无论余量放多窄，路线都不允许穿过这里。"""
+        solid = np.zeros((self.nx, self.ny), dtype=bool)
+        for rect in (*self.rack_rects, *self.workbench_rects):
+            solid |= (np.abs(self._grid_x - rect.cx) <= rect.hx) & (np.abs(self._grid_y - rect.cy) <= rect.hy)
+        for obs in lidar_obstacles:
+            if not obs.is_dynamic:
+                # 雷达给出的是外接圆，实体按其内核计，避免把紧挨障碍站立的自身位置也算成实体
+                core_r = 0.6 * float(obs.radius)
+                solid |= (self._grid_x - float(obs.x)) ** 2 + (self._grid_y - float(obs.y)) ** 2 <= core_r * core_r
+        return solid
+
+    def _route_avoids_solid(self, solid: np.ndarray, start: StandPose, route: Sequence[StandPose]) -> bool:
+        pts = [(start.x, start.y)] + [(w.x, w.y) for w in route]
+        if solid[self._world_to_grid(*pts[-1])]:
+            return False
+        return all(self._line_is_free(solid, p, q) for p, q in zip(pts[:-1], pts[1:]))
 
     def _plan_on_grid(
         self,
         occ: np.ndarray,
+        solid: np.ndarray,
         start: StandPose,
         goal: StandPose,
         pre_dock_dist_m: float,
-    ) -> Tuple[List[StandPose], bool]:
-        """在给定占据栅格上做 A* + 视线拉直，返回 (路点, 是否找到)；无解时路点退化为直达。"""
+    ) -> Optional[List[StandPose]]:
+        """在给定占据栅格上做 A* + 视线拉直；没有路时返回 None。"""
         dist_direct = math.hypot(goal.x - start.x, goal.y - start.y)
 
         # 若指定台前预对准点（如进入工作台前 0.65 m 处），先规划至预对准点，再直线对正进位
@@ -284,10 +315,13 @@ class GlobalGridPlanner:
 
         # 快速路径：若起终点直线本身完全无障碍，直接返回直达/预对准路点，不产生多余绕弯
         if self._line_is_free(occ, (start.x, start.y), (nav_goal.x, nav_goal.y)):
-            return ([nav_goal, goal] if append_final_goal else [goal]), True
+            return [nav_goal, goal] if append_final_goal else [goal]
 
-        s_cell = self._nearest_free_cell(occ, self._world_to_grid(start.x, start.y))
-        g_cell = self._nearest_free_cell(occ, self._world_to_grid(nav_goal.x, nav_goal.y))
+        # 起终点落在安全余量内时，先退到最近的空格；退出去的这一小段同样不允许穿过实体
+        s_cell = self._nearest_free_cell(occ, solid, (start.x, start.y))
+        g_cell = self._nearest_free_cell(occ, solid, (nav_goal.x, nav_goal.y))
+        if s_cell is None or g_cell is None:
+            return None
 
         # 轻度离障软代价（远离占据格 1~2 格略优，避免贴料架/障碍物尖角摩擦）
         near_occ = np.zeros_like(occ)
@@ -347,14 +381,16 @@ class GlobalGridPlanner:
                     heapq.heappush(pq, (ng + h, nxt))
 
         if not found:
-            return ([nav_goal, goal] if append_final_goal else [goal]), False
+            return None
 
         # 回溯栅格路径
         raw_pts: List[Tuple[float, float]] = [(nav_goal.x, nav_goal.y)]
+        if g_cell != self._world_to_grid(nav_goal.x, nav_goal.y):
+            raw_pts.append(self._grid_to_world(*g_cell))
         cur = g_cell
         while cur in came_from:
             cur = came_from[cur]
-            if cur != s_cell:
+            if cur != s_cell or s_cell != self._world_to_grid(start.x, start.y):
                 raw_pts.append(self._grid_to_world(cur[0], cur[1]))
         raw_pts.append((start.x, start.y))
         raw_pts.reverse()
@@ -388,4 +424,4 @@ class GlobalGridPlanner:
             waypoints = [nav_goal]
         if append_final_goal:
             waypoints.append(goal)
-        return waypoints, True
+        return waypoints

@@ -31,7 +31,6 @@ from control.local_mppi_avoidance import (
     compute_arm_fade_q,
 )
 from control.pregrasp_check import PreGraspChecker, PreGraspCheckResult
-from control.rack_guard import guard_rack_clearance
 from control.trajectory import DualArmTrajectory, interpolate_pose, quintic_interp
 from interfaces import BoxDetection, DualArmTargets, GraspFeedback, StandPose, TrialRecord
 from perception.box_detector import (
@@ -49,6 +48,7 @@ from perception.multi_tier_search import (
 )
 from perception.place_checker import PlaceChecker
 from planning.global_planner import GlobalGridPlanner
+from planning.route_keeper import RouteKeeper
 from planning.grasp_points import make_transform, rot_y, rot_z
 from planning.stand_planner import check_box_in_target_zone, wrap_angle_rad
 from planning.state_machine import PlaceCheckInput, TaskState, TaskStateMachine
@@ -423,6 +423,7 @@ def run_episode(
         detector = BoxDetector(control_config=ctrl_cfg, scene_config=scene_cfg)
         checker = PlaceChecker(scene_config=scene_cfg, control_config=ctrl_cfg)
         global_planner = GlobalGridPlanner.from_scene_config(scene_cfg)
+        route = RouteKeeper(global_planner)
 
         avoidance_mode = str(episode_cfg.avoidance_mode or "none").lower()
         placed_obstacles: List[Dict[str, Any]] = list(reset_info.get("active_obstacles", []))
@@ -460,7 +461,6 @@ def run_episode(
         stage_global_goal_xy: Optional[Tuple[float, float]] = None
         vis_state_key: Optional[TaskState] = None
         last_mppi_decision: Optional[AvoidanceDecision] = None
-        last_global_replan_s: float = -10.0
 
         # 未知货架 × 上中下三层全自主巡检与头部主动搜索（零真值泄漏）：
         # formal 模式下由 MultiTierRackSearcher 按起点最近优先巡检 4 联货架并扫描三层，发现箱体后再纯视觉推断货架与层高
@@ -501,7 +501,7 @@ def run_episode(
         _yaw_home_to_obs = abs(wrap_angle_rad(home_pose.yaw - rack_obs_pose.yaw))
         pre_perceive_active: bool = (_dist_home_to_obs > 0.48) or (_yaw_home_to_obs > math.radians(30.0))
         pre_perceive_wps: List[StandPose] = (
-            global_planner.plan_path(home_pose, rack_obs_pose, carrying=False) if pre_perceive_active else []
+            route.plan(home_pose, rack_obs_pose, 0.0, carrying=False) if pre_perceive_active else []
         )
         pre_perceive_wp_idx: int = 0
         pre_perceive_start_s: float = 0.0
@@ -523,19 +523,22 @@ def run_episode(
         def _go_to_current_viewpoint(base: StandPose, t_s: float) -> None:
             """把巡检目标切换到搜索器当前观察点，并重新规划先导路径。"""
             nonlocal _rack_xy_init, _rack_yaw_init, rack_obs_pose, pre_perceive_wps, pre_perceive_wp_idx
-            nonlocal pre_perceive_active, last_waypoint, last_global_replan_s
+            nonlocal pre_perceive_active, last_waypoint
             vp_next = rack_searcher.current_viewpoint()
             assert vp_next is not None
             _rack_xy_init = list(vp_next.rack_pos)
             _rack_yaw_init = float(vp_next.rack_facing_yaw)
             rack_obs_pose = vp_next.stand_pose
-            pre_perceive_wps = global_planner.plan_path(
-                base, rack_obs_pose, carrying=False, lidar_obstacles=active_corridor_obstacles
+            pre_perceive_wps = route.plan(
+                base,
+                rack_obs_pose,
+                t_s,
+                carrying=False,
+                obstacles=active_corridor_obstacles,
             )
             pre_perceive_wp_idx = 0
             pre_perceive_active = True
             last_waypoint = None
-            last_global_replan_s = t_s
 
         def _can_advance_waypoint(wps: List[StandPose], idx: int, base: StandPose, carrying: bool) -> bool:
             """中间路点能否提前切向下一段：接近路点后，还要求切过去的直线不会蹭到货架端头。"""
@@ -604,15 +607,7 @@ def run_episode(
                 static_rects_list.append(StaticRectObstacle(float(wb_pos_cfg[0]), float(wb_pos_cfg[1]), 0.45, 0.30, name="workbench"))
             static_rects_list.append(StaticRectObstacle(1.28, -3.88, 2.42, 0.36, name="south_conveyor"))
             avoid_static_rects = list(static_rects_list)
-            # 局部避障用货架真实外沿 0.40 × 1.00 m 并标注为高货架（高于手臂），按上身外形保持距离
-            rack_ids = {str(r_item.get("id", "rack")) for r_item in scene_cfg.get("pick_racks", [])}
-            local_avoid = LocalMPPIAvoidance(
-                config=avoid_cfg,
-                static_rects=[
-                    StaticRectObstacle(r.cx, r.cy, 0.20, 0.50, name=r.name, z_max=1.60) if r.name in rack_ids else r
-                    for r in avoid_static_rects
-                ],
-            )
+            local_avoid = LocalMPPIAvoidance(config=avoid_cfg, static_rects=avoid_static_rects)
             local_avoid.reset()
             if env.is_freebase:
                 arm_sweep_checker = ArmSweepChecker(
@@ -976,18 +971,6 @@ def run_episode(
             if lidar_avoidance_enabled and env.has_any_obstacle_collision(latched=True):
                 obs_collision_count += 1
 
-            if local_avoid is not None:
-                # 靠架/离架时允许贴近正在作业的货架，其余阶段对所有货架保持上身余量
-                local_avoid.dock_rect_name = (
-                    min(
-                        (r for r in local_avoid.static_rects if r.z_max >= avoid_cfg.tall_rect_min_z_m),
-                        key=lambda r: math.hypot(r.cx - float(_rack_xy_init[0]), r.cy - float(_rack_xy_init[1])),
-                        default=StaticRectObstacle(0.0, 0.0, 0.0, 0.0, name=""),
-                    ).name
-                    if fsm.state in (TaskState.APPROACH_RACK, TaskState.CLEAR_RACK)
-                    else None
-                )
-
             # 2. 底座非阻塞控制与状态反馈
             fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
             fb_approach_arm_cmd: Optional[np.ndarray] = None
@@ -1015,15 +998,15 @@ def run_episode(
                             rack_obs_pose = new_obs_pose
                             if not episode_cfg.debug_gt:
                                 rack_searcher.update_current_stand_pose(new_obs_pose)
-                            pre_perceive_wps = global_planner.plan_path(
+                            pre_perceive_wps = route.plan(
                                 cur_base,
                                 rack_obs_pose,
+                                now_s,
                                 carrying=False,
-                                lidar_obstacles=active_corridor_obstacles,
+                                obstacles=active_corridor_obstacles,
                             )
                             pre_perceive_wp_idx = 0
                             last_waypoint = None
-                            last_global_replan_s = now_s
                     pp_far = math.hypot(cur_base.x - rack_obs_pose.x, cur_base.y - rack_obs_pose.y) > 0.65
                     pp_stalled = lidar_avoidance_enabled and _is_stalled(cur_base, now_s)
                     if pp_stalled and not pp_far and env.is_freebase and not episode_cfg.debug_gt:
@@ -1032,18 +1015,21 @@ def run_episode(
                         if abs(wrap_angle_rad(bearing - cur_base.yaw)) < 0.9:
                             rack_searcher.update_current_stand_pose(cur_base)
                             pp_observe_here = True
-                    if pp_stalled and pp_far:
+                    if pp_stalled and pp_far and not route.blocked:
                         pp_stall_count += 1
-                        # 连续两次停滞说明这条路暂时走不通：先去看其他货架，稍后再回来
-                        if pp_stall_count >= 2 and (not episode_cfg.debug_gt) and rack_searcher.defer_current_viewpoint():
+                    # 没有路、或有路却连续两次走不动：先去看其他货架，稍后再回来
+                    if (pp_stall_count >= 2 and pp_far) or route.should_give_up(now_s):
+                        if (not episode_cfg.debug_gt) and rack_searcher.defer_current_viewpoint():
                             pp_stall_count = 0
                             _go_to_current_viewpoint(cur_base, now_s)
+                        elif route.should_give_up(now_s):
+                            fsm.trigger_fail_safe("没有可通行的路线到达观察点", now_s)
                     cur_pp_wp = pre_perceive_wps[pre_perceive_wp_idx]
-                    if (
+                    if route.retry_due(now_s) or (
                         lidar_avoidance_enabled
                         and avoidance_mode != "dynamic"
                         and active_corridor_obstacles
-                        and (now_s - last_global_replan_s) >= 2.20
+                        and (now_s - route.last_plan_s) >= 2.20
                         and pp_far
                         and (
                             pp_stalled
@@ -1055,15 +1041,15 @@ def run_episode(
                             )
                         )
                     ):
-                        pre_perceive_wps = global_planner.plan_path(
+                        pre_perceive_wps = route.plan(
                             cur_base,
                             rack_obs_pose,
+                            now_s,
                             carrying=False,
-                            lidar_obstacles=active_corridor_obstacles,
+                            obstacles=active_corridor_obstacles,
                         )
                         pre_perceive_wp_idx = 0
                         last_waypoint = None
-                        last_global_replan_s = now_s
                     while _can_advance_waypoint(pre_perceive_wps, pre_perceive_wp_idx, cur_base, carrying=False):
                         pre_perceive_wp_idx += 1
                         last_waypoint = None
@@ -1130,31 +1116,33 @@ def run_episode(
 
                 # 全局 A* 与局部 MPPI 防乒乓：当 MPPI 正在顺畅绕行时放宽重规划间隔（7.0 s），避免每 2.2 s 反复重置 MPPI 已锁定的绕行侧
                 replan_cooldown_s = 7.0 if last_avoid_mode in ("MPPI_DETOUR", "MPPI_CLEAR") else 2.20
-                if (
+                if route.should_give_up(now_s):
+                    fsm.trigger_fail_safe(f"没有可通行的路线完成 {fsm.state.value}", now_s)
+                elif route.retry_due(now_s) or (
                     lidar_avoidance_enabled
                     and avoidance_mode != "dynamic"
                     and active_corridor_obstacles
                     and cmd.base_target is not None
-                    and (now_s - last_global_replan_s) >= replan_cooldown_s
+                    and (now_s - route.last_plan_s) >= replan_cooldown_s
                     and math.hypot(cur_base.x - fsm.waypoints[-1].x, cur_base.y - fsm.waypoints[-1].y) > 0.70
                 ):
                     carry_replan = fsm.state == TaskState.TRANSPORT
-                    if _is_stalled(cur_base, now_s) or global_planner.is_segment_blocked(
+                    if route.blocked or _is_stalled(cur_base, now_s) or global_planner.is_segment_blocked(
                         (cur_base.x, cur_base.y),
                         (cmd.base_target.x, cmd.base_target.y),
                         carrying=carry_replan,
                         lidar_obstacles=active_corridor_obstacles,
                     ):
-                        fsm.waypoints = global_planner.plan_path(
+                        fsm.waypoints = route.plan(
                             cur_base,
                             fsm.waypoints[-1],
+                            now_s,
                             carrying=carry_replan,
-                            lidar_obstacles=active_corridor_obstacles,
+                            obstacles=active_corridor_obstacles,
                             pre_dock_dist_m=(0.65 if carry_replan else 0.0),
                         )
                         fsm.waypoint_idx = 0
                         last_waypoint = None
-                        last_global_replan_s = now_s
                         cmd = fsm.get_command()
                         stage_global_path_xy = [(float(cur_base.x), float(cur_base.y))] + [
                             (float(wp.x), float(wp.y)) for wp in fsm.waypoints
@@ -1172,6 +1160,10 @@ def run_episode(
                 else:
                     stage_global_path_xy = []
                     stage_global_goal_xy = None
+            hold_for_route = route.blocked and (
+                fsm.state in (TaskState.TRANSPORT, TaskState.RETURN_HOME)
+                or (fsm.state == TaskState.PERCEIVE_BOX and pre_perceive_active)
+            )
             if env.is_freebase:
                 assert freebase_nav is not None
                 body_vx_now = float(rstate.get("base_body_vx", 0.0))
@@ -1239,17 +1231,17 @@ def run_episode(
                                 elif (
                                     avoidance_mode != "dynamic"
                                     and (now_s - mppi_failsafe_since_s) >= 0.50
-                                    and (now_s - last_global_replan_s) >= 0.80
+                                    and (now_s - route.last_plan_s) >= 0.80
                                 ):
-                                    pre_perceive_wps = global_planner.plan_path(
+                                    pre_perceive_wps = route.plan(
                                         cur_base,
                                         rack_obs_pose,
+                                        now_s,
                                         carrying=False,
-                                        lidar_obstacles=active_corridor_obstacles,
+                                        obstacles=active_corridor_obstacles,
                                     )
                                     pre_perceive_wp_idx = 0
                                     last_waypoint = None
-                                    last_global_replan_s = now_s
                                 elif (now_s - mppi_failsafe_since_s) >= 1.5:
                                     fsm.trigger_fail_safe("局部避障持续无安全可行解（MPPI FAIL_SAFE）", now_s)
                             else:
@@ -2124,20 +2116,20 @@ def run_episode(
                                     fsm.state in (TaskState.TRANSPORT, TaskState.RETURN_HOME)
                                     and avoidance_mode != "dynamic"
                                     and (now_s - mppi_failsafe_since_s) >= 0.50
-                                    and (now_s - last_global_replan_s) >= 0.80
+                                    and (now_s - route.last_plan_s) >= 0.80
                                     and fsm.waypoints
                                 ):
                                     carry_fs = fsm.state == TaskState.TRANSPORT
-                                    fsm.waypoints = global_planner.plan_path(
+                                    fsm.waypoints = route.plan(
                                         cur_base,
                                         fsm.waypoints[-1],
+                                        now_s,
                                         carrying=carry_fs,
-                                        lidar_obstacles=active_corridor_obstacles,
+                                        obstacles=active_corridor_obstacles,
                                         pre_dock_dist_m=(0.65 if carry_fs else 0.0),
                                     )
                                     fsm.waypoint_idx = 0
                                     last_waypoint = None
-                                    last_global_replan_s = now_s
                                 elif (now_s - mppi_failsafe_since_s) >= 1.5:
                                     fsm.trigger_fail_safe("局部避障持续无安全可行解（MPPI FAIL_SAFE）", now_s)
                             else:
@@ -2172,17 +2164,18 @@ def run_episode(
                             body_vy_mps=body_vy_now,
                             base_tilt_deg=base_tilt_deg,
                         )
-                if fb_stance == 0.0 and (
-                    fsm.state in (TaskState.PERCEIVE_BOX, TaskState.TRANSPORT, TaskState.RETURN_HOME)
-                    or (fsm.state == TaskState.APPROACH_RACK and fb_approach_phase == "walk")
-                ):
-                    fb_vx, fb_vy, fb_wz = guard_rack_clearance(
-                        pose=cur_base,
-                        cmd=(fb_vx, fb_vy, fb_wz),
-                        body_vel_xy=(body_vx_now, body_vy_now),
-                        racks=global_planner.rack_rects,
-                        carrying=fsm.state == TaskState.TRANSPORT,
-                        target=last_waypoint,
+                if hold_for_route:
+                    # 没有路：原地站住等待，不朝目标直走
+                    fb_vx, fb_vy, fb_wz, fb_stance = freebase_nav.filter_external_velocity_cmd(
+                        v_des=0.0,
+                        vy_des=0.0,
+                        wz_raw=0.0,
+                        current_pose=cur_base,
+                        sim_time_s=now_s,
+                        body_vx_mps=body_vx_now,
+                        body_vy_mps=body_vy_now,
+                        force_stop=True,
+                        base_tilt_deg=base_tilt_deg,
                     )
             else:
                 assert base_ctrl is not None and gait_ctrl is not None
@@ -2219,6 +2212,8 @@ def run_episode(
                                 ny = cur_base.y + (dec_pp.v_des * s_p + dec_pp.vy_des * c_p) * dt_s
                                 nyaw = wrap_angle_rad(cur_base.yaw + dec_pp.wz_des * dt_s)
                                 step_base = np.array([nx, ny, nyaw], dtype=np.float64)
+                    if hold_for_route:
+                        step_base = np.array([cur_base.x, cur_base.y, cur_base.yaw], dtype=np.float64)
                     env.set_base_ctrl(step_base[0], step_base[1], step_base[2])
                     pp_st = base_ctrl.get_status(cur_base, now_s - pre_perceive_start_s)
                     if (not pp_is_mid) and pp_st.reached:
@@ -2268,6 +2263,8 @@ def run_episode(
                                 ny = cur_base.y + (dec_p.v_des * s_p + dec_p.vy_des * c_p) * dt_s
                                 nyaw = wrap_angle_rad(cur_base.yaw + dec_p.wz_des * dt_s)
                                 step_base = np.array([nx, ny, nyaw], dtype=np.float64)
+                    if hold_for_route:
+                        step_base = np.array([cur_base.x, cur_base.y, cur_base.yaw], dtype=np.float64)
                     env.set_base_ctrl(step_base[0], step_base[1], step_base[2])
 
                 # 2b. 12-DOF 下肢无打滑步态规划与 6-DOF 腿部 IK 实时伺服
@@ -3323,15 +3320,15 @@ def run_episode(
                 elif fsm.state == TaskState.TRANSPORT:
                     final_wb = fsm.waypoints[-1] if fsm.waypoints else fsm.stand_planner.plan_workbench_stand()
                     lidar_for_global = active_corridor_obstacles if avoidance_mode != "dynamic" else []
-                    fsm.waypoints = global_planner.plan_path(
+                    fsm.waypoints = route.plan(
                         cur_base,
                         final_wb,
+                        now_s,
                         carrying=True,
-                        lidar_obstacles=lidar_for_global,
+                        obstacles=lidar_for_global,
                         pre_dock_dist_m=0.65,
                     )
                     fsm.waypoint_idx = 0
-                    last_global_replan_s = now_s
                     stage_global_path_xy = [(float(cur_base.x), float(cur_base.y))] + [
                         (float(wp.x), float(wp.y)) for wp in fsm.waypoints
                     ]
@@ -3340,15 +3337,15 @@ def run_episode(
                     last_waypoint = None
                 elif fsm.state == TaskState.RETURN_HOME:
                     lidar_for_global = active_corridor_obstacles if avoidance_mode != "dynamic" else []
-                    fsm.waypoints = global_planner.plan_path(
+                    fsm.waypoints = route.plan(
                         cur_base,
                         home_pose,
+                        now_s,
                         carrying=False,
-                        lidar_obstacles=lidar_for_global,
+                        obstacles=lidar_for_global,
                         pre_dock_dist_m=0.0,
                     )
                     fsm.waypoint_idx = 0
-                    last_global_replan_s = now_s
                     stage_global_path_xy = [(float(cur_base.x), float(cur_base.y))] + [
                         (float(wp.x), float(wp.y)) for wp in fsm.waypoints
                     ]
@@ -3744,6 +3741,8 @@ def run_episode(
             "pre_grasp_checks": pre_grasp_checks,
             "lift_end_ik_error_mm": None if lift_end_ik_error_m is None else round(1000.0 * lift_end_ik_error_m, 1),
             "arm_rack_contact_max_n": {k: round(v, 1) for k, v in arm_rack_contact_max_n.items()},
+            "route_no_route_count": int(route.no_route_count),
+            "route_blocked_s": round(route.blocked_total_s, 1),
             "body_contact_max_n": {
                 kind: {k: round(v, 1) for k, v in per_state.items()} for kind, per_state in body_contact_max_n.items()
             },

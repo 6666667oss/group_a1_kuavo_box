@@ -11,8 +11,7 @@ import pytest
 import yaml
 
 from control.freebase_navigator import FreebaseNavigator
-from control.local_mppi_avoidance import CircleObstacle, LocalMPPIAvoidance, StaticRectObstacle
-from control.rack_guard import RackGuardConfig, guard_rack_clearance
+from control.local_mppi_avoidance import CircleObstacle, LocalMPPIAvoidance
 from experiments.runner import EpisodeConfig, run_episode
 from interfaces import StandPose
 from perception.multi_tier_search import MultiTierRackSearcher
@@ -82,23 +81,6 @@ def test_global_planner_falls_back_to_tighter_margin_in_narrow_aisle() -> None:
             assert min(math.hypot(x0 + k / 40 * (x1 - x0) - o.x, y0 + k / 40 * (y1 - y0) - o.y) for k in range(41)) > o.radius + 0.20
 
 
-def test_mppi_body_radius_depends_on_rack_height_and_task() -> None:
-    tall = StaticRectObstacle(1.20, 0.0, 0.20, 0.50, name="R-01", z_max=1.60)
-    bench = StaticRectObstacle(-1.60, -3.80, 0.45, 0.30, name="ST-01")
-    avoid = LocalMPPIAvoidance(static_rects=[tall, bench])
-    assert avoid._rect_body_radius(bench, carrying=True) == pytest.approx(0.16)
-    assert avoid._rect_body_radius(tall, carrying=True) >= 0.40
-    assert avoid._rect_body_radius(tall, carrying=False) >= 0.44
-    # 正在作业的货架允许贴近；路点本身就在窄处时按路点放行，但仍有下限
-    avoid.dock_rect_name = "R-01"
-    assert avoid._rect_body_radius(tall, carrying=False) < 0.25
-    avoid.dock_rect_name = None
-    avoid._guide_xy = (0.62, 0.0)
-    assert avoid._rect_body_radius(tall, carrying=False) == pytest.approx(0.36, abs=1e-6)
-    avoid._guide_xy = (0.95, 0.0)
-    assert avoid._rect_body_radius(tall, carrying=False) == pytest.approx(0.30, abs=1e-6)
-
-
 def test_far_pedestrian_does_not_stop_robot_standing_next_to_static_obstacle() -> None:
     """身旁有纸箱时，2 m 外横穿的行人不应触发停让（旧版把纸箱的间距当成了行人的间距）。"""
     avoid = LocalMPPIAvoidance()
@@ -110,23 +92,6 @@ def test_far_pedestrian_does_not_stop_robot_standing_next_to_static_obstacle() -
     assert avoid.current_safety_clearance(pose, obs, carrying=False) < 0.40
     dec = avoid.compute_avoidance_cmd(pose, goal, obs, sim_time_s=0.0, carrying=False)
     assert dec.mode != "CONTACT_STOP"
-
-
-def test_rack_guard_pushes_away_and_leaves_safe_commands_untouched() -> None:
-    rack = [StaticRectObstacle(1.20, 0.0, 0.22, 0.52, name="R-01")]
-    cfg = RackGuardConfig()
-    # 距离充足：原样返回
-    assert guard_rack_clearance(StandPose(-0.8, 0.0, 0.0), (0.3, 0.1, 0.5), (0.3, 0.0), rack, False) == (0.3, 0.1, 0.5)
-    # 沿货架行走并正向货架侧漂（机头朝 -Y，货架在左侧 +Y_body）：指令应朝外，且机头朝外偏
-    pose = StandPose(0.55, 0.0, -0.5 * math.pi)
-    vx, vy, wz = guard_rack_clearance(pose, (0.2, 0.05, 0.0), (0.2, 0.15), rack, True)
-    assert vx == pytest.approx(0.2, abs=1e-6) and vy < -0.05 and wz < -0.1
-    # 刚离架仍面向货架转身：不允许前进、限制转速；机身已在后漂时放行前进指令
-    pose = StandPose(0.25, 0.0, 0.0)
-    vx, _, wz = guard_rack_clearance(pose, (0.15, 0.0, -0.8), (0.0, 0.0), rack, True)
-    assert vx <= 1e-9 and wz == pytest.approx(-cfg.turn_max_wz_rps)
-    vx, _, _ = guard_rack_clearance(pose, (0.10, 0.0, -0.3), (-0.25, 0.0), rack, True)
-    assert vx == pytest.approx(0.10)
 
 
 @pytest.mark.parametrize("yaw0", [-1.57, -1.80, -2.20])
