@@ -91,6 +91,12 @@ class EpisodeConfig:
     num_obstacles: Optional[int] = None
     dynamic_pedestrian: bool = False
     dynamic_pedestrian_speed_mps: float = 0.35
+    mission: Optional[Any] = None
+    decision_board: Optional[Any] = None
+    adaptive_grasp: bool = False
+    force_check: bool = False
+    bins: tuple = ()
+    box_size: Optional[Tuple[float, float, float]] = None
 
 
 _FREEBASE_Q_READY_14 = np.array(
@@ -309,7 +315,27 @@ def run_episode(
 
     xml_rel = scene_cfg.get("robot_model", {}).get("xml_path", "scene/factory_scene.xml")
     xml_path = root / xml_rel
-    env = FactoryEnv(xml_path=xml_path, scene_config=scene_cfg, control_config=ctrl_cfg)
+    mission = episode_cfg.mission
+    adaptive = episode_cfg.adaptive_grasp
+    if (episode_cfg.bins or episode_cfg.box_size is not None) and not adaptive:
+        raise ValueError("多箱或变尺寸必须启用实测箱沿")
+    if adaptive or episode_cfg.force_check or mission is not None or episode_cfg.decision_board:
+        from brain.mission import Mission
+        from brain.supervisor import Supervisor, Notifications
+        from brain.routing import Routing
+        from brain.trace import DecisionTrace
+        if episode_cfg.debug_gt or assistance_mode != "none":
+            raise ValueError("决策与抓取增强仅支持真实相机和无辅助抓取")
+        if episode_cfg.physics_mode != "freebase" and (adaptive or episode_cfg.force_check):
+            raise ValueError("指垫测力与自适应抓取须使用 freebase")
+        mission = mission or Mission.parse()
+        if episode_cfg.goal_id:
+            mission = mission.require_station(episode_cfg.goal_id)
+        mission.validate({r["id"] for r in scene_cfg["pick_racks"]}, {v["id"] for v in scene_cfg["goal_stations"]})
+        ctrl_cfg["planning"]["adaptive_grasp"] = adaptive
+        ctrl_cfg["control"]["force_check"] = episode_cfg.force_check
+    env = FactoryEnv(xml_path=xml_path, scene_config=scene_cfg, control_config=ctrl_cfg,
+                     bins=episode_cfg.bins, force_pads=episode_cfg.force_check, box_size=episode_cfg.box_size)
 
     evidence_dir = episode_cfg.evidence_dir
     frames_dir = (evidence_dir / "frames") if evidence_dir is not None else None
@@ -321,6 +347,9 @@ def run_episode(
     git_commit = get_git_commit_short(root)
     version_str = f"{git_commit}|{scene_cfg.get('version_tag', 'v0')}|{ctrl_cfg.get('version_tag', 'v0')}"
 
+    if mission:
+        version_str += "|decision"
+        original_workbench = dict(scene_cfg["workbench"])
     env.load()
     assert env.model is not None and env.data is not None
     viewer: Any = None
@@ -376,13 +405,15 @@ def run_episode(
                 scene_cfg["rack"]["facing_yaw_rad"] = (
                     math.pi if reset_info.get("active_approach_side") == "east" else 0.0
                 )
-        active_goal = reset_info.get("active_goal_station")
+        active_goal = reset_info.get("active_goal_station") if mission is None else None
         if active_goal is not None:
             scene_cfg.setdefault("workbench", {})["position_world"] = list(active_goal["position_world"])
             scene_cfg["workbench"]["facing_yaw_rad"] = float(active_goal["facing_yaw_rad"])
             scene_cfg["workbench"]["surface_height_m"] = float(active_goal["surface_height_m"])
             scene_cfg["workbench"]["target_zone_size_m"] = list(active_goal["target_zone_size_m"])
-        if reset_info.get("active_box_color"):
+        if mission:
+            scene_cfg["blue_box"]["active_color"] = mission.color or "auto"
+        elif reset_info.get("active_box_color"):
             scene_cfg.setdefault("blue_box", {})["active_color"] = str(reset_info["active_box_color"])
 
         init_box_pose = list(reset_info["init_box_pose"])
@@ -424,13 +455,76 @@ def run_episode(
         checker = PlaceChecker(scene_config=scene_cfg, control_config=ctrl_cfg)
         global_planner = GlobalGridPlanner.from_scene_config(scene_cfg)
         route = RouteKeeper(global_planner)
+        manual_updates = 0
+        rejected_rims = set()
+        last_candidate = None
+        brain = None
+        if mission:
+            brain = Supervisor(mission, Routing(scene_cfg, global_planner, home_pose))
+            notifications = Notifications(mission)
+            trace = DecisionTrace(brain, episode_cfg.decision_board, episode_cfg.force_check)
+            detector.target_color = mission.color or "auto"
+
+        def detect_box(**frame):
+            if adaptive:
+                from perception.rim_detector import detect_rim
+                result = detect_rim(detector, scene_cfg, target_color=brain.color or mission.color,
+                                    rack_id=brain.rack or mission.rack, shelf_level=brain.tier, **frame)
+                if not result.valid:
+                    for obj in detector.last_debug_info["candidates"]:
+                        key = obj["rack"], obj["tier"], obj["color"]
+                        if key not in rejected_rims:
+                            rejected_rims.add(key)
+                            dims = [round(1000 * x, 1) for x in obj["size_m"]]
+                            brain.emit(now_s, "REJECT_SIZE", "箱型超出适配范围",
+                                       f"{key[0]} / {key[1]} / {key[2]}  实测 {dims} mm", size_mm=dims)
+            else:
+                result = detector.detect(**frame)
+            if brain and result.valid:
+                loc = infer_rack_and_tier_from_detection(result, cur_base, scene_cfg)
+                required = brain.rack or mission.rack
+                if required and loc.rack_id != required:
+                    return replace(result, valid=False)
+            return result
+
+        def dispatch(cause):
+            # 初检/复核在退架预计位比较，持箱后直接从实时里程计重算。
+            nonlocal checker
+            start = cur_base
+            if fsm.state in (TaskState.PLAN_STAND, TaskState.RECHECK, TaskState.APPROACH_RACK,
+                              TaskState.PRE_GRASP, TaskState.GRASP_CLOSE, TaskState.LIFT_BOX):
+                stand = fsm.active_rack_stand
+                if stand:
+                    start = fsm.stand_planner.plan_clear_rack_pose(stand)
+            if not brain.allocate(now_s, start, active_corridor_obstacles, cause):
+                fsm.trigger_fail_safe(brain.failure, now_s)
+                return False
+            station = brain.routing.stations[brain.station]
+            wb = scene_cfg["workbench"]
+            wb.clear()
+            wb.update(original_workbench, **station)
+            planner = fsm.stand_planner
+            planner.wb_pos = list(wb["position_world"])
+            planner.wb_stand_dist_m = float(wb.get("stand_dist_m", .48))
+            planner.wb_retreat_dist_m = float(wb.get("retreat_dist_m", .25))
+            planner.wb_facing_yaw = float(wb["facing_yaw_rad"])
+            planner.wb_surface_height_m = float(wb["surface_height_m"])
+            planner.wb_target_size_xy = list(wb["target_zone_size_m"])
+            fsm.active_wb_stand = planner.plan_workbench_stand()
+            env.active_goal_id = brain.station
+            measured = dict(scene_cfg["blue_box"], active_color=brain.color)
+            if brain.size_mm:
+                measured["size_m"] = [mm / 1000. for mm in brain.size_mm]
+            checker = PlaceChecker(scene_config=dict(scene_cfg, blue_box=measured), control_config=ctrl_cfg)
+            return True
 
         avoidance_mode = str(episode_cfg.avoidance_mode or "none").lower()
         placed_obstacles: List[Dict[str, Any]] = list(reset_info.get("active_obstacles", []))
         pedestrian_enabled = bool(episode_cfg.dynamic_pedestrian)
         ped_ctrl: Optional[DynamicPedestrianController] = None
         lidar_avoidance_enabled = (
-            (avoidance_mode in ("static", "dynamic"))
+            brain is not None
+            or (avoidance_mode in ("static", "dynamic"))
             or (len(placed_obstacles) > 0)
             or pedestrian_enabled
         )
@@ -950,6 +1044,37 @@ def run_episode(
             if lidar_avoidance_enabled and env.has_any_obstacle_collision(latched=True):
                 obs_collision_count += 1
 
+            if brain is not None and fsm.state != TaskState.FAIL_SAFE:
+                if fsm.state == TaskState.TRANSPORT:
+                    brain.progress.update(cur_base)
+                changes = list(notifications.poll(now_s, brain.station, brain.progress.value))
+                if episode_cfg.decision_board:
+                    changes.extend((sid, free, "现场工位通知")
+                                   for sid, free in episode_cfg.decision_board.take_updates())
+                changed = False
+                for sid, free, source in changes:
+                    accepted = brain.receive(now_s, sid, free, source)
+                    if accepted and source == "现场工位通知":
+                        manual_updates += 1
+                    changed |= accepted
+                if changed and brain.station:
+                    previous = brain.station
+                    if dispatch("工位状态更新") and fsm.state == TaskState.TRANSPORT and brain.station != previous:
+                        # 不能只更新看板。替换执行中的路点和最终靠台目标，保持双臂持箱状态。
+                        fsm.waypoints = route.plan(cur_base, fsm.active_wb_stand, now_s, carrying=True,
+                                                   obstacles=active_corridor_obstacles, pre_dock_dist_m=0.65)
+                        fsm.waypoint_idx = 0
+                        if not route.blocked:
+                            brain.progress.rebase(cur_base, fsm.waypoints)
+                        last_waypoint = vis_state_key = None
+                        stall_anchor = (cur_base, now_s, contact_stop_ticks)
+                        stage_global_path_xy = [(cur_base.x, cur_base.y)] + [(p.x, p.y) for p in fsm.waypoints]
+                        stage_global_goal_xy = stage_global_path_xy[-1]
+                        brain.emit(now_s, "REPLAN", "重新规划持箱路径", f"从当前位置前往 {brain.station}",
+                                   path=stage_global_path_xy, station=brain.station, previous=previous,
+                                   progress=round(brain.progress.value, 4), loaded=bool(fsm.carrying_box))
+                    cmd = fsm.get_command()
+
             # 2. 底座非阻塞控制与状态反馈
             fb_vx, fb_vy, fb_wz, fb_stance = 0.0, 0.0, 0.0, 1.0
             fb_approach_arm_cmd: Optional[np.ndarray] = None
@@ -1132,6 +1257,8 @@ def run_episode(
                             obstacles=active_corridor_obstacles,
                             pre_dock_dist_m=(0.65 if carry_replan else 0.0),
                         )
+                        if brain and carry_replan and not route.blocked:
+                            brain.progress.rebase(cur_base, fsm.waypoints)
                         fsm.waypoint_idx = 0
                         last_waypoint = None
                         cmd = fsm.get_command()
@@ -1341,7 +1468,7 @@ def run_episode(
                                 pre_dock_recheck_last_cap_s = now_s
                                 rgb_pr, depth_pr, ext_pr = env.get_camera("head_cam")
                                 last_head_rgb = rgb_pr
-                                det_pr = detector.detect(
+                                det_pr = detect_box(
                                     rgb=rgb_pr,
                                     depth_m=depth_pr,
                                     intrinsics=compute_intrinsics_from_fovy(ext_pr["width"], ext_pr["height"], ext_pr["fovy_deg"]),
@@ -1796,6 +1923,8 @@ def run_episode(
                                         obstacles=active_corridor_obstacles,
                                         pre_dock_dist_m=(0.65 if carry_fs else 0.0),
                                     )
+                                    if brain and carry_fs and not route.blocked:
+                                        brain.progress.rebase(cur_base, fsm.waypoints)
                                     fsm.waypoint_idx = 0
                                     last_waypoint = None
                                 elif (now_s - mppi_failsafe_since_s) >= 1.5:
@@ -2037,7 +2166,7 @@ def run_episode(
                 if d_pl_rack <= get_recheck_dist_for_level(active_pick_tier) + 0.08:
                     rgb_pl, depth_pl, ext_pl = env.get_camera("head_cam")
                     intr_pl = compute_intrinsics_from_fovy(ext_pl["width"], ext_pl["height"], ext_pl["fovy_deg"])
-                    det_pl = detector.detect(
+                    det_pl = detect_box(
                         rgb=rgb_pl,
                         depth_m=depth_pl,
                         intrinsics=intr_pl,
@@ -2070,15 +2199,16 @@ def run_episode(
                     )
                     assert det is not None
                     gt_eval = env.get_ground_truth_for_eval()
-                    box_lwh_pd = scene_cfg["blue_box"]["size_m"]
+                    box_lwh_pd = env.box_size_m if adaptive else scene_cfg["blue_box"]["size_m"]
                     half_span_pd = 0.5 * float(box_lwh_pd[0])
                     gt_center_pd = gt_eval["center_world"]
                     gt_R_pd = rot_z(float(gt_eval["yaw_world"]))
                     gt_left_pd = gt_center_pd + gt_R_pd @ np.array([0.0, half_span_pd, 0.0], dtype=np.float64)
                     gt_right_pd = gt_center_pd + gt_R_pd @ np.array([0.0, -half_span_pd, 0.0], dtype=np.float64)
                     pred_R_pd = rot_z(float(det.yaw_world))
-                    pred_left_pd = det.center_world + pred_R_pd @ np.array([0.0, half_span_pd, 0.0], dtype=np.float64)
-                    pred_right_pd = det.center_world + pred_R_pd @ np.array([0.0, -half_span_pd, 0.0], dtype=np.float64)
+                    pred_span_pd = 0.5 * float(det.box_size[0]) if adaptive else half_span_pd
+                    pred_left_pd = det.center_world + pred_R_pd @ np.array([0.0, pred_span_pd, 0.0], dtype=np.float64)
+                    pred_right_pd = det.center_world + pred_R_pd @ np.array([0.0, -pred_span_pd, 0.0], dtype=np.float64)
                     left_err_pd = float(np.linalg.norm(pred_left_pd - gt_left_pd))
                     right_err_pd = float(np.linalg.norm(pred_right_pd - gt_right_pd))
                     err_m = float(np.linalg.norm(det.center_world - gt_center_pd))
@@ -2095,7 +2225,8 @@ def run_episode(
                             "yaw_err_deg": yaw_err_deg,
                             "left_grasp_err_m": round(left_err_pd, 5),
                             "right_grasp_err_m": round(right_err_pd, 5),
-                            "note": "unoccluded_pre_dock_head_cam_fused",
+                            "note": ("initial_head_cam_reused" if brain and det is fsm.latest_detection
+                                     else "unoccluded_pre_dock_head_cam_fused"),
                         }
                     )
                     perceive_settled_since = None
@@ -2132,7 +2263,7 @@ def run_episode(
                                 inferred_loc = infer_rack_and_tier_from_detection(det, cur_base, scene_cfg)
                                 active_pick_tier = inferred_loc.shelf_level
                             else:
-                                cam_id = "aux_rack_cam" if (fsm.state == TaskState.PERCEIVE_BOX and fsm.perceive_retry_count >= 1) else "head_cam"
+                                cam_id = "aux_rack_cam" if (not brain and fsm.state == TaskState.PERCEIVE_BOX and fsm.perceive_retry_count >= 1) else "head_cam"
                                 rgb, depth_m, ext = env.get_camera(cam_id)
                                 last_head_rgb = rgb if cam_id == "head_cam" else last_head_rgb
                                 intr = compute_intrinsics_from_fovy(ext["width"], ext["height"], ext["fovy_deg"])
@@ -2145,7 +2276,7 @@ def run_episode(
                                     if vp_now is not None
                                     else rack_fwd
                                 )
-                                det_raw = detector.detect(
+                                det_raw = detect_box(
                                     rgb=rgb,
                                     depth_m=depth_m,
                                     intrinsics=intr,
@@ -2159,6 +2290,13 @@ def run_episode(
                                 # PERCEIVE_BOX 阶段：多帧融合滤波 + 未见目标时自主切换下一层/下一货架巡检（零真值泄漏）
                                 if fsm.state == TaskState.PERCEIVE_BOX:
                                     if det_raw.valid:
+                                        if adaptive:
+                                            info = detector.last_debug_info
+                                            key = info["rack"], info["tier"], info["detected_color"]
+                                            if key != last_candidate:
+                                                # 相邻帧中最清晰的箱子可能不同，禁止跨箱融合。
+                                                perceive_filter.reset()
+                                                last_candidate = key
                                         fused_p = perceive_filter.add(det_raw)
                                         if len(perceive_filter) >= 2 and fused_p is not None:
                                             inferred_loc = infer_rack_and_tier_from_detection(fused_p, cur_base, scene_cfg)
@@ -2178,6 +2316,8 @@ def run_episode(
                                                 )
                                             if rack_searcher.is_scanning() and not at_front:
                                                 # 远处看只用来认货架和层数；走到正前方再精确测位置
+                                                if brain:
+                                                    brain.emit(now_s, "SURVEY", "全景选箱", f"前往 {inferred_loc.rack_id} 复测")
                                                 rack_searcher.go_to_rack(
                                                     inferred_loc.rack_id, front_yaw, float(fused_p.center_world[2])
                                                 )
@@ -2228,6 +2368,11 @@ def run_episode(
                                     else:
                                         perceive_filter.reset()
                                         moved_vp, exhausted = rack_searcher.advance_gaze_or_viewpoint()
+                                        if brain and moved_vp and not exhausted:
+                                            brain.schedule_search(now_s, rack_searcher, cur_base, active_corridor_obstacles)
+                                        if brain and exhausted:
+                                            brain.stop(now_s, "已查完货架，未找到符合工单且可抓取的目标")
+                                            fsm.trigger_fail_safe(brain.failure, now_s)
                                         if not exhausted:
                                             if (now_s - pre_perceive_start_s) <= 130.0:
                                                 fsm.state_enter_time_s = now_s
@@ -2248,11 +2393,19 @@ def run_episode(
                                     else:
                                         det = det_raw
 
+                                if det is not None and det.valid and episode_cfg.bins and fsm.state == TaskState.PERCEIVE_BOX:
+                                    # 视觉已确定目标，至此才绑定物理接触对和离线评测对象。
+                                    env.select_bin(inferred_loc.rack_id)
+                                    box_geoms = tuple(env.box_geoms)
+                                    init_box_pose = list(env.initial_box_pose)
+                                    reset_info.update(active_rack_id=env.active_rack_id, active_box_color=env.active_box_color,
+                                                      active_shelf_level=env.active_shelf_level,
+                                                      active_shelf_height_m=env.active_shelf_height_m)
                                 # 离线独立记录视觉偏差并保存原始帧、掩膜、外参与叠图（绝不回传给在线识别）
                                 det_log = det if det is not None else det_raw
                                 if det_log is not None and (det is not None or det_raw.valid):
                                     gt_eval = env.get_ground_truth_for_eval()
-                                    box_lwh = scene_cfg["blue_box"]["size_m"]
+                                    box_lwh = env.box_size_m if adaptive else scene_cfg["blue_box"]["size_m"]
                                     half_span = 0.5 * float(box_lwh[0])
                                     gt_center = gt_eval["center_world"]
                                     gt_R = rot_z(float(gt_eval["yaw_world"]))
@@ -2264,8 +2417,9 @@ def run_episode(
                                         perception_errors_m.append(err_m)
                                     if det_log.valid:
                                         pred_R = rot_z(float(det_log.yaw_world))
-                                        pred_left = det_log.center_world + pred_R @ np.array([0.0, half_span, 0.0], dtype=np.float64)
-                                        pred_right = det_log.center_world + pred_R @ np.array([0.0, -half_span, 0.0], dtype=np.float64)
+                                        pred_span = 0.5 * float(det_log.box_size[0]) if adaptive else half_span
+                                        pred_left = det_log.center_world + pred_R @ np.array([0.0, pred_span, 0.0], dtype=np.float64)
+                                        pred_right = det_log.center_world + pred_R @ np.array([0.0, -pred_span, 0.0], dtype=np.float64)
                                         left_err_m = float(np.linalg.norm(pred_left - gt_left))
                                         right_err_m = float(np.linalg.norm(pred_right - gt_right))
                                     else:
@@ -2296,7 +2450,13 @@ def run_episode(
                                     if frames_dir is not None and det is not None:
                                         tag = f"{fsm.state.value.lower()}_r{fsm.perceive_retry_count}"
                                         cv2.imwrite(str(frames_dir / f"{tag}_raw.png"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-                                        mask = detector.segment_blue_mask(rgb)
+                                        if brain:
+                                            # 保存检测时的掩膜，二次分割会改变自动选色结果。
+                                            mask = detector.last_debug_info.get("mask")
+                                            if mask is None:
+                                                mask = np.zeros(rgb.shape[:2], np.uint8)
+                                        else:
+                                            mask = detector.segment_blue_mask(rgb)
                                         cv2.imwrite(str(frames_dir / f"{tag}_mask.png"), mask)
 
                                         meta_payload = {
@@ -2320,6 +2480,8 @@ def run_episode(
                                             "pred_left_world": pred_left.tolist() if pred_left is not None else None,
                                             "pred_right_world": pred_right.tolist() if pred_right is not None else None,
                                         }
+                                        if adaptive:
+                                            meta_payload["candidates"] = detector.last_debug_info["candidates"]
                                         (frames_dir / f"{tag}_meta.json").write_text(
                                             json.dumps(meta_payload, ensure_ascii=False, indent=2),
                                             encoding="utf-8",
@@ -2434,6 +2596,12 @@ def run_episode(
                 y_tk = min(max(0.5 * float(fb_clear_l0[1, 3] - fb_clear_r0[1, 3]), 0.126), 0.132)
                 x_tk = 0.278 + float(tier_prof["grasp_x_offset_m"])
                 z_tk = 0.103 + float(tier_prof["grasp_z_offset_m"])
+                if adaptive:
+                    # 以现有标称 340 mm 持箱姿态为基准，维持两侧实际夹距和相对箱沿高度。
+                    size = fsm.latest_detection.box_size
+                    y_tk += .5 * (float(size[0]) - .34)
+                    prof = fsm.grasp_generator._pick_profile(fsm.latest_detection)
+                    z_tk = .103 + float(prof["grasp_z_offset_m"])
                 R_tk_l, R_tk_r = fsm.grasp_generator.ee_rot_offsets_for_pitch(
                     float(tier_prof["grasp_pitch_deg"]), tier_prof.get("grasp_toe_in_deg")
                 )
@@ -2660,7 +2828,7 @@ def run_episode(
                 right_hand_geoms=right_palm_geoms,
                 box_geoms=box_geoms,
                 workbench_geoms=workbench_geoms,
-                box_body_name=str(rm_cfg.get("box_body", "blue_box")),
+                box_body_name=env.box_body_name if episode_cfg.bins else str(rm_cfg.get("box_body", "blue_box")),
                 rack_box_init_z_m=None,
             )
 
@@ -2725,6 +2893,16 @@ def run_episode(
                 gc.release_assistance(env.model, env.data, now_s=now_s)
                 grasp_fb.assistance_active = gc._assistance_active
 
+            if brain and det is not None and det.valid and fsm.state in (TaskState.PERCEIVE_BOX, TaskState.RECHECK):
+                loc = infer_rack_and_tier_from_detection(det, cur_base, scene_cfg)
+                recheck = fsm.state == TaskState.RECHECK
+                if brain.observe(now_s, det, loc, detector.last_detected_color, adaptive, recheck):
+                    detector.target_color = brain.color
+                    if recheck:
+                        dispatch("伸手前复核")
+                else:
+                    fsm.trigger_fail_safe(brain.failure, now_s)
+
             # 7. 推进状态机
             if fsm.state == TaskState.LIFT_BOX and grasp_fb.targets_reached:
                 lift_end_ik_error_m = max(float(l_err), float(r_err))
@@ -2771,6 +2949,8 @@ def run_episode(
                 if fsm.state == TaskState.PERCEIVE_BOX:
                     pre_perceive_start_s = now_s
                 if fsm.state == TaskState.APPROACH_RACK:
+                    if brain:
+                        dispatch("已确认目标和抓取站位")
                     pre_dock_recheck_done = False
                 if fsm.state == TaskState.RECHECK:
                     recheck_filter.reset()
@@ -2814,7 +2994,12 @@ def run_episode(
                             fsm.waypoints = [roomy]
                             break
                 elif fsm.state == TaskState.TRANSPORT:
-                    final_wb = fsm.waypoints[-1] if fsm.waypoints else fsm.stand_planner.plan_workbench_stand()
+                    if brain:
+                        if not dispatch("离架复算"):
+                            break
+                        final_wb = fsm.active_wb_stand
+                    else:
+                        final_wb = fsm.waypoints[-1] if fsm.waypoints else fsm.stand_planner.plan_workbench_stand()
                     lidar_for_global = active_corridor_obstacles if avoidance_mode != "dynamic" else []
                     fsm.waypoints = route.plan(
                         cur_base,
@@ -2831,6 +3016,10 @@ def run_episode(
                     stage_global_goal_xy = (float(fsm.waypoints[-1].x), float(fsm.waypoints[-1].y))
                     vis_state_key = fsm.state
                     last_waypoint = None
+                    if brain:
+                        brain.progress.begin(cur_base, fsm.waypoints)
+                        brain.emit(now_s, "DEPART", "开始持箱运输", f"前往 {brain.station}",
+                                   station=brain.station, path=stage_global_path_xy)
                 elif fsm.state == TaskState.RETURN_HOME:
                     lidar_for_global = active_corridor_obstacles if avoidance_mode != "dynamic" else []
                     fsm.waypoints = route.plan(
@@ -2922,6 +3111,24 @@ def run_episode(
                     last_release_hold_latched = True
 
             # 8. 离线评测轨迹与视频帧采集
+            if brain:
+                if fsm.state != prev_state:
+                    if fsm.state == TaskState.ALIGN_PLACE:
+                        brain.progress.finish()
+                        brain.reserved = True
+                        brain.emit(now_s, "ARRIVE", "到站对正", f"{brain.station} 已进入放置流程")
+                    elif fsm.state == TaskState.PRE_GRASP:
+                        pair = fsm.current_arm_targets
+                        opening = math.dist(pair.T_frame_left[:3,3], pair.T_frame_right[:3,3]) * 1000.
+                        brain.emit(now_s, "GRIP_PLAN", "预抱开度", f"双腕间距 {opening:.1f} mm",
+                                   opening_mm=round(opening, 1))
+                    elif fsm.state == TaskState.LIFT_BOX:
+                        key = "pad_force_n" if episode_cfg.force_check else "force_n"
+                        forces = [round(float(grasp_fb.extra[f"{side}_{key}"]), 3) for side in ("left","right")]
+                        brain.emit(now_s, "CONTACT", "双侧受力稳定", f"左 {forces[0]} N，右 {forces[1]} N",
+                                   force=forces, pad_only=episode_cfg.force_check,
+                                   pad_hold_s=round(float(grasp_fb.extra.get("pad_hold_s", 0.)), 3))
+                trace.sample(now_s, fsm, cur_base, active_corridor_obstacles, grasp_fb)
             gt_step = env.get_ground_truth_for_eval()
             if prev_state == TaskState.LIFT_BOX or (
                 prev_state == TaskState.CLEAR_RACK and fb_clear_phase in ("pull_in", "stand_up")
@@ -3053,7 +3260,7 @@ def run_episode(
                         per_state[fsm.state.value] = max(per_state.get(fsm.state.value, 0.0), force_n)
             else:
                 env.step()
-            if viewer is not None:
+            if viewer is not None or episode_cfg.decision_board is not None:
                 next_wall_s += step_wall_dt
                 now_wall_s = time.perf_counter()
                 if next_wall_s > now_wall_s:
@@ -3107,7 +3314,7 @@ def run_episode(
         wb_yaw = float(scene_cfg["workbench"]["facing_yaw_rad"])
         wb_h = float(scene_cfg["workbench"]["surface_height_m"])
         tz_raw = [float(v) for v in scene_cfg["workbench"]["target_zone_size_m"]]
-        b_lwh = [float(v) for v in scene_cfg["blue_box"]["size_m"]]
+        b_lwh = list(env.box_size_m) if adaptive else [float(v) for v in scene_cfg["blue_box"]["size_m"]]
         box_inside_gt, box_oob_gt = check_box_in_target_zone(
             gt_final["center_world"][:2],
             gt_final["yaw_world"],
@@ -3158,7 +3365,7 @@ def run_episode(
             place=stages["place"],
             return_home=stages["return_home"],
             duration_s=round(float(env.sim_time_s), 3),
-            human_intervention=0,
+            human_intervention=manual_updates,
             fail_stage=fail_stage,
             note="; ".join(p for p in note_parts if p),
             assistance=actual_assist,
@@ -3197,7 +3404,7 @@ def run_episode(
                 "active_shelf_height_m": reset_info.get("active_shelf_height_m", 0.82),
                 "active_box_color": reset_info.get("active_box_color", "blue"),
                 "active_start_id": reset_info.get("active_start_id", "S-01"),
-                "active_goal_id": reset_info.get("active_goal_id", "ST-01"),
+                "active_goal_id": brain.station if brain else reset_info.get("active_goal_id", "ST-01"),
                 "active_approach_side": reset_info.get("active_approach_side", "west"),
                 "active_obstacles_count": len(placed_obstacles),
             },
@@ -3281,6 +3488,16 @@ def run_episode(
                 }
             )
 
+        if brain:
+            success = fsm.state == TaskState.DONE and all(s == "SUCCESS" for s in stages.values())
+            brain.emit(now_s, "FINISH", "任务完成" if success else "任务未完成", record.note)
+            offline_checks["decision"] = dict(station=brain.station, rack=brain.rack, color=brain.color,
+                                              success=success, size_mm=brain.size_mm, adaptive=adaptive,
+                                              force_check=episode_cfg.force_check)
+            if episode_cfg.bins:
+                offline_checks["inventory"] = env.stock_for_eval()
+            trace.finish(evidence_dir, success)
+
         events_path: Optional[Path] = None
         if evidence_dir is not None:
             traj_csv = evidence_dir / "trajectory.csv"
@@ -3318,6 +3535,8 @@ def run_episode(
                 "assist_events": [asdict(ev) for ev in gc.assist_events],
                 "transition_log": fsm.transition_log,
             }
+            if brain:
+                payload["brain_events"] = brain.events
             events_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
         _release_video_writer()

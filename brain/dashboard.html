@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:,">
+<title>Kuavo · 搬运决策台</title>
+<style>/*css*/</style>
+</head>
+<body>
+<header><div class="wrap row">
+ <svg class="brand" viewBox="0 0 32 32" aria-hidden="true"><path fill="#9efdd7" d="M16 2 30 9 16 16 2 9Z"/><path fill="#44d9aa" d="M2 12 14.5 18.5V31L2 24.5Z"/><path fill="#1ebf99" d="M30 12 17.5 18.5V31L30 24.5Z"/></svg>
+ <strong>KUAVO</strong><h1>搬运决策台</h1><div id="connection" role="status">准备中</div>
+</div></header>
+<main class="wrap">
+ <div class="order row"><div><small>当前工单</small><h2 id="mission">等待机器人发送任务</h2></div>
+   <div id="result" hidden></div>
+ </div>
+ <div class="workspace">
+  <div class="left">
+   <section class="map">
+    <div class="title row"><h3>作业地图</h3><span id="phase">准备中</span><time id="clock">0.0 s</time></div>
+    <svg id="map" viewBox="0 0 680 390" role="img" aria-label="机器人位姿、货架、工位、雷达航迹和路径"></svg>
+    <div class="legend row"><span>已走轨迹</span><span>规划路径</span><span>雷达目标</span><button id="routes" aria-pressed="false" disabled>对比候选路线</button></div>
+    <div class="transport">
+     <div class="scrub"><div id="marks"></div><input type="range" min="0" max="0" value="0" step="0.01" id="seek" aria-label="回放时刻"></div>
+     <div class="row">
+      <button id="play">播放</button><button id="restart">从头播放</button><button id="prev" aria-label="上一事件">上一条</button><button id="next" aria-label="下一事件">下一条</button>
+      <select id="speed" aria-label="回放速度"><option value=".5">0.5 倍</option><option value="1" selected>原速</option><option value="2">2 倍</option><option value="4">4 倍</option></select>
+      <button id="follow" hidden>跟随实况</button><span id="duration">共 0.0 s</span>
+     </div>
+    </div>
+   </section>
+   <section class="telemetry">
+    <div class="row"><h3>持箱运输进度</h3><span id="progressText">等待采样</span><button id="grip" disabled>定位夹持</button><button id="switch" disabled>定位改派</button></div>
+    <progress id="progress" max="1" value="0"></progress>
+    <div class="metrics">
+     <div><small>目标箱 / 架位</small><strong id="target">待识别</strong></div>
+     <div><small>箱体尺寸 · mm</small><strong id="size">—</strong></div>
+     <div><small id="forceLabel">左 / 右手接触力 · N</small><strong id="force">—</strong></div>
+     <div><small>负载状态</small><strong id="load">—</strong></div>
+    </div>
+   </section>
+  </div>
+  <div class="right">
+   <section class="dispatch">
+    <div class="title row"><h3>工位选择</h3><b id="station">待分配</b></div>
+    <div id="scores"></div>
+    <p id="hint">等待工位评估</p>
+    <p id="ack" role="status" hidden></p>
+   </section>
+   <section class="events">
+    <div class="title row"><h3>决策记录</h3><span id="eventCount"></span><button id="filter" aria-pressed="false">只看关键事件</button></div>
+    <div id="log" aria-label="按时间排列的决策事件"></div>
+   </section>
+  </div>
+ </div>
+ <footer>时间为仿真时钟。拖动时间轴或点击事件可回看当时的观测、路径与工位评分。<span>Kuavo S45　/　A1</span></footer>
+</main>
+<script id="record" type="application/json">/*record*/</script>
+<script>/*js*/</script>
+</body>
+</html>

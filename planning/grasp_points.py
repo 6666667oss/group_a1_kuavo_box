@@ -124,6 +124,14 @@ class GraspPointGenerator:
                         merged[pk] = pv
             self.tier_profiles[k] = merged
         self._last_pick_lift_m: float = self.lift_height_m
+        # 仅在调用方显式启用箱沿测量时切换。下层和上层仍使用试验过的关节姿态。
+        self.adaptive_grasp = bool(plan_cfg.get("adaptive_grasp", False))
+        if self.adaptive_grasp:
+            mid = self.tier_profiles["mid"]
+            mid.update(grasp_x_offset_m=-.020, grasp_toe_in_deg=24.,
+                       grasp_squeeze_m=.030, grip_above_rim_m=.009, place_pitch_deg=mid["grasp_pitch_deg"])
+            mid.update(plan_cfg.get("adaptive_mid_profile", {}))
+        self._place_squeeze_m: Optional[float] = None
         # 抬箱后箱体至少要离开层板这么高，才算真的抬起来了；上方空间小的层可单独配置
         self._lift_verify_default_m: float = float(plan_cfg.get("lift_verify_range_m", [0.10, 0.15])[0])
         self.lift_verify_min_m: float = self._lift_verify_default_m
@@ -159,6 +167,21 @@ class GraspPointGenerator:
     def _profile_for_box_z(self, box_center_z_m: float) -> Dict[str, float]:
         tier = self.classify_box_tier(box_center_z_m)
         return self.tier_profiles[tier]
+
+    def _pick_profile(self, detection: BoxDetection) -> Dict[str, Any]:
+        """将分层基准手位转为相对于实测箱口的高度。与箱心无关的俯仰和避障参数保持不变。"""
+        profile = self._profile_for_box_z(float(detection.center_world[2]))
+        if not self.adaptive_grasp:
+            return profile
+        size = np.asarray(detection.box_size, dtype=float)
+        if not detection.valid or size.shape != (3,) or not np.all(np.isfinite(size) & (size > 0)):
+            raise ValueError("自适应抓取要求有效的实测长宽高")
+        # 低/高层配置以原 180 mm 标准箱为基准，保持相同的手腕至上沿间距。
+        above = float(profile.get("grip_above_rim_m", profile["grasp_z_offset_m"] - .090))
+        # 中层上方有第三层板。120 mm 抬升时为拇指保留净空，超高仍由抓前预演否决。
+        if profile is self.tier_profiles["mid"]:
+            above = min(above, .169 - float(size[2]))
+        return dict(profile, grasp_z_offset_m=float(size[2])/2 + above)
 
     def ee_rot_offsets_for_pitch(
         self,
@@ -213,7 +236,7 @@ class GraspPointGenerator:
 
     def make_pre_grasp_targets(self, detection: BoxDetection) -> DualArmTargets:
         """根据箱体位姿与所在层高生成双侧外偏的预抱目标（掌心相向）。"""
-        prof = self._profile_for_box_z(float(detection.center_world[2]))
+        prof = self._pick_profile(detection)
         pre_off = float(prof.get("pre_grasp_offset_m", self.pre_grasp_offset_m))
         T_left, T_right = self._box_pair_world(
             center_world=detection.center_world,
@@ -249,7 +272,7 @@ class GraspPointGenerator:
 
     def make_close_targets(self, detection: BoxDetection) -> DualArmTargets:
         """生成同步合拢至箱体左右接触面的目标（按层高自适应俯仰与压紧量）。"""
-        prof = self._profile_for_box_z(float(detection.center_world[2]))
+        prof = self._pick_profile(detection)
         self._last_pick_lift_m = float(prof["lift_height_m"])
         self.lift_verify_min_m = float(prof.get("lift_verify_min_m", self._lift_verify_default_m))
         self._last_pick_lift_back_m = float(prof.get("lift_back_m", 0.0))
@@ -269,6 +292,8 @@ class GraspPointGenerator:
             prof["grasp_x_offset_m"] if "place_pitch_deg" in prof else self.grasp_x_offset_m
         )
         squeeze_m = float(prof.get("grasp_squeeze_m", self.grasp_squeeze_m))
+        if self.adaptive_grasp:
+            self._place_squeeze_m = float(prof.get("place_squeeze_m", self.grasp_squeeze_m))
         lateral = self.palm_contact_offset_m - squeeze_m
         T_left, T_right = self._box_pair_world(
             center_world=detection.center_world,
@@ -334,7 +359,8 @@ class GraspPointGenerator:
             float(target_center_world[1]),
             float(target_center_world[2]) + 0.5 * box_h + hover,
         ]
-        lateral = self.palm_contact_offset_m - self.grasp_squeeze_m
+        lateral = self.palm_contact_offset_m - (
+            self.grasp_squeeze_m if self._place_squeeze_m is None else self._place_squeeze_m)
         T_left, T_right = self._box_pair_world(
             center_world=box_center,
             yaw_world=target_yaw_world,
@@ -365,7 +391,8 @@ class GraspPointGenerator:
             float(target_center_world[1]),
             float(surface_z_m) + 0.5 * box_h,
         ]
-        lateral = self.palm_contact_offset_m - self.grasp_squeeze_m
+        lateral = self.palm_contact_offset_m - (
+            self.grasp_squeeze_m if self._place_squeeze_m is None else self._place_squeeze_m)
         T_left, T_right = self._box_pair_world(
             center_world=box_center,
             yaw_world=target_yaw_world,

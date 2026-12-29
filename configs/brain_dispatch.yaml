@@ -1,0 +1,5 @@
+# 先按当前观测自主评分。沿初始持箱路线走到 50% 时，车间才通知当前目的地不可用。
+# 未指定备选站，必须由调度器根据当时的位姿和雷达重新规划。
+instruction: "寻找周转箱，送到最优工位并返回起点"
+updates:
+  - {transport_progress: 0.5, station: current, available: false}

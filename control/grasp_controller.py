@@ -52,6 +52,10 @@ class GraspController:
         self.weld_eq_name: str = str(ctrl_cfg.get("weld_eq_name", "box_grasp_weld"))
         self.min_contact_hold_s: float = float(ctrl_cfg.get("min_contact_hold_s", 0.3))
         self.contact_force_thresh_n: float = float(ctrl_cfg.get("contact_force_thresh_n", 1.0))
+        self.force_check = bool(ctrl_cfg.get("force_check", False))
+        self.pad_force_thresh_n = float(ctrl_cfg.get("pad_force_thresh_n", self.contact_force_thresh_n))
+        if self.force_check and (not math.isfinite(self.pad_force_thresh_n) or self.pad_force_thresh_n <= 0.):
+            raise ValueError("指垫法向力门槛必须为有限正数")
         self.table_support_force_thresh_n: float = float(ctrl_cfg.get("table_support_force_thresh_n", 2.0))
         self.table_support_hold_s: float = float(ctrl_cfg.get("table_support_hold_s", 0.08))
         self.base_level_alpha: float = float(ctrl_cfg.get("base_level_alpha", 0.25))
@@ -141,6 +145,7 @@ class GraspController:
 
         left_force = 0.0
         right_force = 0.0
+        left_pad = right_pad = 0.
         table_force = 0.0
         force_buf = np.zeros(6, dtype=np.float64)
 
@@ -154,6 +159,15 @@ class GraspController:
             other = g2 if g1 in box_ids else g1
             mujoco.mj_contactForce(model, data, i, force_buf)
             normal_n = float(abs(force_buf[0]))
+            # 只对目标箱和指垫的实际有效接触计数。保留全手力用于原有脱手和松手检测。
+            if self.force_check and c.efc_address >= 0 and c.dist <= 0. and np.isfinite(normal_n):
+                if other in left_ids or other in right_ids:
+                    name = model.geom(other).name
+                    if name.endswith(("_index_col", "_middle_col", "_ring_col", "_pinky_col")):
+                        if other in left_ids:
+                            left_pad += normal_n
+                        elif other in right_ids:
+                            right_pad += normal_n
 
             if other in left_ids:
                 left_force += normal_n
@@ -162,11 +176,14 @@ class GraspController:
             elif other in wb_ids:
                 table_force += normal_n
 
-        return {
+        values = {
             "left_force_n": left_force,
             "right_force_n": right_force,
             "table_support_force_n": table_force,
         }
+        if self.force_check:
+            values.update(left_pad_force_n=left_pad, right_pad_force_n=right_pad)
+        return values
 
     def update_feedback(
         self,
@@ -197,7 +214,11 @@ class GraspController:
         right_ok = forces["right_force_n"] >= self.contact_force_thresh_n
         table_raw_ok = forces["table_support_force_n"] >= self.table_support_force_thresh_n
 
-        if left_ok and right_ok:
+        contact_ok = left_ok and right_ok
+        if self.force_check:
+            contact_ok = (contact_ok and forces["left_pad_force_n"] >= self.pad_force_thresh_n
+                          and forces["right_pad_force_n"] >= self.pad_force_thresh_n)
+        if contact_ok:
             if self._both_contact_since_s is None:
                 self._both_contact_since_s = float(now_s)
             both_stable = (float(now_s) - self._both_contact_since_s) >= self.min_contact_hold_s
@@ -218,6 +239,10 @@ class GraspController:
             "table_support_raw": table_raw_ok,
             "table_support_confirmed": table_confirmed,
         }
+        if self.force_check:
+            extra.update(pad_force_thresh_n=self.pad_force_thresh_n,
+                         pad_hold_s=(float(now_s) - self._both_contact_since_s
+                                     if self._both_contact_since_s is not None else 0.))
 
         if rack_box_init_z_m is not None:
             bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, box_body_name)

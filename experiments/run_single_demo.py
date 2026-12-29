@@ -47,6 +47,18 @@ def parse_args() -> argparse.Namespace:
         default=0.35,
         help="车间随机路径动态行人行走速度 m/s（默认 0.35，建议 0.25~0.60）",
     )
+    extensions = parser.add_argument_group("可选任务调度与抓取增强（默认关闭，不改变原 viewer）")
+    extensions.add_argument("--brain", action="store_true", help="按工单自主决策，不启动额外界面")
+    orders = extensions.add_mutually_exclusive_group()
+    orders.add_argument("--task", help="中文搬运工单，自动启用任务调度")
+    orders.add_argument("--mission", type=Path, help="带工位消息或颜色分流的 YAML 工单")
+    extensions.add_argument("--dashboard", action="store_true", help="另开浏览器显示决策和工位控制，自动启用调度")
+    extensions.add_argument("--adaptive-grasp", action="store_true", help="启用调度，从 RGB-D 实测箱沿和尺寸并调整双臂")
+    extensions.add_argument("--force-check", action="store_true", help="启用调度，仅允许双侧指垫稳定受力后起箱")
+    stock = extensions.add_mutually_exclusive_group()
+    stock.add_argument("--inventory", type=Path, help="多箱场景 YAML，启用选箱与尺寸自适应")
+    stock.add_argument("--box-size", type=float, nargs=3, metavar=("SPAN", "DEPTH", "HEIGHT"),
+                       help="单箱物理尺寸（米），启用尺寸自适应")
     parser.add_argument("--debug-gt", action="store_true", help="开发模式：允许使用仿真真值（禁止用于正式验收）")
     parser.add_argument(
         "--assistance",
@@ -77,7 +89,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("experiments/results/single_demo"),
+        default=None,
         help="单次演示证据输出目录",
     )
     return parser.parse_args()
@@ -109,10 +121,34 @@ def main() -> None:
     scene_cfg = yaml.safe_load(scene_cfg_path.read_text(encoding="utf-8"))
     ctrl_cfg = yaml.safe_load(ctrl_cfg_path.read_text(encoding="utf-8"))
 
+    bins = ()
+    if args.inventory:
+        if any([args.box_color, args.rack_id, args.shelf_level, has_custom]):
+            raise ValueError("多箱布置由 --inventory 设置，不能再指定单箱场景参数")
+        from scene.inventory import load_bins
+        bins = load_bins(args.inventory, scene_cfg)
+    adaptive = args.adaptive_grasp or bool(bins) or args.box_size is not None
+    mission = None
+    board = None
+    if args.brain or args.dashboard or args.mission or args.task is not None or adaptive or args.force_check:
+        from brain.mission import Mission
+        if args.mission:
+            mission = Mission.load(args.mission)
+        elif args.task is not None:
+            mission = Mission.parse(args.task)
+        else:
+            mission = Mission.parse()
+    if args.output_dir is None:
+        folder = "decision_dashboard" if args.dashboard else ("decision_demo" if mission else "single_demo")
+        args.output_dir = Path("experiments/results") / folder
+    if args.dashboard:
+        from brain.dashboard import DecisionBoard
+        board = DecisionBoard()
+
     use_fixed = bool(args.fixed_baseline)
     seed_val = int(args.seed) if args.seed is not None else (0 if use_fixed else random.randint(1, 99999))
     rand_start = (not use_fixed) and (args.start_id is None)
-    rand_goal = (not use_fixed) and (args.goal_id is None)
+    rand_goal = (not use_fixed) and (args.goal_id is None) and mission is None
     use_pedestrian = (not use_fixed) and (not bool(args.no_pedestrian)) and (str(args.avoidance) == "none")
     hold_end_s = float(args.hold_end) if args.hold_end is not None else (-1.0 if args.viewer else 0.0)
     print(
@@ -125,6 +161,12 @@ def main() -> None:
 
     ep_cfg = EpisodeConfig(
         trial_id=1,
+        mission=mission,
+        decision_board=board,
+        adaptive_grasp=adaptive,
+        force_check=args.force_check,
+        bins=bins,
+        box_size=tuple(args.box_size) if args.box_size is not None else None,
         seed=seed_val,
         run_set="demo",
         fixed_baseline=use_fixed,
@@ -149,7 +191,13 @@ def main() -> None:
         dynamic_pedestrian=use_pedestrian,
         dynamic_pedestrian_speed_mps=float(args.pedestrian_speed),
     )
-    outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg)
+    try:
+        if board:
+            board.start()
+        outcome = run_episode(scene_config=scene_cfg, control_config=ctrl_cfg, episode_cfg=ep_cfg)
+    finally:
+        if board:
+            board.close()
     rec = outcome.record
     print(
         f"[run_single_demo] state={outcome.final_state.value} | "

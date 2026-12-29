@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -27,6 +28,7 @@ from control.amp_rl_controller import (
 from control.gait_controller import BipedalGaitController
 from control.squat_controller import FreebaseSquatController
 from interfaces import StandPose
+from scene.inventory import BinSpec, body_name, compile_bins, validate_size
 from scene.path_visualizer import PathVisData, draw_paths_to_mjv_scene
 
 DEFAULT_LEFT_ARM_JOINTS = (
@@ -102,10 +104,22 @@ class FactoryEnv:
         xml_path: str | Path,
         scene_config: Optional[Dict[str, Any]] = None,
         control_config: Optional[Dict[str, Any]] = None,
+        *,
+        bins: tuple[BinSpec, ...] = (),
+        box_size: tuple[float, float, float] | None = None,
+        force_pads: bool = False,
     ) -> None:
         self.xml_path = Path(xml_path)
         self.scene_config = scene_config or {}
         self.control_config = control_config or {}
+        if bins and box_size is not None:
+            raise ValueError("不能同时提供单箱尺寸与多箱清单")
+        self.bins = bins
+        self._box_size = validate_size(box_size) if box_size is not None else None
+        self._force_pads = force_pads
+        self._initial_bins: dict[str, list[float]] = {}
+        self._bin_motion: dict[str, float] = {}
+        self.initial_box_pose: list[float] = []
         self.model: Optional[mujoco.MjModel] = None
         self.data: Optional[mujoco.MjData] = None
         self.sim_time_s: float = 0.0
@@ -273,7 +287,17 @@ class FactoryEnv:
         if not self.xml_path.exists():
             raise FileNotFoundError(f"未找到场景 MJCF 文件: {self.xml_path}")
 
-        self.model = mujoco.MjModel.from_xml_path(str(self.xml_path))
+        if self.bins or self._box_size is not None:
+            self.model = compile_bins(self.xml_path, self.bins, self.scene_config, self._box_size)
+        else:
+            self.model = mujoco.MjModel.from_xml_path(str(self.xml_path))
+        if self._force_pads:
+            # 仅显示原有受力胶囊，不改形状、位置、质量、摩擦或碰撞过滤。
+            for side in ("left", "right"):
+                for finger in ("index", "middle", "ring", "pinky"):
+                    pad = self.model.geom(f"{side}_{finger}_col")
+                    pad.group[0] = 1
+                    pad.rgba[:] = [.12, .20, .25, 1.]
         self.data = mujoco.MjData(self.model)
 
         free_jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, self.base_freejoint_name)
@@ -356,6 +380,7 @@ class FactoryEnv:
             raise ValueError("MJCF 中缺少 base_link / blue_box / blue_box_freejoint")
         self._box_qpos_adr = int(self.model.jnt_qposadr[box_jid])
         self._box_dof_adr = int(self.model.jnt_dofadr[box_jid])
+        self._bin_bodies = {s.rack: self.model.body(body_name(i)).id for i, s in enumerate(self.bins)}
 
         self._left_ee_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, self.left_ee_site_name)
         self._right_ee_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, self.right_ee_site_name)
@@ -485,15 +510,67 @@ class FactoryEnv:
         if eq_id >= 0:
             data.eq_active[eq_id] = 0
 
+    @property
+    def box_size_m(self) -> tuple[float, float, float]:
+        """真实箱体尺寸仅用于场景布置和离线误差核验，不传给规划器。"""
+        if self.bins:
+            return next(b.size_m for b in self.bins if b.rack == self.active_rack_id)
+        return self._box_size or tuple(self.scene_config.get("blue_box", {}).get("size_m", [.34, .24, .18]))
+
+    def select_bin(self, rack_id: str) -> None:
+        """视觉选架后绑定物理接触反馈和评测对象。保持所有刚体的实际状态不变。"""
+        if not self.bins:
+            return
+        model, _ = self._require_loaded()
+        if rack_id not in self._bin_bodies:
+            raise ValueError(f"无法绑定架位 {rack_id} 的物理接触")
+        spec = next(b for b in self.bins if b.rack == rack_id)
+        self.active_rack_id = rack_id
+        self.active_box_color = spec.color
+        self.active_shelf_level = spec.shelf_level
+        self.active_shelf_height_m = spec.shelf_height(self.scene_config)
+        bid = self._bin_bodies[rack_id]
+        self._box_body_id = bid
+        self.box_body_name = model.body(bid).name
+        jid = model.body_jntadr[bid]
+        self.box_joint_name = model.joint(jid).name
+        self._box_qpos_adr = int(model.jnt_qposadr[jid])
+        self._box_dof_adr = int(model.jnt_dofadr[jid])
+        self.box_geoms = tuple(model.geom(gid).name for gid in np.flatnonzero(
+            (model.geom_bodyid == bid) & (model.geom_contype != 0)
+        ))
+        if rack_id in self._initial_bins:
+            self.initial_box_pose = self._initial_bins[rack_id].copy()
+            self._init_box_z_m = self.initial_box_pose[2]
+
+    def _bin_pose_for_eval(self, rack_id: str) -> list[float]:
+        _, data = self._require_loaded()
+        bid = self._bin_bodies[rack_id]
+        rotation = data.xmat[bid].reshape(3, 3)
+        return [*data.xpos[bid].tolist(), math.atan2(rotation[1, 0], rotation[0, 0])]
+
+    def stock_for_eval(self) -> list[dict]:
+        """离线核验全部箱体，包含任务过程中未搬箱体的最大位移。"""
+        return [
+            dict(**asdict(spec), initial=self._initial_bins[spec.rack].copy(),
+                 final=self._bin_pose_for_eval(spec.rack),
+                 max_motion_mm=round(self._bin_motion[spec.rack] * 1000., 3))
+            for spec in self.bins
+        ]
+
     def set_box_color(self, color_name: str) -> str:
         """动态切换料格周转箱颜色（支持 red / blue / green），保留把手与白色标签配色。"""
+        self.active_box_color = self._paint_bin(self._box_body_id, color_name)
+        return self.active_box_color
+
+    def _paint_bin(self, body_id: int, color_name: str) -> str:
         model, _ = self._require_loaded()
         cname = str(color_name).strip().lower()
         if cname not in BOX_COLOR_PALETTE:
             raise ValueError(f"不支持的料箱颜色: {color_name}，可选 {sorted(BOX_COLOR_PALETTE)}")
         pal = BOX_COLOR_PALETTE[cname]
         for gid in range(model.ngeom):
-            if int(model.geom_bodyid[gid]) != self._box_body_id:
+            if int(model.geom_bodyid[gid]) != body_id:
                 continue
             gname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
             if "handle" in gname or "label" in gname:
@@ -504,7 +581,6 @@ class FactoryEnv:
                 model.geom_rgba[gid] = pal["rib"]
             else:
                 model.geom_rgba[gid] = pal["main"]
-        self.active_box_color = cname
         return cname
 
     def _park_all_obstacles(self) -> None:
@@ -630,7 +706,9 @@ class FactoryEnv:
         half_y = float(rack_cfg.get("half_width_y_m", 0.50))
         pillar_margin = float(rack_cfg.get("pillar_margin_m", 0.08))
 
-        box_size = self.scene_config.get("blue_box", {}).get("size_m", [0.34, 0.24, 0.18])
+        if self._box_size is not None and self.active_shelf_level == "high":
+            half_x = min(half_x, .185)
+        box_size = self.box_size_m
         hx = 0.5 * float(box_size[1])
         hy = 0.5 * float(box_size[0])
         c, s = abs(math.cos(yaw_rad)), abs(math.sin(yaw_rad))
@@ -689,6 +767,12 @@ class FactoryEnv:
         self.hide_corridor_obstacle()
 
         rng = np.random.default_rng(int(seed))
+        if self.bins:
+            if any(v is not None for v in (rack_id, shelf_level, box_color, custom_offset)):
+                raise ValueError("请勿同时提供料箱清单和单箱布置信息")
+            self._initial_bins.clear()
+            self.select_bin(self.bins[0].rack)
+            rack_id, shelf_level, box_color = self.active_rack_id, self.active_shelf_level, self.active_box_color
         rack_cfg = self.scene_config.get("rack", {})
         pick_racks = list(self.scene_config.get("pick_racks", []))
         if not pick_racks:
@@ -810,8 +894,7 @@ class FactoryEnv:
         )
 
         shelf_h = float(self.active_shelf_height_m)
-        box_size = box_cfg.get("size_m", [0.34, 0.24, 0.18])
-        box_h = float(box_size[2])
+        box_h = float(self.box_size_m[2])
         nom_z = shelf_h + 0.5 * box_h
 
         pert_cfg = self.scene_config.get("perturbation_bounds", {})
@@ -831,7 +914,12 @@ class FactoryEnv:
 
         self._lidar_rng = np.random.default_rng(int(seed) + 7919)
         resample_count = 0
-        if fixed_baseline:
+        if self.bins:
+            # 编译前已校验所有尺寸、偏置及支撑边界。
+            dx, dy, angle = self.bins[0].offset
+            dyaw_rad = math.radians(angle)
+            pose_is_safe = True
+        elif fixed_baseline:
             dx, dy, dyaw_rad = 0.0, 0.0, 0.0
             pose_is_safe = True
         elif custom_offset is not None:
@@ -856,6 +944,8 @@ class FactoryEnv:
                     break
             pose_is_safe = self._box_pose_is_safe(rx + dx, ry + dy, dyaw_rad, rack_xy=(rx, ry))
 
+        if self._box_size is not None and not pose_is_safe and not allow_unsafe_custom:
+            raise ValueError("指定尺寸的箱体在当前扰动范围内没有安全放置位置")
         bx = rx + dx
         by = ry + dy
         data.qpos[self._box_qpos_adr : self._box_qpos_adr + 7] = [
@@ -867,6 +957,8 @@ class FactoryEnv:
             0.0,
             math.sin(0.5 * dyaw_rad),
         ]
+        for spec in self.bins:
+            self._paint_bin(self._bin_bodies[spec.rack], spec.color)
         data.qvel[:] = 0.0
         self.hide_pedestrian()
         mujoco.mj_forward(model, data)
@@ -891,10 +983,13 @@ class FactoryEnv:
 
         self._time_offset_s = float(data.time)
         self.sim_time_s = 0.0
+        self._initial_bins = {r: self._bin_pose_for_eval(r) for r in self._bin_bodies}
+        self._bin_motion = {r: 0. for r in self._bin_bodies}
         self._init_box_z_m = float(data.xpos[self._box_body_id][2])
         self.reset_corridor_collision_stats()
         self._corridor_collision_tracking_enabled = True
         gt = self.get_ground_truth_for_eval()
+        self.initial_box_pose = gt["box_pose_list"].copy()
         approach_side = "east" if selected_home[0] > rx else "west"
 
         return {
@@ -1183,11 +1278,14 @@ class FactoryEnv:
         return obs_gids
 
     def _record_corridor_substep_contacts(self) -> None:
-        """在每个 500 Hz 物理子步结束后检查并锁存走廊演示柱与车间随机障碍体的真实刚体接触。"""
+        """在每个 500 Hz 物理子步结束后记录各箱位移并锁存障碍物接触。"""
         if not self._corridor_collision_tracking_enabled:
             return
         if self.model is None or self.data is None:
             return
+        for rack, pose in self._initial_bins.items():
+            drift = math.dist(self.data.xpos[self._bin_bodies[rack]], pose[:3])
+            self._bin_motion[rack] = max(self._bin_motion[rack], drift)
         gid = getattr(self, "_corridor_obs_geom_id", -1)
         ws_gids = self._workshop_obs_geom_ids
         if gid < 0 and not ws_gids:

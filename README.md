@@ -2,6 +2,8 @@
 
 基于 **MuJoCo 3.2.7 + Python 3.10** 的全真物理双足人形机器人（乐聚 Kuavo S45）工业车间自主搬运仿真工程。支持在 4 联三层货架与双工位扩展车间中，完成**纯相机视觉搜箱与三层位姿估计、500 Hz 真物理双足下蹲与双臂纯物理抱取、头部 Livox Mid-360 激光雷达建图跟踪、2D 栅格 A\* 全局路由 + 25 Hz 硬可行 MPPI 动静态避障**，以及放置视觉核验与空手返程闭环。
 
+**A1 组可选演示**　原命令与 MuJoCo 界面保持不变。用 `python -m experiments.run_single_demo --fixed-baseline --viewer --mission configs/brain_dispatch.yaml` 演示持箱半程改派。追加 `--dashboard` 才会打开独立决策台。箱沿实测、双臂自适应、指垫测力与多箱选色均可按需使用，见[组内取舍与复现说明](docs/decision.md)。
+
 > 供 AI 编程助手快速接手的架构地图、代码入口与分层测试说明详见 [CLAUDE.md](CLAUDE.md)。
 
 ---
