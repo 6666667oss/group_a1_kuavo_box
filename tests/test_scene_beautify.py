@@ -152,6 +152,33 @@ def test_crate_compartments_envelope_mass_and_decor_are_visual_only() -> None:
             env.close()
 
 
+def test_workbench_geometry_matches_mirrored_conveyor_stations() -> None:
+    """两种场景中，放箱台、黄色目标区和导航工位须在输送线两端对称对齐。"""
+    for mode in _MODES:
+        env, scene_cfg = _load_env(mode)
+        try:
+            model, data = env.model, env.data
+            mujoco.mj_forward(model, data)
+            axis_x = data.geom("decor_conveyor_belt").xpos[0]
+            stations = {s["id"]: s for s in scene_cfg["goal_stations"]}
+            for sid, top, marker, x in (
+                ("ST-01", "workbench_top_geom", "target_zone_marker", -1.60),
+                ("ST-02", "workbench_east_top_geom", "target_zone_marker_east", 2 * axis_x + 1.60),
+            ):
+                station = stations[sid]
+                np.testing.assert_allclose(station["position_world"], [x, -3.80, 0.0])
+                np.testing.assert_allclose(station["facing_yaw_rad"], -np.pi / 2)
+                for name, size in ((top, [0.90, 0.60]), (marker, station["target_zone_size_m"])):
+                    geom = data.geom(name)
+                    np.testing.assert_allclose(geom.xpos[:2], [x, -3.80])
+                    half_extents = np.abs(geom.xmat.reshape(3, 3)) @ model.geom(name).size
+                    np.testing.assert_allclose(2 * half_extents[:2], size)
+                height = data.geom(top).xpos[2] + model.geom(top).size[2]
+                np.testing.assert_allclose(height, station["surface_height_m"])
+        finally:
+            env.close()
+
+
 def test_random_rack_rgb_color_and_multistart_reset_with_vision() -> None:
     """验证随机货架、红/蓝/绿随机颜色、多起点/多终点复位与三色纯视觉检测均正常。"""
     from perception.box_detector import BoxDetector
@@ -203,7 +230,7 @@ def test_random_rack_rgb_color_and_multistart_reset_with_vision() -> None:
         info_base = env.reset(seed=0, fixed_baseline=True)
         assert info_base["active_obstacles"] == []
 
-        # 东侧反向待机起点 S-03 与东侧目标终点 ST-02 复位检查
+        # 东侧反向待机起点 S-03 与输送线东端工位 ST-02 复位检查
         info_e = env.reset(seed=0, fixed_baseline=True, rack_id="R-04", box_color="green", start_id="S-03", goal_id="ST-02")
         assert info_e["active_approach_side"] == "east"
         assert info_e["active_goal_id"] == "ST-02"

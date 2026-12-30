@@ -216,18 +216,18 @@
             rgba="0.95 0.78 0.10 0.95"/>
     </body>
 
-    <!-- 目标工作台 2（东侧转运/复核终点 ST-02）：中心 (4.15, 0.20, 0.0)，顶面 z=0.80 m -->
-    <body name="workbench_east" pos="4.15 0.20 0.0">
-      <geom name="workbench_east_top_geom" type="box" pos="0.0 0.0 0.78" size="0.30 0.45 0.02"
+    <!-- 目标工作台 2（南侧输送线东端 ST-02）：中心 (4.16, -3.80, 0.0)，顶面 z=0.80 m -->
+    <body name="workbench_east" pos="4.16 -3.80 0.0">
+      <geom name="workbench_east_top_geom" type="box" pos="0.0 0.0 0.78" size="0.45 0.30 0.02"
             friction="1.2 0.02 0.01" solref="0.01 1.0" solimp="0.95 0.99 0.001" material="bench_top_mat"/>
-      <geom name="wb_east_leg_fl" type="box" pos="-0.25 0.40 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
-      <geom name="wb_east_leg_fr" type="box" pos="-0.25 -0.40 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
-      <geom name="wb_east_leg_bl" type="box" pos="0.25 0.40 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
-      <geom name="wb_east_leg_br" type="box" pos="0.25 -0.40 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
+      <geom name="wb_east_leg_fl" type="box" pos="-0.40 0.25 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
+      <geom name="wb_east_leg_fr" type="box" pos="0.40 0.25 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
+      <geom name="wb_east_leg_bl" type="box" pos="-0.40 -0.25 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
+      <geom name="wb_east_leg_br" type="box" pos="0.40 -0.25 0.38" size="0.025 0.025 0.38" rgba="0.32 0.34 0.38 1"/>
       <geom name="target_zone_marker_east"
             type="box"
             pos="0.0 0.0 0.801"
-            size="0.18 0.23 0.001"
+            size="0.23 0.18 0.001"
             contype="0"
             conaffinity="0"
             rgba="0.95 0.78 0.10 0.95"/>

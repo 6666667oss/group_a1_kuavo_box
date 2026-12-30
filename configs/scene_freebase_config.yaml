@@ -199,9 +199,10 @@ goal_stations:
     facing_yaw_rad: -1.5707963267948966
     surface_height_m: 0.80
     target_zone_size_m: [0.46, 0.36]
+  # 关于传送带中点 x=1.28 与 ST-01 对称，均从北侧靠台
   - id: "ST-02"
-    position_world: [4.15, 0.20, 0.0]
-    facing_yaw_rad: 0.0
+    position_world: [4.16, -3.80, 0.0]
+    facing_yaw_rad: -1.5707963267948966
     surface_height_m: 0.80
     target_zone_size_m: [0.46, 0.36]
 

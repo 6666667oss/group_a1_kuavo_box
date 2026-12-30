@@ -272,17 +272,20 @@ def test_global_grid_planner_cross_aisle_and_lidar_replan() -> None:
     scene_cfg = yaml.safe_load((ROOT / "configs" / "scene_freebase_config.yaml").read_text(encoding="utf-8"))
     planner = GlobalGridPlanner.from_scene_config(scene_cfg)
 
-    # 1. 西通道 (S-02) 到东工位 (ST-02)：必须经南横向通道 (y∈[-3.3, -2.0]) 绕过中央料架排且不穿南侧输送线
+    # 1. 西通道 (S-02) 到输送线东端工位 (ST-02)：必须经南横向通道 (y∈[-3.3, -2.0]) 绕过中央料架排且不穿南侧输送线
     wps = planner.plan_path(
         start=StandPose(-1.60, 2.00, 0.0),
-        goal=StandPose(3.63, 0.20, 0.0),
+        goal=StandPose(4.16, -3.28, -0.5 * math.pi),
         carrying=True,
         pre_dock_dist_m=0.65,
     )
     assert len(wps) >= 3, f"跨通道路径应包含南通道拐点与台前预对准点，实际: {wps}"
-    assert any(wp.y < -1.85 for wp in wps), f"未绕行南横向通道: {wps}"
+    assert any(wp.y < -1.85 for wp in wps[:-2]), f"未绕行南横向通道: {wps}"
     assert all(wp.y > -3.55 for wp in wps), f"路径误入南侧输送线禁区: {wps}"
-    assert math.hypot(wps[-1].x - 3.63, wps[-1].y - 0.20) < 1e-6
+    # 先到桌前预对准点，再沿 -Y 直线进位，终点与 ST-01 的站位同高。
+    assert math.hypot(wps[-2].x - 4.16, wps[-2].y + 2.63) < 1e-6
+    assert math.hypot(wps[-1].x - 4.16, wps[-1].y + 3.28) < 1e-6
+    assert math.isclose(wps[-1].yaw, -0.5 * math.pi, abs_tol=1e-6)
 
     # 2. 激光雷达感知到走廊正中大尺寸静态堆叠箱后，触发阻断判定并生成无碰撞绕行路径
     p_start = StandPose(-1.60, 1.50, -0.5 * math.pi)

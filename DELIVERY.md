@@ -6,7 +6,8 @@
 |---|---|
 | 代码 | [feat/task-level-decision](https://github.com/6666667oss/group_a1_kuavo_box/tree/feat/task-level-decision) · [功能提交 aaaef66](https://github.com/6666667oss/group_a1_kuavo_box/commit/aaaef66945284c7c4b152c3abeb0c1f01ca77ab2) |
 | 对比基线 | 三层货架分支 `fix/high-tier-forearm-clearance` 的 `7a55538`。本次独立交付，未合入 `main` |
-| 保留内容 | 原场景 XML、默认控制参数、步态策略、三层抓取、A* 路径规划、MPPI 局部避障、原生界面和答辩 PPT |
+| 工位布局 | ST-01 位于传送带左端 (-1.60, -3.80) m，ST-02 位于右端 (4.16, -3.80) m。两张工作台关于 x = 1.28 m 对称，机器人均从北侧靠台 |
+| 保留内容 | 默认控制参数、步态策略、三层抓取、A* 路径规划、MPPI 局部避障、原生界面和答辩 PPT |
 | 配套资料 | [原项目运行手册](README.md) · [功能取舍、算法与实验细节](docs/decision.md) · [半程工单](configs/brain_dispatch.yaml) · [三箱清单](configs/inspection_bins.yaml) |
 
 ## 1. 获取代码与准备环境
@@ -38,8 +39,16 @@ python -m experiments.run_single_demo --fixed-baseline --viewer --mission config
 |---|---|---|
 | 13.03 s | 双臂持箱离架，目标为 ST-01 | 调度层比较两处工位的运输、退台和返程条件，选出当前目标。 |
 | 21.77 s | 运输进度 50.06%，ST-01 报告占用，目标变为 ST-02 | 工单只规定何时发出占用消息。调度器从机器人当前位置重新选站、规划路径，双臂保持持箱。 |
-| 43.05 s | 到达 ST-02 并对正 | 新工位的站位、放置区域和撤离目标一并更新。 |
-| 74.51 s | 完成放置核验并返回起点 | 接到变化后，机器人完成了新目标下的搬运闭环。 |
+| 42.31 s | 到达 ST-02 并对正 | 新工位的站位、放置区域和撤离目标一并更新。 |
+| 68.70 s | 完成放置核验并返回起点 | 接到变化后，机器人完成了新目标下的搬运闭环。 |
+
+**复现带行人和三处静态障碍的版本**　用下面的命令查看实时仿真及决策看板。录像有加速和定格，下面的时间以仿真时钟为准。
+
+```powershell
+python -m experiments.run_single_demo --start-id S-01 --rack-id R-01 --shelf-level mid --box-color blue --dx 0 --seed 210 --obstacles 3 --pedestrian-speed 0.35 --mission configs/brain_dispatch.yaml --viewer --dashboard --output-dir experiments/results/dispatch_traffic
+```
+
+这次运行在 22.57 s 收到 ST-01 占用通知，持箱进度 50.04%。重新规划时到 ST-02 的路径长 5.96 m，随后机器人根据障碍位置调整路线，49.36 s 在传送带右端对正，107.69 s 完成返程。放置入框，记录到 0 次碰撞。
 
 **老师问“大脑体现在哪里”时可以这样回答。**
 
@@ -81,7 +90,7 @@ python -m experiments.run_single_demo --fixed-baseline --viewer --inventory conf
 
 **通过条件**　正常任务应显示 `state=DONE`，识别、抓取、运输、放置、返程五阶段全部为 `SUCCESS`。自动改派还应在 `decision.json` 中依次看到 `UPDATE → SWITCH → REPLAN`，并在 `events.json` 确认终点为 ST-02、`place_gt_inside` 为真、`collision_events` 为 0。安全停止也可能返回退出码 0，请以任务记录为准。
 
-| 已验证项目 | 本机记录 |
+| 原布局验证项目 | 工位移动前的本机记录 |
 |---|---|
 | 原流程兼容 | 固定基准 47.52 s 完成，轨迹文件与三层基线逐字节一致。半程工单开关看板时轨迹也一致 |
 | 三色选箱 | 蓝、红、绿分别作为目标均完成搬运，其他两箱位移记录为 0.000 mm |

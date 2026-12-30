@@ -75,10 +75,10 @@ def test_global_planner_cross_aisle_u_trap_and_lidar_z_max_estimation() -> None:
     sc, _ = _load_freebase_configs()
     gp = GlobalGridPlanner.from_scene_config(sc)
 
-    # 1. 无随机障碍时跨通道（西侧 S-01 -> 东侧 ST-02）走南侧宽过道且不穿越货架排
-    wps_cross = gp.plan_path(StandPose(0.0, 0.0, 0.0), StandPose(3.63, 0.20, 0.0), carrying=True)
+    # 1. 无随机障碍时跨通道（西侧 S-01 -> 输送线东端 ST-02）走南侧宽过道且不穿越货架排
+    wps_cross = gp.plan_path(StandPose(0.0, 0.0, 0.0), StandPose(4.16, -3.28, -0.5 * math.pi), carrying=True)
     assert len(wps_cross) >= 2
-    assert any(w.y < -0.6 for w in wps_cross)
+    assert any(w.y < -1.85 for w in wps_cross[:-1])
     pts = [StandPose(0.0, 0.0, 0.0)] + wps_cross[:-1]  # 最后一段是贴近工位的对接，不按行走余量检查
     for a, b in zip(pts[:-1], pts[1:]):
         assert not gp.is_segment_blocked((a.x, a.y), (b.x, b.y), carrying=True)
@@ -127,6 +127,7 @@ def test_mppi_large_obstacle_activation_nested_clearance_and_arm_sweep_escape() 
     """验证大半径车间障碍提前激活、与 A* 嵌套净空一致不误振荡，以及多障碍垂臂微移脱困。"""
     sc, cc = _load_freebase_configs()
     cfg = LocalMPPIConfig.from_control_config(cc)
+    # 此处保留 s9 回归工况的合成几何，复现当时双障碍走廊的净空。
     rects = [
         StaticRectObstacle(1.20, 0.0, 0.25, 0.50, "R-01"),
         StaticRectObstacle(-1.60, -3.80, 0.45, 0.30, "ST-01"),
@@ -226,8 +227,8 @@ def test_freebase_realistic_workshop_random_obstacles_e2e_zero_collision(tmp_pat
     assert float(ck["return_pos_err_m"]) <= 0.08
 
 
-def test_freebase_east_bidirectional_pick_and_rotated_station_e2e(tmp_path: Path) -> None:
-    """东侧双向取箱 (S-03 -> R-01 东面) 并放置到 90° 旋转东工位 ST-02 的纯视觉全真物理闭环。"""
+def test_freebase_east_bidirectional_pick_and_conveyor_station_e2e(tmp_path: Path) -> None:
+    """东侧双向取箱 (S-03 -> R-01 东面) 并放置到输送线东端工位 ST-02 的纯视觉全真物理闭环。"""
     sc, cc = _load_freebase_configs()
     cfg = EpisodeConfig(
         trial_id=302,

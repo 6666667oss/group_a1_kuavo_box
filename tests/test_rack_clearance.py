@@ -48,11 +48,13 @@ def test_global_path_keeps_arms_clear_of_rack_ends(carrying: bool, start: tuple[
 
 
 def test_global_path_does_not_squeeze_behind_the_workbench() -> None:
-    """东侧通道被纸箱占住一半时，路径经过放箱台附近也要给摆动的手臂留空间（台面高 0.80 m）。"""
+    """从输送线东端绕过 ST-02 台角与纸箱时，要给摆动的手臂留空间（台面高 0.80 m）。"""
     planner = GlobalGridPlanner.from_scene_config(_configs()[0])
-    obs = [CircleObstacle(2.75, -0.60, 0.45, name="stack")]
-    start = (3.00, -2.10)
-    wps = planner.plan_path(StandPose(*start, 1.57), StandPose(2.90, 1.90, 1.57), carrying=False, lidar_obstacles=obs)
+    obs = [CircleObstacle(4.16, -1.80, 0.45, name="stack")]
+    start = (5.25, -3.70)
+    # 直接连线与 ST-02 台角只有约 8 cm 净空，必须先向北绕行。
+    wps = planner.plan_path(StandPose(*start, 1.57), StandPose(2.70, -2.55, math.pi), carrying=False, lidar_obstacles=obs)
+    assert wps and len(wps) >= 2
     pts = [start] + [(w.x, w.y) for w in wps]
     bench = next(r for r in planner.workbench_rects if r.name == "ST-02")
     for (x0, y0), (x1, y1) in zip(pts[:-1], pts[1:]):
@@ -155,7 +157,9 @@ def test_released_box_does_not_creep_on_either_bench() -> None:
         for name in ("workbench_top_geom", "workbench_east_top_geom"):
             assert int(model.geom(name).priority[0]) == 1 and int(model.geom(name).condim[0]) == 4
         adr, dadr = env._box_qpos_adr, env._box_dof_adr
-        for cx, cy in ((-1.60, -3.80), (4.15, 0.20)):
+        for station in sc["goal_stations"]:
+            cx, cy = station["position_world"][:2]
+            expected_z = station["surface_height_m"] + sc["blue_box"]["size_m"][2] / 2
             tilt = math.radians(1.5)
             data.qpos[adr : adr + 3] = (cx, cy, 0.90)
             data.qpos[adr + 3 : adr + 7] = (math.cos(0.5 * tilt), 0.0, math.sin(0.5 * tilt), 0.0)
@@ -166,6 +170,7 @@ def test_released_box_does_not_creep_on_either_bench() -> None:
                 while float(data.time) - t0 < t_mark:
                     env.step_freebase_control(cmd_vx=0.0, cmd_vy=0.0, cmd_wz=0.0, cmd_stance=1.0)
                 pos.append(data.xpos[env._box_body_id].copy())
+                assert pos[-1][2] == pytest.approx(expected_z, abs=0.005), "必须落在台面上，不能掉落到地面"
             slide_mm = 1000.0 * float(np.linalg.norm(pos[1] - pos[0]))
             assert slide_mm < 0.1, f"台面 ({cx}, {cy}) 箱体 4 s 内滑动 {slide_mm:.2f} mm"
     finally:

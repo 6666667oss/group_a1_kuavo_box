@@ -255,25 +255,41 @@
   <geom name="decor_tower_seg2"        type="cylinder" pos="-2.01 -4.05 1.53"  size="0.026 0.032" rgba="0.84 0.66 0.22 1" contype="0" conaffinity="0"/>
   <geom name="decor_tower_seg3"        type="cylinder" pos="-2.01 -4.05 1.60"  size="0.026 0.032" rgba="0.62 0.44 0.42 1" contype="0" conaffinity="0"/>
 
-  <!-- ST-02 东侧转运/复核工作台细节（中心 (4.15, 0.20)，与 ST-01 同工艺） -->
-  <geom name="decor_wb2_apron_w"  type="box" pos="3.855 0.20 0.750" size="0.008 0.45 0.018" rgba="0.24 0.27 0.30 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_apron_e"  type="box" pos="4.445 0.20 0.750" size="0.008 0.45 0.018" rgba="0.24 0.27 0.30 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_strip_w"  type="box" pos="3.847 0.20 0.794" size="0.004 0.45 0.005" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_bar_e"    type="box" pos="4.40 0.20 0.18"   size="0.016 0.40 0.016" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_brace_na" type="capsule" fromto="3.91 0.60 0.20 4.39 0.60 0.74"   size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_brace_nb" type="capsule" fromto="4.39 0.60 0.20 3.91 0.60 0.74"   size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_brace_sa" type="capsule" fromto="3.91 -0.20 0.20 4.39 -0.20 0.74" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_brace_sb" type="capsule" fromto="4.39 -0.20 0.20 3.91 -0.20 0.74" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_shelf_lo" type="box" pos="4.15 0.20 0.22"   size="0.25 0.40 0.016" rgba="0.46 0.49 0.52 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_bin_lo"   type="box" pos="4.15 0.36 0.31"   size="0.16 0.15 0.075" material="carton_mat" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_foot_1"   type="cylinder" pos="3.90 0.60 0.012"  size="0.036 0.012" rgba="0.16 0.18 0.20 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_foot_2"   type="cylinder" pos="3.90 -0.20 0.012" size="0.036 0.012" rgba="0.16 0.18 0.20 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_foot_3"   type="cylinder" pos="4.40 0.60 0.012"  size="0.036 0.012" rgba="0.16 0.18 0.20 1" contype="0" conaffinity="0"/>
-  <geom name="decor_wb2_foot_4"   type="cylinder" pos="4.40 -0.20 0.012" size="0.036 0.012" rgba="0.16 0.18 0.20 1" contype="0" conaffinity="0"/>
-  <geom name="decor_sign_bench2_back" type="box" pos="3.849 0.46 0.742" size="0.003 0.112 0.036" rgba="0.18 0.21 0.24 1" contype="0" conaffinity="0"/>
-  <geom name="decor_sign_bench2" type="plane" pos="3.845 0.46 0.742" size="0.108 0.03375 0.001" xyaxes="0 -1 0 0 0 1" material="sign_bench_02_mat" contype="0" conaffinity="0"/>
+  <!-- ST-02 输送线东端工位，与 ST-01 关于 x=1.28 镜像，铭牌均朝北 -->
+  <geom name="decor_wb2_apron_n"  type="box" pos="4.16 -3.505 0.750" size="0.45 0.008 0.018" rgba="0.24 0.27 0.30 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_apron_s"  type="box" pos="4.16 -4.095 0.750" size="0.45 0.008 0.018" rgba="0.24 0.27 0.30 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_apron_e"  type="box" pos="4.605 -3.80 0.750" size="0.008 0.30 0.018" rgba="0.24 0.27 0.30 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_apron_w"  type="box" pos="3.715 -3.80 0.750" size="0.008 0.30 0.018" rgba="0.24 0.27 0.30 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_strip_n"  type="box" pos="4.16 -3.497 0.794" size="0.45 0.004 0.005" rgba="0.84 0.62 0.16 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_bar_back" type="box" pos="4.16 -4.05 0.18"   size="0.40 0.016 0.016" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_bar_e"    type="box" pos="4.56 -3.80 0.18"   size="0.016 0.25 0.016" rgba="0.28 0.31 0.35 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_brace_ea" type="capsule" fromto="4.56 -3.56 0.20 4.56 -4.04 0.74" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_brace_eb" type="capsule" fromto="4.56 -4.04 0.20 4.56 -3.56 0.74" size="0.007" rgba="0.34 0.38 0.42 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_foot_1"   type="cylinder" pos="4.56 -3.55 0.012" size="0.036 0.012" rgba="0.16 0.18 0.20 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_foot_2"   type="cylinder" pos="3.76 -3.55 0.012" size="0.036 0.012" rgba="0.16 0.18 0.20 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_foot_3"   type="cylinder" pos="4.56 -4.05 0.012" size="0.036 0.012" rgba="0.16 0.18 0.20 1" contype="0" conaffinity="0"/>
+  <geom name="decor_wb2_foot_4"   type="cylinder" pos="3.76 -4.05 0.012" size="0.036 0.012" rgba="0.16 0.18 0.20 1" contype="0" conaffinity="0"/>
 
-  <!-- ===================== 6. 精细化接驳产线输送线（与 ST-01 对接，含皮带纹理/电机/传感/瓦楞纸箱/带筋周转盒） ===================== -->
+  <geom name="decor_bench2_cabinet"  type="box" pos="3.92 -3.80 0.385" size="0.14 0.20 0.305" rgba="0.26 0.30 0.33 1" contype="0" conaffinity="0"/>
+  <geom name="decor_bench2_drawer_1" type="box" pos="3.92 -3.597 0.19" size="0.125 0.004 0.070" rgba="0.36 0.41 0.45 1" contype="0" conaffinity="0"/>
+  <geom name="decor_bench2_drawer_2" type="box" pos="3.92 -3.597 0.385" size="0.125 0.004 0.070" rgba="0.36 0.41 0.45 1" contype="0" conaffinity="0"/>
+  <geom name="decor_bench2_drawer_3" type="box" pos="3.92 -3.597 0.58" size="0.125 0.004 0.070" rgba="0.36 0.41 0.45 1" contype="0" conaffinity="0"/>
+  <geom name="decor_bench2_handle_1" type="box" pos="3.92 -3.591 0.235" size="0.05 0.004 0.006" rgba="0.12 0.13 0.15 1" contype="0" conaffinity="0"/>
+  <geom name="decor_bench2_handle_2" type="box" pos="3.92 -3.591 0.43"  size="0.05 0.004 0.006" rgba="0.12 0.13 0.15 1" contype="0" conaffinity="0"/>
+  <geom name="decor_bench2_handle_3" type="box" pos="3.92 -3.591 0.625" size="0.05 0.004 0.006" rgba="0.12 0.13 0.15 1" contype="0" conaffinity="0"/>
+  <geom name="decor_sign_bench2_back" type="box" pos="4.38 -3.501 0.742" size="0.112 0.003 0.036" rgba="0.18 0.21 0.24 1" contype="0" conaffinity="0"/>
+  <geom name="decor_sign_bench2" type="plane" pos="4.38 -3.497 0.742" size="0.108 0.03375 0.001" xyaxes="-1 0 0 0 0 1" material="sign_bench_02_mat" contype="0" conaffinity="0"/>
+
+  <!-- 控制盒与状态灯塔（低饱和色，防误触发红/绿周转箱分割） -->
+  <geom name="decor_bench2_control_box" type="box"      pos="4.50 -4.00 0.84"  size="0.055 0.045 0.04" rgba="0.22 0.25 0.28 1" contype="0" conaffinity="0"/>
+  <geom name="decor_bench2_btn_1"       type="cylinder" pos="4.52 -4.00 0.885" size="0.014 0.008" rgba="0.82 0.64 0.20 1" contype="0" conaffinity="0"/>
+  <geom name="decor_bench2_btn_2"       type="cylinder" pos="4.48 -4.00 0.885" size="0.014 0.008" rgba="0.52 0.54 0.56 1" contype="0" conaffinity="0"/>
+  <geom name="decor_tower2_pole"        type="cylinder" pos="4.57 -4.05 1.12"  size="0.012 0.32" rgba="0.58 0.61 0.64 1" contype="0" conaffinity="0"/>
+  <geom name="decor_tower2_seg1"        type="cylinder" pos="4.57 -4.05 1.46"  size="0.026 0.032" rgba="0.50 0.62 0.54 1" contype="0" conaffinity="0"/>
+  <geom name="decor_tower2_seg2"        type="cylinder" pos="4.57 -4.05 1.53"  size="0.026 0.032" rgba="0.84 0.66 0.22 1" contype="0" conaffinity="0"/>
+  <geom name="decor_tower2_seg3"        type="cylinder" pos="4.57 -4.05 1.60"  size="0.026 0.032" rgba="0.62 0.44 0.42 1" contype="0" conaffinity="0"/>
+
+  <!-- ===================== 6. 精细化接驳产线输送线（两端对接 ST-01、ST-02，含皮带纹理/电机/传感/瓦楞纸箱/带筋周转盒） ===================== -->
   <geom name="decor_conveyor_side_n" type="box" pos="1.28 -3.55 0.70"  size="2.40 0.022 0.072" rgba="0.25 0.29 0.33 1" contype="0" conaffinity="0"/>
   <geom name="decor_conveyor_side_s" type="box" pos="1.28 -4.09 0.70"  size="2.40 0.022 0.072" rgba="0.25 0.29 0.33 1" contype="0" conaffinity="0"/>
   <geom name="decor_conveyor_rail_n" type="box" pos="1.28 -3.55 0.780" size="2.40 0.018 0.008" rgba="0.84 0.60 0.18 1" contype="0" conaffinity="0"/>

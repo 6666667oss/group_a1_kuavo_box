@@ -33,6 +33,13 @@ function plot(sample,n,decision,station,busy){
  const rect=(a,b,w,h,fill,stroke)=>'<rect x="'+(x(a)-w*m/2)+'" y="'+(y(b)-h*m/2)+'" width="'+w*m+'" height="'+h*m+'" rx="4" fill="'+fill+'" stroke="'+stroke+'" stroke-width="1.8"/>';
  let s='<defs><pattern id="grid" x="'+x(0)+'" y="'+y(0)+'" width="'+m+'" height="'+m+'" patternUnits="userSpaceOnUse"><path d="M0 '+m+'V0H'+m+'" fill="none" stroke="#28505c" stroke-width="1.5"/></pattern></defs><rect width="680" height="390" fill="url(#grid)"/>';
  s+='<path d="M20 360v6h'+m+'v-6" fill="none" stroke="#becfd2" stroke-width="2"/><text x="20" y="353" class="scale">1 m</text>';
+ // 旧回放的 ST-02 位于东侧通道，只有两工位并排时才绘制中间的传送带。
+ const west=record.stations["ST-01"],east=record.stations["ST-02"];
+ if(west&&east&&west[1]===east[1]&&east[0]-west[0]>.96){
+   const center=(west[0]+east[0])/2;
+   s+=rect(center,west[1]-.02,east[0]-west[0]-.96,.54,"#203e49","#638494");
+   s+=label(x(center),y(west[1]-.02)+5,"传送带","middle");
+ }
  for(const [a,b,r] of sample.tracks)s+='<circle cx="'+x(a)+'" cy="'+y(b)+'" r="'+Math.max(4,r*m)+'" fill="#f3ad4138" stroke="#ffbf60" stroke-width="2"/>';
  const options=decision?.options??[];
  $("routes").disabled=!options.some(o=>o.route?.points?.length>1);
@@ -45,9 +52,9 @@ function plot(sample,n,decision,station,busy){
    s+=label(x(a)+.25*m+7,y(b)+5,id);
  }
  for(const [id,[a,b]] of stations){
-   const used=busy.includes(id),selected=station===id,flip=id==="ST-01";
-   s+=rect(a,b,flip?.9:.6,flip?.6:.9,used?"#a65534":selected?"#087864":"#426674",used?"#f6b18e":selected?"#85ffcc":"#9eb9c5");
-   s+=label(x(a)+(flip?-1:1)*(.5*m+5),y(b)+5,id,flip?"end":"start");
+   const used=busy.includes(id),selected=station===id,left=id==="ST-01",horizontal=b===west?.[1];
+   s+=rect(a,b,horizontal?.9:.6,horizontal?.6:.9,used?"#a65534":selected?"#087864":"#426674",used?"#f6b18e":selected?"#85ffcc":"#9eb9c5");
+   s+=label(x(a)+(left?-1:1)*(.5*m+5),y(b)+5,id,left?"end":"start");
  }
  const [a,b,h]=sample.pose;
  s+='<g transform="translate('+x(a)+' '+y(b)+') rotate('+(-h*180/Math.PI)+')"><circle r="14" fill="#0b2c36" stroke="#afffe3" stroke-width="2"/><path d="M11 0 -7 8 -4 0 -7 -8Z" fill="#afffe3"/></g>';
