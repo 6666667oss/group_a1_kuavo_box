@@ -2,7 +2,7 @@
 
 基于 **MuJoCo 3.2.7 + Python 3.10** 的全真物理双足人形机器人（乐聚 Kuavo S45）工业车间自主搬运仿真工程。支持在 4 联三层货架与双工位扩展车间中，完成**纯相机视觉搜箱与三层位姿估计、500 Hz 真物理双足下蹲与双臂纯物理抱取、头部 Livox Mid-360 激光雷达建图跟踪、2D 栅格 A\* 全局路由 + 25 Hz 硬可行 MPPI 动静态避障**，以及放置视觉核验与空手返程闭环。
 
-**A1 组可选演示**　原命令与 MuJoCo 界面保持不变。用 `python -m experiments.run_single_demo --fixed-baseline --viewer --mission configs/brain_dispatch.yaml` 演示持箱半程改派。追加 `--dashboard` 才会打开独立决策台。箱沿实测、双臂自适应、指垫测力与多箱选色均可按需使用，见[组内取舍与复现说明](docs/decision.md)。
+**[A1 组交付说明与答辩演示](DELIVERY.md)**　原命令与 MuJoCo 界面保持不变。用 `python -m experiments.run_single_demo --fixed-baseline --viewer --mission configs/brain_dispatch.yaml` 演示持箱半程改派。追加 `--dashboard` 才会打开独立决策台。箱沿实测、双臂自适应、指垫测力与多箱选色均可按需使用，见[组内取舍与复现说明](docs/decision.md)。
 
 > 供 AI 编程助手快速接手的架构地图、代码入口与分层测试说明详见 [CLAUDE.md](CLAUDE.md)。
 
@@ -80,7 +80,7 @@ group_a1_kuavo_box/
 ├── docs/
 │   ├── scene_beautify_report.md     # 2×3 料格箱与早期场景美化回归报告
 │   └── figures/                     # 诊断曲线与视觉叠加图
-├── tests/                           # 共 138 项单元、物理、避障、三层抓取与扩展车间 E2E 测试
+├── tests/                           # 共 211 项测试，含原 138 项和 73 项调度与抓取增强测试
 ├── requirements.txt                 # 锁定依赖版本
 └── README.md
 ```
@@ -118,7 +118,7 @@ python -m experiments.run_single_demo --dx 0.015 --dy 0.11 --dyaw 20 --output-di
 python -m experiments.run_single_demo --fixed-baseline --physics-mode planar --record-video --output-dir experiments/results/fixed_demo
 ```
 
-> 不写 `--output-dir` 时，结果会存进 `experiments/results/single_demo` 并覆盖原有内容。
+> 不写 `--output-dir` 时，原演示、任务调度和独立决策台分别写入 `experiments/results/` 下的 `single_demo/`、`decision_demo/`、`decision_dashboard/`。同目录重跑会覆盖同名文件。
 
 主要 CLI 参数一览（完整列表见 `python -m experiments.run_single_demo --help`）：
 - `--physics-mode {freebase,planar}`：物理仿真模式（默认 `freebase`）。
@@ -143,7 +143,7 @@ python -m experiments.run_boundary_stress --output-dir experiments/results/bound
 python -m experiments.eval_scene_vision --output-dir experiments/results/scene_vision_eval
 ```
 
-### 运行测试（共 138 项）
+### 运行测试（本分支共 211 项）
 ```bash
 # 快速核心契约与模块单元测试
 python -m pytest -q tests/test_contracts.py tests/test_planning_m3.py tests/test_scene_m1.py tests/test_perception_m2.py tests/test_control_m4.py
